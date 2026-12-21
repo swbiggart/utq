@@ -1,0 +1,214 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="968" viewBox="0 0 1120 968" role="img"><title>Qwen4-35B-A3B · Multi-domain forward KL and text core size</title><desc>Log scale. Lower KL is closer to the BF16 teacher. Single-cache pure-text comparison of UTQ 0.1.0 uniform (K=1) and per-expert (K=2) checkpoints (s* scale refit + int8_gs64 aux), EXL3, Unsloth GGUF, QUASAR-QAT, TFQ* (6 tiers) &amp; FITQ* (2 tiers, weight-only BF16-act), oMLX oQh/oQ4e (4 tiers), NVIDIA NVFP4, and Official FP8 reference line.</desc><style>text{font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;font-variant-numeric:tabular-nums}</style><rect width="100%" height="100%" rx="16" fill="white"/>
+<text x="34.00" y="39.00" font-size="25" font-weight="700" fill="#172338" text-anchor="start">Qwen4-35B-A3B   /   Multi-domain</text>
+<text x="1082.00" y="38.00" font-size="15" font-weight="500" fill="#46576c" text-anchor="end">360 documents  ·  253,593 tokens</text>
+<text x="34.00" y="66.00" font-size="13.5" font-weight="450" fill="#46576c" text-anchor="start">Forward KL vs BF16 teacher (matched BF16 PLE control, single cache, 39 checkpoints). Lower is better. *TFQ &amp; FITQ decoded weight-only (BF16 acts; native uses INT8 acts).</text>
+<line x1="34.00" y1="95.00" x2="58.00" y2="95.00" stroke="#BE123C" stroke-width="2.5"/>
+<circle cx="46" cy="95" r="4.5" fill="#BE123C" stroke="white" stroke-width="1.2"/>
+<text x="64.00" y="100.00" font-size="12.5" font-weight="650" fill="#172338" text-anchor="start">UTQ (K=1)</text>
+<path d="M144 89l5.5 6-5.5 6-5.5-6Z" fill="#0F766E" stroke="white" stroke-width="1.1"/>
+<text x="155.00" y="100.00" font-size="12.5" font-weight="650" fill="#0F766E" text-anchor="start">UTQ (K=2)</text>
+<line x1="232.00" y1="95.00" x2="254.00" y2="95.00" stroke="#5149CF" stroke-width="2" stroke-dasharray="5 3"/>
+<path d="M243 89.5l5.5 5.5-5.5 5.5-5.5-5.5Z" fill="none" stroke="#5149CF" stroke-width="1.7"/>
+<text x="261.00" y="100.00" font-size="12.5" font-weight="600" fill="#172338" text-anchor="start">EXL3</text>
+<line x1="308.00" y1="95.00" x2="330.00" y2="95.00" stroke="#047857" stroke-width="2" stroke-dasharray="4 3"/>
+<rect x="315" y="91" width="8" height="8" fill="#047857"/>
+<text x="337.00" y="100.00" font-size="12.5" font-weight="600" fill="#172338" text-anchor="start">Unsloth GGUF</text>
+<polygon points="440,89.5 445.5,99.5 434.5,99.5" fill="#D97706"/>
+<text x="452.00" y="100.00" font-size="12.5" font-weight="600" fill="#172338" text-anchor="start">QUASAR-QAT</text>
+<line x1="552.00" y1="95.00" x2="574.00" y2="95.00" stroke="#C2410C" stroke-width="1.8" stroke-dasharray="2 3"/>
+<rect x="559" y="91" width="8" height="8" fill="white" stroke="#C2410C" stroke-width="1.8"/>
+<text x="581.00" y="100.00" font-size="12.5" font-weight="600" fill="#C2410C" text-anchor="start">TFQ* (wt-only)</text>
+<circle cx="688" cy="95" r="4.8" fill="none" stroke="#9333EA" stroke-width="2"/>
+<text x="698.00" y="100.00" font-size="12.5" font-weight="600" fill="#172338" text-anchor="start">FITQ*</text>
+<polygon points="750,99.5 755.5,89.5 744.5,89.5" fill="#0284C7"/>
+<text x="762.00" y="100.00" font-size="12.5" font-weight="600" fill="#172338" text-anchor="start">oMLX (oQh/oQ4e)</text>
+<path d="M876 90l9 9M885 90l-9 9" stroke="#475569" stroke-width="2.2"/>
+<text x="892.00" y="100.00" font-size="12.5" font-weight="600" fill="#172338" text-anchor="start">NVFP4</text>
+<line x1="34.00" y1="126.00" x2="1082.00" y2="126.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="85.00" y="148.00" font-size="14" font-weight="600" fill="#46576c" text-anchor="start">Forward KL  ·  nats, log scale</text>
+<text x="1081.00" y="148.00" font-size="14" font-weight="600" fill="#46576c" text-anchor="end">Effective text bits per weight</text>
+<line x1="120.15" y1="180.00" x2="120.15" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="120.15" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">8</text>
+<line x1="237.33" y1="180.00" x2="237.33" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="237.33" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">10</text>
+<line x1="354.50" y1="180.00" x2="354.50" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="354.50" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">12</text>
+<line x1="471.68" y1="180.00" x2="471.68" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="471.68" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">14</text>
+<line x1="588.86" y1="180.00" x2="588.86" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="588.86" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">16</text>
+<line x1="706.03" y1="180.00" x2="706.03" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="706.03" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">18</text>
+<line x1="823.21" y1="180.00" x2="823.21" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="823.21" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">20</text>
+<line x1="940.38" y1="180.00" x2="940.38" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="940.38" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">22</text>
+<line x1="1057.56" y1="180.00" x2="1057.56" y2="734.00" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="1057.56" y="757.00" font-size="14" font-weight="450" fill="#46576c" text-anchor="middle">24</text>
+<line x1="129.40" y1="176.00" x2="129.40" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="129.40" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">2.0</text>
+<line x1="248.89" y1="176.00" x2="248.89" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="248.89" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">2.5</text>
+<line x1="368.38" y1="176.00" x2="368.38" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="368.38" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">3.0</text>
+<line x1="487.87" y1="176.00" x2="487.87" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="487.87" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">3.5</text>
+<line x1="607.35" y1="176.00" x2="607.35" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="607.35" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">4.0</text>
+<line x1="726.84" y1="176.00" x2="726.84" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="726.84" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">4.5</text>
+<line x1="846.33" y1="176.00" x2="846.33" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="846.33" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">5.0</text>
+<line x1="965.82" y1="176.00" x2="965.82" y2="180.00" stroke="#46576c" stroke-width="1"/>
+<text x="965.82" y="170.00" font-size="13" font-weight="500" fill="#46576c" text-anchor="middle">5.5</text>
+<line x1="85.00" y1="656.73" x2="1081.00" y2="656.73" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="73.00" y="661.73" font-size="14" font-weight="450" fill="#46576c" text-anchor="end">0.01</text>
+<line x1="85.00" y1="517.86" x2="1081.00" y2="517.86" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="73.00" y="522.86" font-size="14" font-weight="450" fill="#46576c" text-anchor="end">0.02</text>
+<line x1="85.00" y1="378.99" x2="1081.00" y2="378.99" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="73.00" y="383.99" font-size="14" font-weight="450" fill="#46576c" text-anchor="end">0.04</text>
+<line x1="85.00" y1="240.13" x2="1081.00" y2="240.13" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="73.00" y="245.13" font-size="14" font-weight="450" fill="#46576c" text-anchor="end">0.08</text>
+<line x1="85.00" y1="195.42" x2="1081.00" y2="195.42" stroke="#dde4ec" stroke-width="1" stroke-dasharray="3 5"/>
+<text x="73.00" y="200.42" font-size="14" font-weight="450" fill="#46576c" text-anchor="end">0.10</text>
+<line x1="85.00" y1="180.00" x2="1081.00" y2="180.00" stroke="#dde4ec" stroke-width="1"/>
+<line x1="85.00" y1="734.00" x2="1081.00" y2="734.00" stroke="#dde4ec" stroke-width="1"/>
+<line x1="85.00" y1="180.00" x2="85.00" y2="734.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="583.00" y="779.00" font-size="15" font-weight="600" fill="#172338" text-anchor="middle">Pure text core size (GiB)</text>
+<line x1="85.00" y1="683.65" x2="1081.00" y2="683.65" stroke="#738094" stroke-width="1.6" stroke-dasharray="7 5"/>
+<text x="99.00" y="674.65" font-size="14" font-weight="550" fill="#46576c" text-anchor="start">Official FP8   ·   35.27 GiB   ·   0.00874 nats</text>
+<polyline points="262.63,298.33 372.48,404.62 482.34,501.62 603.18,572.12 713.03,627.70 833.88,665.82" fill="none" stroke="#C2410C" stroke-width="1.8" opacity="0.85" stroke-dasharray="2 3" stroke-linejoin="round"/>
+<polyline points="245.75,275.09 473.32,477.15 602.01,561.96 693.02,601.86 810.75,644.73 859.81,654.67 920.60,663.19" fill="none" stroke="#BE123C" stroke-width="3" opacity="1" stroke-linejoin="round"/>
+<polyline points="231.64,214.82 344.96,333.74 464.49,420.16 577.81,515.94 697.34,579.18 920.51,664.86" fill="none" stroke="#5149CF" stroke-width="1.8" opacity="1" stroke-dasharray="7 4" stroke-linejoin="round"/>
+<polyline points="272.32,281.07 389.28,365.58 506.13,440.58 563.61,467.52 680.69,531.79 737.90,554.10 909.67,612.78 967.22,615.15" fill="none" stroke="#047857" stroke-width="1.8" opacity="1" stroke-dasharray="4 4" stroke-linejoin="round"/>
+<polyline points="270.48,254.31 387.29,349.69 679.24,532.31 910.71,621.50" fill="none" stroke="#D97706" stroke-width="1.4" opacity="0.7" stroke-dasharray="2 3" stroke-linejoin="round"/>
+<rect x="258.43" y="294.13" width="8.4" height="8.4" fill="white" stroke="#C2410C" stroke-width="1.9"/>
+<text x="262.63" y="318.33" font-size="11.5" font-weight="600" fill="#C2410C" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="middle">TFQ 2.00*</text>
+<rect x="368.28" y="400.42" width="8.4" height="8.4" fill="white" stroke="#C2410C" stroke-width="1.9"/>
+<text x="362.48" y="424.62" font-size="11.5" font-weight="600" fill="#C2410C" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="end">TFQ 2.50*</text>
+<rect x="478.14" y="497.42" width="8.4" height="8.4" fill="white" stroke="#C2410C" stroke-width="1.9"/>
+<text x="472.34" y="521.62" font-size="11.5" font-weight="600" fill="#C2410C" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="end">TFQ 3.00*</text>
+<rect x="598.98" y="567.92" width="8.4" height="8.4" fill="white" stroke="#C2410C" stroke-width="1.9"/>
+<text x="593.18" y="594.12" font-size="11.5" font-weight="600" fill="#C2410C" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="end">TFQ 3.55*</text>
+<rect x="708.83" y="623.50" width="8.4" height="8.4" fill="white" stroke="#C2410C" stroke-width="1.9"/>
+<text x="713.03" y="651.70" font-size="11.5" font-weight="600" fill="#C2410C" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="middle">TFQ 4.05*</text>
+<rect x="829.68" y="661.62" width="8.4" height="8.4" fill="white" stroke="#C2410C" stroke-width="1.9"/>
+<text x="821.88" y="687.82" font-size="11.5" font-weight="600" fill="#C2410C" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="end">TFQ 4.60*</text>
+<path d="M231.64 207.32l7.5 7.5-7.5 7.5-7.5-7.5Z" fill="none" stroke="#5149CF" stroke-width="2"/>
+<text x="215.64" y="206.82" font-size="13" font-weight="560" fill="#5149CF" text-anchor="end">EXL3 2.17</text>
+<path d="M344.96 326.24l7.5 7.5-7.5 7.5-7.5-7.5Z" fill="none" stroke="#5149CF" stroke-width="2"/>
+<line x1="344.96" y1="333.74" x2="300.96" y2="318.74" stroke="#5149CF" stroke-width="1"/>
+<text x="296.96" y="321.74" font-size="13" font-weight="560" fill="#5149CF" text-anchor="end">EXL3 2.65</text>
+<path d="M464.49 412.66l7.5 7.5-7.5 7.5-7.5-7.5Z" fill="none" stroke="#5149CF" stroke-width="2"/>
+<line x1="464.49" y1="420.16" x2="416.49" y2="413.16" stroke="#5149CF" stroke-width="1"/>
+<text x="412.49" y="416.16" font-size="13" font-weight="560" fill="#5149CF" text-anchor="end">EXL3 3.17</text>
+<path d="M577.81 508.44l7.5 7.5-7.5 7.5-7.5-7.5Z" fill="none" stroke="#5149CF" stroke-width="2"/>
+<line x1="577.81" y1="515.94" x2="527.81" y2="508.94" stroke="#5149CF" stroke-width="1"/>
+<text x="523.81" y="511.94" font-size="13" font-weight="560" fill="#5149CF" text-anchor="end">EXL3 3.65</text>
+<path d="M697.34 571.68l7.5 7.5-7.5 7.5-7.5-7.5Z" fill="none" stroke="#5149CF" stroke-width="2"/>
+<line x1="697.34" y1="579.18" x2="677.34" y2="550.18" stroke="#5149CF" stroke-width="1"/>
+<text x="673.34" y="553.18" font-size="13" font-weight="560" fill="#5149CF" text-anchor="end">EXL3 4.17</text>
+<path d="M920.51 657.36l7.5 7.5-7.5 7.5-7.5-7.5Z" fill="none" stroke="#5149CF" stroke-width="2"/>
+<line x1="920.51" y1="664.86" x2="930.51" y2="631.86" stroke="#5149CF" stroke-width="1"/>
+<text x="934.51" y="634.86" font-size="13" font-weight="560" fill="#5149CF" text-anchor="start">EXL3 5.13</text>
+<rect x="268.32" y="277.07" width="8" height="8" fill="#047857"/>
+<line x1="272.32" y1="281.07" x2="290.32" y2="246.07" stroke="#047857" stroke-width="1"/>
+<text x="294.32" y="249.07" font-size="13" font-weight="560" fill="#047857" text-anchor="start">UD-IQ2_XXS</text>
+<rect x="385.28" y="361.58" width="8" height="8" fill="#047857"/>
+<line x1="389.28" y1="365.58" x2="407.28" y2="332.58" stroke="#047857" stroke-width="1"/>
+<text x="411.28" y="335.58" font-size="13" font-weight="560" fill="#047857" text-anchor="start">UD-IQ2_S</text>
+<rect x="502.13" y="436.58" width="8" height="8" fill="#047857"/>
+<line x1="506.13" y1="440.58" x2="520.13" y2="405.58" stroke="#047857" stroke-width="1"/>
+<text x="524.13" y="408.58" font-size="13" font-weight="560" fill="#047857" text-anchor="start">UD-Q2_K_XL</text>
+<rect x="559.61" y="463.52" width="8" height="8" fill="#047857"/>
+<line x1="563.61" y1="467.52" x2="577.61" y2="434.52" stroke="#047857" stroke-width="1"/>
+<text x="581.61" y="437.52" font-size="13" font-weight="560" fill="#047857" text-anchor="start">UD-IQ3_XXS</text>
+<rect x="676.69" y="527.79" width="8" height="8" fill="#047857"/>
+<line x1="680.69" y1="531.79" x2="672.69" y2="492.79" stroke="#047857" stroke-width="1"/>
+<text x="672.69" y="495.79" font-size="13" font-weight="560" fill="#047857" text-anchor="middle">UD-Q3_K_XL</text>
+<rect x="733.90" y="550.10" width="8" height="8" fill="#047857"/>
+<line x1="737.90" y1="554.10" x2="765.90" y2="525.10" stroke="#047857" stroke-width="1"/>
+<text x="769.90" y="528.10" font-size="13" font-weight="560" fill="#047857" text-anchor="start">UD-IQ4_XS</text>
+<rect x="905.67" y="608.78" width="8" height="8" fill="#047857"/>
+<line x1="909.67" y1="612.78" x2="899.67" y2="591.78" stroke="#047857" stroke-width="1"/>
+<text x="895.67" y="594.78" font-size="13" font-weight="560" fill="#047857" text-anchor="end">UD-Q4_K_M</text>
+<rect x="963.22" y="611.15" width="8" height="8" fill="#047857"/>
+<text x="985.22" y="605.15" font-size="13" font-weight="560" fill="#047857" text-anchor="start">UD-Q4_K_XL</text>
+<polygon points="270.48,248.81 275.98,258.81 264.98,258.81" fill="#D97706" stroke="white" stroke-width="1"/>
+<text x="282.48" y="250.31" font-size="11.5" font-weight="560" fill="#B45309" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">Q-IQ2_XXS</text>
+<polygon points="387.29,344.19 392.79,354.19 381.79,354.19" fill="#D97706" stroke="white" stroke-width="1"/>
+<text x="399.29" y="345.69" font-size="11.5" font-weight="560" fill="#B45309" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">Q-Q2_K_XL</text>
+<polygon points="679.24,526.81 684.74,536.81 673.74,536.81" fill="#D97706" stroke="white" stroke-width="1"/>
+<text x="691.24" y="528.31" font-size="11.5" font-weight="560" fill="#B45309" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">Q-Q3_K_XL</text>
+<polygon points="910.71,616.00 916.21,626.00 905.21,626.00" fill="#D97706" stroke="white" stroke-width="1"/>
+<text x="922.71" y="617.50" font-size="11.5" font-weight="560" fill="#B45309" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">Q-Q4_K_XL</text>
+<circle cx="467.09" cy="464.97" r="5.5" fill="white" stroke="#9333EA" stroke-width="2.2"/>
+<text x="455.09" y="482.97" font-size="12" font-weight="600" fill="#7E22CE" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="end">FITQ 3.20*</text>
+<circle cx="902.30" cy="627.11" r="5.5" fill="white" stroke="#9333EA" stroke-width="2.2"/>
+<text x="890.30" y="615.11" font-size="12" font-weight="600" fill="#7E22CE" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="end">FITQ 5.00*</text>
+<polyline points="397.83,376.22 566.65,492.30 797.35,586.41" fill="none" stroke="#0284C7" stroke-width="1.6" opacity="0.85" stroke-dasharray="5 3" stroke-linejoin="round"/>
+<polygon points="797.93,556.44 803.93,545.44 791.93,545.44" fill="#0284C7" stroke="white" stroke-width="1.1"/>
+<text x="807.93" y="540.94" font-size="11.5" font-weight="600" fill="#0369A1" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">oQ4e</text>
+<polygon points="397.83,381.72 403.83,370.72 391.83,370.72" fill="#0284C7" stroke="white" stroke-width="1.1"/>
+<text x="407.83" y="380.22" font-size="11.5" font-weight="600" fill="#0369A1" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">oQ2.5h</text>
+<polygon points="566.65,497.80 572.65,486.80 560.65,486.80" fill="#0284C7" stroke="white" stroke-width="1.1"/>
+<text x="576.65" y="506.30" font-size="11.5" font-weight="600" fill="#0369A1" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">oQ3h</text>
+<polygon points="797.35,591.91 803.35,580.91 791.35,580.91" fill="#0284C7" stroke="white" stroke-width="1.1"/>
+<text x="807.35" y="600.41" font-size="11.5" font-weight="600" fill="#0369A1" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">oQ4h</text>
+<path d="M942.96 533.80l11 11M953.96 533.80l-11 11" stroke="#475569" stroke-width="2.5"/>
+<text x="958.46" y="543.30" font-size="12" font-weight="600" fill="#334155" stroke="white" stroke-width="2.5" paint-order="stroke" text-anchor="start">NVFP4</text>
+<circle cx="245.75" cy="275.09" r="5.4" fill="#BE123C" stroke="white" stroke-width="1.4"/>
+<text x="233.75" y="297.09" font-size="14" font-weight="660" fill="#BE123C" stroke="white" stroke-width="3" paint-order="stroke" text-anchor="end">2.0bpw-12G</text>
+<circle cx="473.32" cy="477.15" r="5.4" fill="#BE123C" stroke="white" stroke-width="1.4"/>
+<text x="461.32" y="499.15" font-size="14" font-weight="660" fill="#BE123C" stroke="white" stroke-width="3" paint-order="stroke" text-anchor="end">3.0bpw-16G</text>
+<circle cx="810.75" cy="644.73" r="5.4" fill="#BE123C" stroke="white" stroke-width="1.4"/>
+<text x="798.75" y="666.73" font-size="14" font-weight="660" fill="#BE123C" stroke="white" stroke-width="3" paint-order="stroke" text-anchor="end">4.5 (Src)</text>
+<circle cx="920.60" cy="663.19" r="5.4" fill="#BE123C" stroke="white" stroke-width="1.4"/>
+<text x="934.60" y="681.19" font-size="14" font-weight="660" fill="#BE123C" stroke="white" stroke-width="3" paint-order="stroke" text-anchor="start">5.0bpw-23G</text>
+<path d="M602.01 555.16l6.8 6.8-6.8 6.8-6.8-6.8Z" fill="#0F766E" opacity="1" stroke="white" stroke-width="1.3"/>
+<line x1="602.01" y1="568.76" x2="602.01" y2="584.96" stroke="#0F766E" stroke-width="1.2"/>
+<text x="602.01" y="597.96" font-size="13.5" font-weight="700" fill="#0F766E" stroke="white" stroke-width="3.5" paint-order="stroke" text-anchor="middle">3.6bpw-18G</text>
+<path d="M693.02 595.06l6.8 6.8-6.8 6.8-6.8-6.8Z" fill="#0F766E" opacity="1" stroke="white" stroke-width="1.3"/>
+<line x1="693.02" y1="608.66" x2="693.02" y2="626.86" stroke="#0F766E" stroke-width="1.2"/>
+<text x="693.02" y="639.86" font-size="13.5" font-weight="700" fill="#0F766E" stroke="white" stroke-width="3.5" paint-order="stroke" text-anchor="middle">4.0bpw-19G</text>
+<path d="M859.81 647.87l6.8 6.8-6.8 6.8-6.8-6.8Z" fill="#0F766E" opacity="1" stroke="white" stroke-width="1.3"/>
+<line x1="859.81" y1="661.47" x2="869.81" y2="681.67" stroke="#0F766E" stroke-width="1.2"/>
+<text x="869.81" y="694.67" font-size="13.5" font-weight="700" fill="#0F766E" stroke="white" stroke-width="3.5" paint-order="stroke" text-anchor="middle">4.7bpw-22G</text>
+<line x1="34.00" y1="796.00" x2="1082.00" y2="796.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="34.00" y="825.00" font-size="16" font-weight="650" fill="#172338" text-anchor="start">UTQ 0.1.0 KL change vs peers on single teacher cache (with exact pure-text Δ GiB)</text>
+<text x="1082.00" y="825.00" font-size="13.5" font-weight="500" fill="#46576c" text-anchor="end">Negative KL favors UTQ</text>
+<text x="108.86" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">3.0bpw-16G</text>
+<text x="108.86" y="881.00" font-size="20" font-weight="650" fill="#BE123C" text-anchor="middle">−16.7%</text>
+<text x="108.86" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs UD-Q2_K_XL</text>
+<text x="108.86" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−0.56 GiB)</text>
+<line x1="183.71" y1="842.00" x2="183.71" y2="926.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="258.57" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">3.6bpw-18G</text>
+<text x="258.57" y="881.00" font-size="20" font-weight="650" fill="#0F766E" text-anchor="middle">−14.0%</text>
+<text x="258.57" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs UD-Q3_K_XL</text>
+<text x="258.57" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−1.34 GiB)</text>
+<line x1="333.43" y1="842.00" x2="333.43" y2="926.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="408.29" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">4.0bpw-19G</text>
+<text x="408.29" y="881.00" font-size="20" font-weight="650" fill="#0F766E" text-anchor="middle">−10.7%</text>
+<text x="408.29" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs EXL3 4.17</text>
+<text x="408.29" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−0.07 GiB)</text>
+<line x1="483.14" y1="842.00" x2="483.14" y2="926.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="558.00" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">4.0bpw-19G</text>
+<text x="558.00" y="881.00" font-size="20" font-weight="650" fill="#0F766E" text-anchor="middle">−21.2%</text>
+<text x="558.00" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs UD-IQ4_XS</text>
+<text x="558.00" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−0.77 GiB)</text>
+<line x1="632.86" y1="842.00" x2="632.86" y2="926.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="707.71" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">4.7bpw-22G</text>
+<text x="707.71" y="881.00" font-size="20" font-weight="650" fill="#0F766E" text-anchor="middle">−18.9%</text>
+<text x="707.71" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs UD-Q4_K_M</text>
+<text x="707.71" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−0.85 GiB)</text>
+<line x1="782.57" y1="842.00" x2="782.57" y2="926.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="857.43" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">4.7bpw-22G</text>
+<text x="857.43" y="881.00" font-size="20" font-weight="650" fill="#0F766E" text-anchor="middle">−43.8%</text>
+<text x="857.43" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs NVFP4</text>
+<text x="857.43" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−1.51 GiB)</text>
+<line x1="932.29" y1="842.00" x2="932.29" y2="926.00" stroke="#dde4ec" stroke-width="1"/>
+<text x="1007.14" y="855.00" font-size="14" font-weight="600" fill="#172338" text-anchor="middle">5.0bpw-23G</text>
+<text x="1007.14" y="881.00" font-size="20" font-weight="650" fill="#BE123C" text-anchor="middle">−21.3%</text>
+<text x="1007.14" y="903.00" font-size="12.5" font-weight="500" fill="#46576c" text-anchor="middle">vs UD-Q4_K_XL</text>
+<text x="1007.14" y="921.00" font-size="12" font-weight="500" fill="#64748b" text-anchor="middle">(−0.80 GiB)</text>
+</svg>

@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use UTQ (utq.v1) in your research, inference engine, or quantized model releases, please cite it as below."
+title: "UTQ (utq.v1): Unified Trellis Quantization"
+type: software
+version: "0.1.0"
+date-released: "2026-12-21"
+license: Apache-2.0
+repository-code: "https://github.com/swbiggart/utq"
+url: "https://github.com/swbiggart/utq"
+authors:
+  - family-names: Biggart
+    given-names: Scott
+keywords:
+  - quantization
+  - trellis-quantization
+  - llm
+  - cuda
+  - metal
+  - mlx
+  - vllm
+  - safetensors
+abstract: "UTQ (utq.v1) is an open, frozen 1.5-6.0 bpw half-bit trellis quantization specification, CPU conformance suite, CUDA and Apple Silicon Metal quantizers, and cross-backend inference runtime storing weights in standard .safetensors files for execution across NVIDIA CUDA and Apple Silicon Metal/MLX."

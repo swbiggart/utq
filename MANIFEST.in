@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+include LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md AGENTS.md SPEC.md INTEGRATING.md CITATION.cff CONTRIBUTING.md CHANGELOG.md pyproject.toml
+include scripts/lint.sh scripts/build_wheels.sh
+include tools/build_public_panel_v1.py tools/repack_wire_names.py
+recursive-include docs *.md *.svg *.csv
+recursive-include examples *.cpp *.c *.h *.md
+recursive-include include *.h
+recursive-include quantizer *.cu *.metal *.mm
+recursive-include kernels/cuda *.cu *.cuh *.h
+include kernels/vllm/selector2.cu
+include kernels/vllm/aux_quant_ops.cu
+recursive-include kernels/metal *.metal *.h *.mm
+recursive-include kernels/mlx *.metal
+recursive-include spec *.md *.bin *.sha256
+recursive-include conformance *
+recursive-include python *.py *.md
+recursive-include reference *.py
+recursive-include tests *.py *.cpp *.cu
+global-exclude __pycache__ *.py[cod] .DS_Store *.so *.dylib *.metallib

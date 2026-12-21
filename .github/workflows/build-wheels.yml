@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Build Wheels
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - "include/**"
+      - "kernels/**"
+      - "quantizer/**"
+      - "python/**"
+      - "spec/**"
+      - "pyproject.toml"
+      - "MANIFEST.in"
+      - "README.md"
+      - "scripts/build_wheels.sh"
+      - ".github/workflows/build-wheels.yml"
+
+concurrency:
+  group: build-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-cuda:
+    name: Linux CUDA manylinux_2_28_x86_64 wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space for CUDA Docker image
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Build 6-arch CUDA 12.9 manylinux_2_28_x86_64 wheel
+        run: |
+          bash scripts/build_wheels.sh \
+            --linux-cuda \
+            --cpus "$(nproc)" \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload Linux wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-x86_64
+          path: dist/utq-*-manylinux_2_28_x86_64.whl
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: macOS arm64 Metal 3.2/4.0 wheel
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show macOS and Xcode toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Build macosx_15_0_arm64 wheel (Metal 3.2 + Metal 4.0)
+        run: |
+          bash scripts/build_wheels.sh \
+            --macos-arm64 \
+            --compile-metal \
+            --python "$(which python3)" \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload macOS wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/utq-*-macosx_15_0_arm64.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Pure-Python normalized sdist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and normalize sdist
+        run: |
+          bash scripts/build_wheels.sh --sdist --out-dir dist
+          ls -lh dist/
+
+      - name: Smoke-test sdist in fresh zero-dep venv (36/36 conformance)
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, tarfile, tempfile
+
+          sdist = next(pathlib.Path("dist").glob("utq-*.tar.gz"))
+          with tempfile.TemporaryDirectory(prefix="utq_sdist_ci_") as td:
+              td_p = pathlib.Path(td)
+              venv = td_p / "venv"
+              subprocess.run(["python3", "-m", "venv", str(venv)], check=True)
+              py = str(venv / "bin" / "python")
+              utq_bin = str(venv / "bin" / "utq")
+              subprocess.run([py, "-m", "pip", "install", "--no-deps", str(sdist)], check=True)
+              ver = subprocess.check_output([utq_bin, "--version"], text=True).strip()
+              cb = subprocess.check_output([utq_bin, "codebooks", "--json"], text=True)
+              assert "aa6c06926a77149c" in cb
+              with tarfile.open(sdist, "r:gz") as tf:
+                  tf.extractall(td_p / "src", filter="data")
+              src_dir = next((td_p / "src").glob("utq-*"))
+              conf_out = subprocess.check_output([py, str(src_dir / "conformance" / "run.py")], text=True)
+              assert "positive=20/20" in conf_out and "negative=16/16" in conf_out
+              print(f"PASS sdist smoke: {ver} | {conf_out.strip().splitlines()[-1]}")
+          PY
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/utq-*.tar.gz
+          if-no-files-found: error
+
+  verify-and-bundle:
+    name: Verify metadata, RECORD, ownership, and SHA256SUMS
+    needs: [build-linux-cuda, build-macos-arm64, build-sdist]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify wheels, sdist normalization, and generate SHA256SUMS.txt
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, pathlib, tarfile, zipfile
+
+          dist = pathlib.Path("dist")
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+
+          sdist = next(dist.glob("utq-*.tar.gz"))
+          with tarfile.open(sdist, "r:gz") as tf:
+              members = tf.getmembers()
+              mtimes = {m.mtime for m in members}
+              assert len(mtimes) == 1, f"Non-uniform sdist mtimes: {mtimes}"
+              for m in members:
+                  assert (m.uid, m.gid, m.uname, m.gname) == (0, 0, "root", "root"), (
+                      f"Non-root sdist member: {m.name}"
+                  )
+                  assert not m.name.endswith((".so", ".dylib", ".metallib", ".dll")), (
+                      f"Binary in sdist: {m.name}"
+                  )
+          print(f"PASS sdist: {sdist.name} ({sdist.stat().st_size:,} B, {len(members)} root:root files)")
+
+          whls = sorted(dist.glob("utq-*.whl"))
+          assert len(whls) == 2, f"Expected 2 wheels, got {[w.name for w in whls]}"
+          for whl in whls:
+              with zipfile.ZipFile(whl) as zf:
+                  meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+                  rec_name = next(n for n in zf.namelist() if n.endswith(".dist-info/RECORD"))
+                  _hdr, body = zf.read(meta_name).decode("utf-8").split("\n\n", 1)
+                  assert body == readme, f"{whl.name}: METADATA body != README.md"
+                  checked = 0
+                  for line in zf.read(rec_name).decode("utf-8").splitlines():
+                      name, hspec, size_s = line.rsplit(",", 2)
+                      if not hspec:
+                          continue
+                      algo, b64 = hspec.split("=", 1)
+                      assert algo == "sha256"
+                      data = zf.read(name)
+                      assert int(size_s) == len(data)
+                      got = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+                      assert got == b64, f"{whl.name}: RECORD mismatch on {name}"
+                      checked += 1
+              print(f"PASS wheel: {whl.name} ({whl.stat().st_size:,} B, METADATA==README.md, RECORD {checked}/{checked})")
+          PY
+          cd dist
+          sha256sum utq-*.whl utq-*.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          {
+            echo "## UTQ Release Artifacts"
+            echo ""
+            echo "| Artifact | Bytes | SHA-256 |"
+            echo "|---|---:|---|"
+            while read -r digest fname; do
+              sz="$(stat -c %s "${fname}")"
+              echo "| \`${fname}\` | ${sz} | \`${digest}\` |"
+            done < SHA256SUMS.txt
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: utq-release-artifacts
+          path: |
+            dist/utq-*.whl
+            dist/utq-*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft-release:
+    name: Create draft GitHub Release on version tags
+    needs: [verify-and-bundle]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: utq-release-artifacts
+          path: dist
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft -q .isDraft)"
+            if [[ "${IS_DRAFT}" != "true" ]]; then
+              echo "ERROR: Release ${TAG} is already published (isDraft=${IS_DRAFT}); refusing to overwrite assets." >&2
+              exit 1
+            fi
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              dist/utq-*.whl dist/utq-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              dist/utq-*.whl dist/utq-*.tar.gz dist/SHA256SUMS.txt \
+              --draft \
+              --title "UTQ ${TAG}" \
+              --notes "Automated draft release built from commit ${GITHUB_SHA}. Review artifacts and SHA256SUMS.txt before publishing."
+          fi

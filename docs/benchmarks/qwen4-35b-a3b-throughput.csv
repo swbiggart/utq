@@ -1,0 +1,85 @@
+Hardware,Backend,Checkpoint,C1 metric,C1 decode,C1 MTP,C4 aggregate,C8 aggregate,Prefill short,Prefill long,Build
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 2.0bpw-14G,single-prompt code,248.05,346.89,652.93,789.60,12224.7,12108.7,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 2.5bpw (Sources),single-prompt code,240.90,345.58,627.93,763.72,11999.8,12063.6,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 3.5bpw (Sources),single-prompt code,240.32,336.31,623.92,748.38,11772.1,11686.2,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 4.0bpw (Sources),single-prompt code,235.18,323.47,593.95,541.21,11166.8,11175.5,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 4.5bpw (Sources),single-prompt code,232.18,324.77,576.80,706.04,11000.7,11029.1,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 5.0bpw-25G,single-prompt code,233.14,316.72,571.12,683.23,10869.9,10973.0,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ K=2 diag 2.5bpw,single-prompt code,233.08,333.32,610.24,646.68,11565.4,11661.4,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 4.0bpw-21G,single-prompt code,226.25,316.21,573.61,597.99,10778.4,10761.5,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 3.6bpw-20G,single-prompt code,229.85,315.92,587.57,608.31,11193.7,11131.5,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 4.7bpw-24G,single-prompt code,223.30,304.72,565.01,582.60,10687.3,10673.6,0.1.0 pre-release source 673f8e73 (Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 4.0bpw (Sources),3-trial median code,237.93,,,,,13658.7,0.1.0 wheel 496d5ccc (byte-identical libutq_cuda_runtime.so f037483d to final 456f5e17; rebuilt inactive selector2; Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm),UTQ 4.0bpw-21G,3-trial median code,229.88,,,,,13116.7,0.1.0 wheel 496d5ccc (byte-identical libutq_cuda_runtime.so f037483d to final 456f5e17; rebuilt inactive selector2; Official FP8 PLE)
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),ExLlamaV3,EXL3 2.17,single-prompt code,175.43,,466.62,657.4,8767.1,12139.9,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),ExLlamaV3,EXL3 2.65,single-prompt code,188.32,,457.12,622.45,8248.1,12105.8,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),ExLlamaV3,EXL3 3.17,single-prompt code,187.44,,470.25,616.12,8338.8,11976.6,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),ExLlamaV3,EXL3 3.65,single-prompt code,174.73,,442.86,619.74,8308.3,11770.1,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),ExLlamaV3,EXL3 4.17,single-prompt code,181.72,,463.26,603.92,8612.3,11929.5,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),ExLlamaV3,EXL3 5.13,single-prompt code,173.32,,437.75,584.84,8248.1,11697.8,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),llama.cpp,Unsloth UD-Q2_K_XL,single-prompt code,179.52,,448.9,597.37,5498.8,6761.4,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),llama.cpp,Unsloth UD-Q3_K_XL,single-prompt code,178.1,,450.01,593.48,5576.9,7136.6,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),llama.cpp,Unsloth UD-Q4_K_M,single-prompt code,172.69,,414.94,505.31,5863.0,7493.4,Competitor baseline
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),llama.cpp,Unsloth UD-Q4_K_XL,single-prompt code,173.35,,423.0,553.98,5774.7,7417.6,Competitor baseline
+RTX 5090 (32 GB),vLLM (utq.vllm),UTQ 4.0bpw (Sources),single-prompt code,282.99,394.83,673.05,834.49,11374.0,11186.0,0.1.0 pre-release wheel ce7930db (Official FP8 PLE)
+RTX 5090 (32 GB),vLLM (utq.vllm),UTQ 4.7bpw-24G,single-prompt code,261.2,383.08,642.87,683.91,10950.0,10792.0,0.1.0 pre-release wheel ce7930db (Official FP8 PLE)
+RTX 5090 (32 GB),ExLlamaV3,EXL3 2.17,single-prompt code,266.5,,626.14,851.0,11633.1,15247.5,Competitor baseline
+RTX 5090 (32 GB),ExLlamaV3,EXL3 3.17,single-prompt code,258.95,,602.23,799.97,11379.7,14854.8,Competitor baseline
+RTX 5090 (32 GB),ExLlamaV3,EXL3 4.17,single-prompt code,247.07,,595.04,807.79,11412.6,14952.5,Competitor baseline
+RTX 5090 (32 GB),ExLlamaV3,EXL3 5.13,single-prompt code,217.82,,548.94,736.53,11063.7,14726.7,Competitor baseline
+RTX 5090 (32 GB),llama.cpp,Unsloth UD-IQ2_XXS,single-prompt code,212.22,,528.25,690.71,5986.0,7943.4,Competitor baseline
+RTX 5090 (32 GB),llama.cpp,Unsloth UD-Q2_K_XL,single-prompt code,204.97,,539.09,705.17,6187.3,7956.3,Competitor baseline
+RTX 5090 (32 GB),llama.cpp,Unsloth UD-Q3_K_XL,single-prompt code,202.92,,538.53,722.2,6313.6,8360.0,Competitor baseline
+RTX 5090 (32 GB),llama.cpp,Unsloth UD-Q4_K_M,single-prompt code,195.85,,519.22,673.62,6629.1,8764.9,Competitor baseline
+RTX 5090 (32 GB),llama.cpp,Unsloth UD-Q4_K_XL,single-prompt code,200.02,,499.74,645.69,6488.6,8668.2,Competitor baseline
+RTX 4090 (24 GB),vLLM (utq.vllm),UTQ 3.5bpw (Sources),single-prompt code,200.24,308.46,501.25,709.89,10791.0,10749.0,0.1.0 pre-release wheel ce7930db (Official FP8 PLE; MTP-1 LM-only)
+RTX 4090 (24 GB),vLLM (utq.vllm),UTQ 3.6bpw-20G,single-prompt code,194.94,290.21,422.34,583.29,10331.0,10343.0,0.1.0 pre-release wheel ce7930db (Official FP8 PLE; MTP-1 LM-only)
+RTX 5080 (16 GB),vLLM (utq.vllm),UTQ 2.0bpw-14G,single-prompt code,206.55,,583.69,,8092.0,7803.0,"0.1.0 pre-release wheel ce7930db (Official FP8 PLE, --language-model-only)"
+H100 (80 GB),vLLM (utq.vllm),UTQ 2.0bpw-14G,single-prompt code,192.03,,494.3,593.53,10974.9,12265.1,Earlier pre-release
+H100 (80 GB),vLLM (utq.vllm),UTQ 4.5bpw (Sources),single-prompt code,176.1,,437.99,525.92,9657.5,10738.3,Earlier pre-release
+A100 (80 GB),vLLM (utq.vllm),UTQ 2.0bpw-14G,single-prompt code,138.43,,397.62,446.49,7760.4,8196.6,Earlier pre-release
+A100 (80 GB),vLLM (utq.vllm),UTQ 4.5bpw (Sources),single-prompt code,133.77,,359.54,400.59,6750.7,7315.5,Earlier pre-release
+RTX 3090 (24 GB),vLLM (utq.vllm),UTQ 2.0bpw-14G,single-prompt code,138.29,,358.47,354.39,4120.2,4223.6,Earlier pre-release
+RTX 3090 (24 GB),vLLM (utq.vllm),UTQ 3.0bpw-17G,single-prompt code,134.09,,322.12,340.89,4026.0,4112.4,Earlier pre-release
+M5 Max (128 GB),MLX (utq.mlx),UTQ 2.0bpw-14G,3-trial median code,84.53,,,,1896.49,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 2.5bpw (Sources),3-trial median code,82.26,,,,1790.34,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 3.0bpw-17G,3-trial median code,81.94,,,,1858.64,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 3.5bpw (Sources),3-trial median code,81.58,,,,1852.88,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 4.0bpw (Sources),3-trial median code,78.28,60.6,,,1862.16,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 4.5bpw (Sources),3-trial median code,77.26,,,,1837.55,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 5.0bpw-25G,3-trial median code,76.58,,,,1840.98,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 4.0bpw-21G,3-trial median code,72.71,70.14,,,1696.42,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 90s cooldown, 0 MB swap)"
+M5 Max (128 GB),MLX (utq.mlx),UTQ 4.7bpw-24G,3-trial median code,69.93,69.01,,,1644.83,,"0.1.0 rc2 wheel 14af8a60 (Official FP8 PLE, swap 0.00->0.00 MB, delta=0.00 MB, exact MTP-1 tokens)"
+M5 Max (128 GB),MLX,Qwen4-35B-A3B BF16 Reference,single-prompt code,53.46,,,,2085.5,,Reference baseline
+M5 Max (128 GB),llama.cpp,Unsloth GGUF UD-Q4_K_XL,single-prompt code,86.76,,,,1867.5,,Competitor baseline
+M5 Max (128 GB),MLX,Unsloth MLX 4-bit,single-prompt code,76.62,,,,2322.4,,Competitor baseline
+M4 Pro (48 GB),MLX (utq.mlx),UTQ 3.6bpw-20G,3-trial median code,41.76,45.79,,,578.14,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, swap 1264.69->1264.69 MB, delta=0.00 MB)"
+M4 Pro (48 GB),MLX (utq.mlx),UTQ 4.0bpw (Sources),3-trial median code,43.91,48.62,,,626.49,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, swap 1276.06->1276.06 MB, delta=0.00 MB)"
+M5 Ultra (512 GB),MLX (utq.mlx),UTQ 4.0bpw (Sources),3-trial median code,70.07,46.97,,,2674.56,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 0 MB swap)"
+M5 Ultra (512 GB),MLX (utq.mlx),UTQ 4.0bpw-21G,3-trial median code,55.95,67.73,,,2493.79,,"0.1.0 pre-release wheel 9aa83483 (Official FP8 PLE, 0 MB swap)"
+M5 Ultra (512 GB),oMLX 0.8.7 (utq omlx serve SSD PLE),UTQ 4.0bpw-21G,7-prompt pooled (3-pass median),100.43,136.21,,,3643.07,5361.31,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; Lightning MTP 136.21; DFlash2 156.05; delta_swap=0.00 MB)"
+M5 Ultra (512 GB),oMLX 0.8.7 (utq omlx serve Res PLE),UTQ 4.0bpw-21G,7-prompt pooled (3-pass median),105.25,,,,4500.83,5794.09,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; delta_swap=0.00 MB)"
+M5 Max (128 GB),oMLX 0.8.7 (utq omlx serve SSD PLE),UTQ 4.0bpw-21G,7-prompt pooled (2-pass median),96.85,118.57,,,2367.59,3068.44,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; Lightning MTP 118.57; DFlash2 135.41; 0.00 MB swap)"
+M5 Max (128 GB),oMLX 0.8.7 (utq omlx serve Res PLE),UTQ 4.0bpw-21G,7-prompt pooled (2-pass median),100.80,,,,2831.73,3182.66,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; 0.00 MB swap)"
+M5 Max (128 GB),oMLX 0.8.7 (utq omlx serve SSD PLE),UTQ 4.7bpw-24G,7-prompt pooled (2-pass median),94.72,,,,2408.57,3051.49,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; 0.00 MB swap)"
+M4 Pro (48 GB),oMLX 0.8.7 (utq omlx serve SSD PLE),UTQ 3.6bpw-20G,7-prompt pooled (2-pass median),51.22,65.49,,,775.88,784.78,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; Lightning MTP 65.49; DFlash2 74.94; 0 MB additional swap)"
+M4 Pro (48 GB),oMLX 0.8.7 (utq omlx serve SSD PLE),UTQ 4.0bpw-21G,7-prompt pooled (2-pass median),50.48,,,,762.37,775.88,"0.1.0 wheel 1f3d1441 (byte-identical native Metal payload to final 0dd4c3cc; 0 MB additional swap)"
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm nightly),UTQ 4.0bpw-19G,3-trial median code,238.31,333.64,650.20,708.16,15239.6,15088.6,"0.1.0 final wheel (NF4 PLE + fused INT8 HC default + GDN BF16 promote + NF4 MTP; 2,916/11,556 tok PF; 15.55 GiB RSS; 2.24M KV; VLM PASS)"
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB),vLLM (utq.vllm qwen4),UTQ 4.0bpw-19G,3-trial median code,225.96,293.89,604.35,820.28,,14766.0,"0.1.0 final wheel (NF4 PLE + fused INT8 HC default + GDN BF16 promote + NF4 MTP; 11,556 tok PF; 22.1 GiB RSS; 2.24M KV; VLM PASS)"
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (simulated 24 GB cap),vLLM (utq.vllm nightly),UTQ 4.0bpw-19G,3-trial median code,238.77,,,,,,"0.1.0 final wheel (simulated cap gpu_util=0.252 Full VLM; 67,096 KV / 2.09 GiB; 15.19 GiB RSS; VLM PASS)"
+RTX PRO 6000 Blackwell Max-Q Workstation Edition (simulated 32 GB cap),vLLM (utq.vllm nightly),UTQ 4.7bpw-22G,3-trial median code,235.98,330.33,,,,,"0.1.0 final wheel (simulated cap gpu_util=0.336 Full VLM; 256,682 KV OFF / 135,004 KV MTP-1; 15.15-15.44 GiB RSS; VLM PASS)"
+M5 Max (128 GB),oMLX 0.8.7 (utq omlx serve Res NF4 PLE),UTQ 4.0bpw-19G,7-prompt pooled,103.08,117.42,,,3140.7,4067.4,"0.1.0 final wheel (fused resident NF4 PLE + hc_fused; 2,750/10,850 tok PF; 23.31 GiB RSS; 4/4 exact cold==warm 10,854 tok 201.7ms; 0.00 MB swap)"
+M5 Max (128 GB),oMLX 0.8.7 (utq omlx serve SSD NF4 PLE),UTQ 4.0bpw-19G,7-prompt pooled,98.78,,,,3512.8,4289.3,"0.1.0 final wheel (SSD NF4 PLE + hc_fused; 2,750/10,850 tok PF; 3.70 GiB RSS; 4/4 exact cold==warm 10,854 tok 139.3ms; 0.00 MB swap)"
+M5 Max (128 GB),oMLX 0.8.7 (utq omlx serve Res NF4 PLE),UTQ 4.5bpw (Sources),7-prompt pooled,96.41,109.22,,,2905.7,3342.7,"0.1.0 final wheel (fused resident NF4 PLE; 2,750/10,850 tok PF; 23.42 GiB RSS; 0.00 MB swap)"
+M5 Max (128 GB),oMLX 0.8.7 (native),oMLX oQ4h-mtp,7-prompt pooled,133.17,158.21,,,1211.4,5102.1,"Competitor baseline on identical bench_omlx_utq.py harness (2,750/10,850 tok PF; 32.52-32.70 GiB RSS; 0.00 MB swap)"
+M5 Ultra (512 GB),oMLX 0.8.7 (utq omlx serve Res NF4 PLE),UTQ 4.0bpw-19G,7-prompt pooled,91.11,121.52,,,1553.4,6128.1,"0.1.0 final wheel (fused resident NF4 PLE; 2,750/10,850 tok PF; 23.48 GiB RSS; 0.00 MB swap)"
+M5 Ultra (512 GB),oMLX 0.8.7 (native),oMLX oQ4h-mtp,7-prompt pooled,117.68,156.49,,,1202.1,8577.8,"Competitor baseline on identical bench_omlx_utq.py harness (2,750/10,850 tok PF; delta_swap=0.00 MB)"
+M4 Pro (48 GB),oMLX 0.8.7 (utq omlx serve SSD NF4 PLE),UTQ 3.6bpw-18G,7-prompt pooled,54.67,60.51,,,798.9,797.0,"0.1.0 final wheel (SSD NF4 PLE + hc_fused; 2,750/10,850 tok PF; 3.01 GiB RSS; 4/4 exact cold==warm 10,854 tok 384.3ms; delta_swap=0.00 MB)"
+M4 Pro (48 GB),oMLX 0.8.7 (utq omlx serve SSD NF4 PLE),UTQ 4.0bpw-19G,7-prompt pooled,52.96,,,,779.0,777.6,"0.1.0 final wheel (SSD NF4 PLE + hc_fused; 2,750/10,850 tok PF; 3.05 GiB RSS; 4/4 exact cold==warm 10,854 tok 236.0ms; delta_swap=0.00 MB)"
+M5 Max (128 GB),oMLX 0.8.7 (native),oMLX oQ3h-mtp,7-prompt pooled,136.41,,,,2315.1,4695.1,"Competitor baseline on identical bench_omlx_utq.py harness (2,750/10,850 tok PF; 28.58 GiB RSS; delta_swap=0.00 MB)"
+M4 Pro (48 GB),oMLX 0.8.7 (native SSD PLE),oMLX oQ3h-mtp,7-prompt pooled,67.56,,,,654.1,797.2,"Competitor baseline on identical bench_omlx_utq.py harness (2,750/10,850 tok PF; qwen4_ple_ssd_offload=true; 6.59 GiB RSS; delta_swap=0.00 MB)"
+M4 Pro (48 GB),oMLX 0.8.7 (native SSD PLE),oMLX oQ4h-mtp,7-prompt pooled,65.58,,,,782.0,770.6,"Competitor baseline on identical bench_omlx_utq.py harness (2,750/10,850 tok PF; qwen4_ple_ssd_offload=true; 10.62 GiB RSS; delta_swap=0.00 MB)"
+RTX 5090 (32 GB),vLLM (utq.vllm nightly),UTQ 4.0bpw-19G,3-trial median code,248.02,342.59,663.27,911.54,10579.4,14398.7,"0.1.0 final wheel (NF4 PLE + fused INT8 HC default + GDN BF16 promote + NF4 MTP; 2,916/11,556 tok PF; 259,803 KV OFF / 137,625 MTP-1; 15.52 GiB RSS; VLM PASS)"
+RTX 5090 (32 GB),vLLM (utq.vllm nightly),UTQ 4.7bpw-22G,3-trial median code,246.41,346.43,632.04,882.63,10812.1,14755.8,"0.1.0 final wheel (NF4 PLE + fused INT8 HC default + GDN BF16 promote + NF4 MTP; 2,916/11,556 tok PF; 158,378 KV OFF / 74,055 MTP-1; 15.21 GiB RSS; VLM PASS)"
+RTX 4090 (24 GB),vLLM (utq.vllm nightly),UTQ 3.6bpw-18G,3-trial median code,196.43,,531.07,761.82,11103.1,11656.1,"0.1.0 final wheel (sm_89; NF4 PLE + fused INT8 HC default; Full VLM; 2,916/11,556 tok PF; 38,229 KV / 1.90 GiB; 14.82 GiB RSS; VLM PASS)"
+RTX 5080 (16 GB),vLLM (utq.vllm nightly),UTQ 2.0bpw-12G,3-trial median code,208.48,,561.54,695.98,8515.2,8643.3,"0.1.0 final wheel (NF4 PLE + fused INT8 HC default; --language-model-only; 2,916/11,556 tok PF; 48,429 KV / 2.91 GiB; 14.95 GiB RSS)"

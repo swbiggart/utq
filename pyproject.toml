@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "utq"
+version = "0.1.0"
+description = "UTQ (Unified Trellis Quantization, utq.v1): open 1.5-6.0 bpw cross-backend CUDA + Metal quantization format and quantizer"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Scott Biggart" }]
+requires-python = ">=3.9"
+keywords = ["quantization", "llm", "trellis", "cuda", "metal", "safetensors"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/swbiggart/utq"
+Repository = "https://github.com/swbiggart/utq"
+Issues = "https://github.com/swbiggart/utq/issues"
+Specification = "https://github.com/swbiggart/utq/blob/main/SPEC.md"
+
+[project.optional-dependencies]
+hub = [
+    "huggingface_hub>=0.34.0",
+]
+quant = [
+    "numpy>=1.24",
+    "safetensors>=0.4",
+    "torch>=2.4",
+]
+# `utq.hf.load()` supports transformers>=4.45 (Python 3.9+);
+# `utq.hf.register()` (`AutoModelForCausalLM.from_pretrained`) requires transformers>=5.0 (Python 3.11+).
+hf = [
+    "accelerate>=0.30",
+    "huggingface_hub>=0.23",
+    "numpy>=1.24",
+    "safetensors>=0.4",
+    "torch>=2.4",
+    "transformers>=4.45",
+]
+# Requires Apple Silicon + macOS 15+ + Python 3.11+.
+mlx = [
+    "mlx-lm>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+]
+vlm = [
+    "mlx-vlm>=0.8.5; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+]
+# Tested vLLM plugin floor: vllm>=0.8.0 (V1 engine with vllm.general_plugins and WeightsMapper).
+# Install vLLM separately for your CUDA toolkit version, then install `utq`.
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+utq = "utq.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+utq = "utq.vllm:register_plugin"
+
+[tool.setuptools]
+packages = [
+    "utq",
+    "utq._core",
+    "utq.adapters",
+    "utq.allocate",
+    "utq.index",
+    "utq.calibrate",
+    "utq.card",
+    "utq.cli",
+    "utq.embed_head",
+    "utq.encode",
+    "utq.eval",
+    "utq.hf",
+    "utq.mlx",
+    "utq.pack",
+    "utq.pipeline",
+    "utq.vllm",
+    "utq._native_include",
+    "utq._native_quantizer",
+    "utq._native_cuda",
+    "utq._native_vllm",
+    "utq._native_metal",
+    "utq._native_mlx",
+    "utq._spec",
+]
+
+[tool.setuptools.package-dir]
+utq = "python/utq"
+"utq._core" = "python/utq/_core"
+"utq.adapters" = "python/utq/adapters"
+"utq.allocate" = "python/utq/allocate"
+"utq.index" = "python/utq/index"
+"utq.calibrate" = "python/utq/calibrate"
+"utq.card" = "python/utq/card"
+"utq.cli" = "python/utq/cli"
+"utq.embed_head" = "python/utq/embed_head"
+"utq.encode" = "python/utq/encode"
+"utq.eval" = "python/utq/eval"
+"utq.hf" = "python/utq/hf"
+"utq.mlx" = "python/utq/mlx"
+"utq.pack" = "python/utq/pack"
+"utq.pipeline" = "python/utq/pipeline"
+"utq.vllm" = "python/utq/vllm"
+"utq._native_include" = "include"
+"utq._native_quantizer" = "quantizer"
+"utq._native_cuda" = "kernels/cuda"
+"utq._native_vllm" = "kernels/vllm"
+"utq._native_metal" = "kernels/metal"
+"utq._native_mlx" = "kernels/mlx"
+"utq._spec" = "spec"
+
+[tool.setuptools.package-data]
+utq = ["_libs/*.so", "_libs/*.dylib", "_libs/*.metallib"]
+"utq.cli" = ["agent_guide.md"]
+"utq._native_include" = ["*.h"]
+"utq._native_quantizer" = ["*.cu", "*.metal", "*.mm"]
+"utq._native_vllm" = ["*.cu"]
+"utq._native_cuda" = ["*.cu", "*.cuh", "*.h"]
+"utq._native_metal" = ["*.h"]
+"utq._native_mlx" = ["*.metal"]
+"utq._spec" = ["luts.bin", "luts.sha256", "*.md"]
+
+[tool.setuptools.data-files]
+"share/utq" = ["SPEC.md", "INTEGRATING.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+"share/utq/tools" = ["tools/repack_wire_names.py"]
+
+[tool.ruff]
+# Style target for newly authored/edited code; E501 is intentionally omitted from lint select
+# so long documentation URLs, CLI help strings, and test fixtures do not fail CI.
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

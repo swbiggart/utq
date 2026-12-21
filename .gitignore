@@ -1,0 +1,15 @@
+# Bundled platform-specific native libraries (built during wheel assembly)
+python/utq/_libs/
+
+# Python / build / tool caches
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+.DS_Store
