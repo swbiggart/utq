@@ -1,0 +1,77 @@
+UTQ (utq.v1)
+Copyright 2026 Scott Biggart
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Attribution Notices (Apache License 2.0, Section 4(d))
+================================================================================
+
+Selected tile bit-packing and kernel architecture patterns used in UTQ —
+specifically the TILE_32x8 tail-biting bpw_x2 lane bit-offset geometry,
+the 4-element-per-lane orthonormal Sylvester FWHT-128 warp butterfly, and
+Apple Silicon Metal 4 NAX staging patterns — are adapted from or informed by
+TensorFold (TFQ5), distributed under the Apache License, Version 2.0.
+
+In compliance with Section 4(d) of the Apache License, Version 2.0, the original
+TensorFold NOTICE file is preserved verbatim below:
+
+---
+TensorFold
+Copyright 2026 TensorFold contributors
+https://github.com/ashhart/TensorFold
+
+TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.0.
+Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
+MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
+THIRD_PARTY_NOTICES.md.
+---
+
+Selected Apple Silicon M5+ Metal 4 NAX kernel design patterns used in UTQ
+(`python/utq/mlx/`, `kernels/mlx/nax_w8a16.metal`, `kernels/mlx/nax_int8.metal`,
+`kernels/mlx/lane_major_nax.metal`, `kernels/mlx/nax_header_probe.metal`,
+`kernels/metal/utq_kernels.metal`, `kernels/metal/utq_metal_runtime.mm`) — specifically
+cooperative-tensor `is_valid_element` / capacity-overflow guards, 1-simdgroup Split-K W8A16 NAX
+small-M scheduling, per-block `B128F/RF` `int8 × int8` NAX GEMM with
+`relaxed=false`, tile swizzling, and full-tile vs edge-tile stores — are
+adapted from or inspired by TurboNAX, distributed under the Apache License,
+Version 2.0.
+
+In compliance with Section 4(d) of the Apache License, Version 2.0, the relevant
+header and `mlx-serve` excerpt from the upstream TurboNAX NOTICE file
+(https://github.com/davidtai/turbonax) are preserved verbatim below:
+
+---
+TurboNAX
+Copyright (c) 2026 David Tai
+
+TurboNAX is distributed under the Apache License, Version 2.0 (see LICENSE). It
+incorporates or is derived from the material listed below, which remains under
+its own license. Those licenses continue to apply to those portions. The MIT
+License text for the MIT-licensed components is in LICENSE-MIT.
+
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License (see LICENSE-MIT).
+
+The library GEMM's int8 output formula (one f32 scale an x row and a w row,
+applied after the int32 sum in the order float(sum) * xs[m] * ws[n]) and its
+edge-tile store (element by element; full tiles through the destination
+tensor) follow mlx-serve's W8A8 GEMM, so that the two give the same bits.
+---
+
+================================================================================
+Prebuilt Linux Wheel Statically Linked Runtime Notices
+================================================================================
+
+Prebuilt Linux `manylinux_2_28_x86_64` wheels bundle `utq/_libs/libutq_cuda_runtime.so`
+and `utq/_libs/libutq_selector2.so`, statically linked with the following third-party
+runtime libraries and CUDA Toolkit headers (see THIRD_PARTY_NOTICES.md for full details):
+
+- NVIDIA CUDA Runtime (`libcudart_static`) and CUB/CCCL headers, distributed under the
+  NVIDIA CUDA Toolkit End User License Agreement (EULA) redistributable runtime terms.
+- GNU Compiler Collection Runtime Libraries (`libstdc++` and `libgcc`),
+  distributed under the GNU General Public License, Version 3, with the GCC
+  Runtime Library Exception, Version 3.1.
