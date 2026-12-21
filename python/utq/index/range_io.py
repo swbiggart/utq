@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Hardened coalesced HTTP `Range` and local shard reader with manual redirect & Bearer-strip safety."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import shutil
+import struct
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+from .._core.env import env_str
+from .._core.paths import read_safetensors_header, require_safe_rel_path
+from ..pack import is_pinned_commit_sha, is_valid_hf_repo_id, validate_safe_shard_filename
+
+_COALESCE_GAP_BYTES = 262144
+_STREAM_CHUNK = 4 * 1024 * 1024
+_MAX_REDIRECTS = 5
+_MAX_HTTP200_FALLBACK = 64 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_CONTENT_RANGE_RX = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported URL scheme {scheme!r} in {url!r} (only https:// or loopback http:// allowed)")
+    if not host:
+        raise ValueError(f"URL missing host: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Refusing URL with embedded credentials: {url!r}")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(f"Refusing cleartext http:// to non-loopback host {host!r}")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, int(port)
+
+
+def _open_with_safe_redirects(
+    url: str,
+    *,
+    byte_range: tuple[int, int],
+    auth_token: str | None,
+    auth_origin: tuple[str, str, int] | None,
+    timeout: int = 120,
+) -> tuple[Any, str, bool]:
+    """Open URL with manual bounded redirect following, stripping Authorization on any origin change."""
+    cur_url = url
+    cur_origin = _url_origin(cur_url)
+    same_auth = auth_origin is not None and cur_origin == auth_origin
+
+    for _hop in range(_MAX_REDIRECTS + 1):
+        req = urllib.request.Request(cur_url, method="GET")
+        req.add_header("Range", f"bytes={byte_range[0]}-{byte_range[1]}")
+        if auth_token and same_auth:
+            req.add_header("Authorization", f"Bearer {auth_token}")
+        try:
+            resp = _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+            return resp, cur_url, same_auth
+        except urllib.error.HTTPError as err:
+            if err.code in (301, 302, 303, 307, 308):
+                loc = err.headers.get("Location")
+                err.close()
+                if not loc:
+                    raise
+                nxt_url = urllib.parse.urljoin(cur_url, loc.strip())
+                nxt_origin = _url_origin(nxt_url)
+                if auth_origin is None or nxt_origin != auth_origin:
+                    same_auth = False
+                elif auth_origin[0] == "https" and nxt_origin[0] != "https":
+                    same_auth = False
+                cur_url = nxt_url
+                cur_origin = nxt_origin
+                continue
+            raise
+    raise urllib.error.URLError(f"Exceeded max redirects ({_MAX_REDIRECTS}) fetching {url!r}")
+
+
+class _RangeShardSource:
+    """Reads safetensors headers and coalesced byte ranges from a local file or HTTP URL."""
+
+    def __init__(
+        self,
+        *,
+        local_path: pathlib.Path | None = None,
+        url: str | None = None,
+        auth_token: str | None = None,
+    ) -> None:
+        self.local_path = local_path
+        self.url = url
+        self._auth_token = auth_token
+        self._auth_origin: tuple[str, str, int] | None = _url_origin(url) if url is not None else None
+        self._resolved_url: str | None = None
+        self._same_host_as_auth = True
+        self._hdr: dict[str, Any] | None = None
+        self._data_start: int = 0
+        self.last_etag: str | None = None
+        self.remote_total_bytes: int | None = None
+        self._verified_buf: bytes | None = None
+        self.bytes_fetched: int = 0
+        self.http_requests: int = 0
+
+    def set_verified_buffer(self, data: bytes) -> None:
+        """Pin subsequent reads to a SHA-verified buffer and confirm its header matches any prior cached header."""
+        if len(data) < 16:
+            raise ValueError(f"Verified shard buffer too small ({len(data)} bytes)")
+        (hlen,) = struct.unpack("<Q", data[:8])
+        if hlen <= 0 or 8 + hlen > len(data):
+            raise ValueError(f"Invalid header length {hlen} in verified shard buffer ({len(data)} bytes)")
+        buf_hdr = json.loads(data[8 : 8 + hlen].decode("utf-8"))
+        buf_dstart = 8 + hlen
+        if self._hdr is not None and (buf_hdr != self._hdr or buf_dstart != self._data_start):
+            raise ValueError("Remote safetensors header disagrees with SHA-verified shard bytes")
+        self._hdr = buf_hdr
+        self._data_start = buf_dstart
+        self._verified_buf = data
+        self.remote_total_bytes = len(data)
+
+    def _resolve_once(self) -> str:
+        if self._resolved_url is not None:
+            return self._resolved_url
+        assert self.url is not None
+        resp, final_url, same_auth = _open_with_safe_redirects(
+            self.url,
+            byte_range=(0, 0),
+            auth_token=self._auth_token,
+            auth_origin=self._auth_origin,
+            timeout=60,
+        )
+        try:
+            resp.read(1)
+        finally:
+            resp.close()
+        self._resolved_url = final_url
+        self._same_host_as_auth = same_auth
+        return self._resolved_url
+
+    def read_range(self, start: int, length: int) -> bytes:
+        if start < 0 or length < 0:
+            raise ValueError(f"Invalid byte range start={start}, length={length}")
+        if length == 0:
+            return b""
+        if self._verified_buf is not None:
+            if start + length > len(self._verified_buf):
+                raise IOError(
+                    f"Verified buffer range out of bounds: {start}+{length} > {len(self._verified_buf)}"
+                )
+            return self._verified_buf[start : start + length]
+        if self.local_path is not None:
+            with self.local_path.open("rb") as f:
+                f.seek(start)
+                data = f.read(length)
+            if len(data) != length:
+                raise IOError(f"Short local read from {self.local_path}: got {len(data)}, expected {length}")
+            self.bytes_fetched += length
+            return data
+
+        target = self._resolve_once()
+        last_err: Exception | None = None
+        req_end = start + length - 1
+        for attempt in range(4):
+            try:
+                self.http_requests += 1
+                resp, final_url, same_auth = _open_with_safe_redirects(
+                    target,
+                    byte_range=(start, req_end),
+                    auth_token=self._auth_token if self._same_host_as_auth else None,
+                    auth_origin=self._auth_origin if self._same_host_as_auth else None,
+                    timeout=120,
+                )
+                self._resolved_url = final_url
+                self._same_host_as_auth = self._same_host_as_auth and same_auth
+                try:
+                    raw_etag = resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag")
+                    if isinstance(raw_etag, str):
+                        cand_et = raw_etag.strip().strip('"').lower()
+                        if len(cand_et) == 64 and all(c in "0123456789abcdef" for c in cand_et):
+                            self.last_etag = cand_et
+                    status = int(getattr(resp, "status", 200))
+                    if status == 206:
+                        cr = resp.headers.get("Content-Range") or ""
+                        m = _CONTENT_RANGE_RX.match(cr.strip())
+                        if m is None:
+                            raise IOError(f"HTTP 206 missing/invalid Content-Range {cr!r} from {final_url}")
+                        r_s, r_e, r_tot = int(m.group(1)), int(m.group(2)), m.group(3)
+                        if r_tot == "*":
+                            raise IOError(f"HTTP 206 unknown Content-Range total '*' rejected for {final_url}")
+                        tot_int = int(r_tot)
+                        if r_s != start or r_e != req_end or r_e >= tot_int:
+                            raise IOError(
+                                f"HTTP 206 Content-Range mismatch: got {cr!r}, expected {start}-{req_end}"
+                            )
+                        if self.remote_total_bytes is not None and self.remote_total_bytes != tot_int:
+                            raise IOError(
+                                f"HTTP 206 Content-Range total changed ({tot_int} != {self.remote_total_bytes})"
+                            )
+                        self.remote_total_bytes = tot_int
+                        data = resp.read(length + 1)
+                        if len(data) != length:
+                            raise IOError(f"HTTP 206 byte length mismatch ({len(data)} != {length}) from {final_url}")
+                    elif status == 200:
+                        cl_raw = resp.headers.get("Content-Length")
+                        if cl_raw is None or not str(cl_raw).strip().isdigit():
+                            raise IOError(f"HTTP 200 fallback without valid Content-Length rejected for {final_url}")
+                        cl = int(str(cl_raw).strip())
+                        if cl > _MAX_HTTP200_FALLBACK or start + length > cl:
+                            raise IOError(
+                                f"Server ignored Range header (HTTP 200, Content-Length={cl}); "
+                                f"refusing unbounded download for {final_url}"
+                            )
+                        if self.remote_total_bytes is not None and self.remote_total_bytes != cl:
+                            raise IOError(f"HTTP 200 Content-Length changed ({cl} != {self.remote_total_bytes})")
+                        self.remote_total_bytes = cl
+                        body = resp.read(cl + 1)
+                        if len(body) != cl:
+                            raise IOError(f"Short HTTP 200 body ({len(body)} != {cl}) from {final_url}")
+                        data = body[start : start + length]
+                    else:
+                        raise IOError(f"Unexpected HTTP status {status} for Range request on {final_url}")
+                finally:
+                    resp.close()
+                self.bytes_fetched += length
+                return data
+            except (urllib.error.URLError, TimeoutError, IOError) as exc:
+                last_err = exc
+                if attempt < 3:
+                    time.sleep(0.25 * (2**attempt))
+        assert last_err is not None
+        raise last_err
+
+    def header(self) -> tuple[dict[str, Any], int]:
+        if self._hdr is not None:
+            return self._hdr, self._data_start
+        if self.local_path is not None:
+            hdr, data_start, _ = read_safetensors_header(self.local_path)
+            self._hdr, self._data_start = hdr, data_start
+            return hdr, data_start
+
+        probe = self.read_range(0, 8)
+        (hlen,) = struct.unpack("<Q", probe)
+        if hlen <= 0 or hlen > (128 << 20):
+            raise ValueError(f"Invalid remote safetensors header length: {hlen}")
+        raw_hdr = self.read_range(8, hlen)
+        self._hdr = json.loads(raw_hdr.decode("utf-8"))
+        self._data_start = 8 + hlen
+        return self._hdr, self._data_start
+
+    def read_tensor_bytes(self, key: str) -> bytes:
+        hdr, dstart = self.header()
+        s0, s1 = int(hdr[key]["data_offsets"][0]), int(hdr[key]["data_offsets"][1])
+        return self.read_range(dstart + s0, s1 - s0)
+
+    def stream_full_to(self, dst_path: pathlib.Path, total_bytes: int) -> None:
+        if total_bytes <= 0:
+            raise ValueError(f"total_bytes must be positive, got {total_bytes}")
+        if self.local_path is not None:
+            shutil.copyfile(self.local_path, dst_path)
+            actual = dst_path.stat().st_size
+            if actual != total_bytes:
+                raise IOError(f"Local shard size mismatch: {actual} != expected {total_bytes}")
+            self.bytes_fetched += actual
+            return
+        off = 0
+        with dst_path.open("wb") as out_f:
+            while off < total_bytes:
+                chunk = min(_STREAM_CHUNK, total_bytes - off)
+                out_f.write(self.read_range(off, chunk))
+                if self.remote_total_bytes is not None and self.remote_total_bytes != total_bytes:
+                    raise ValueError(
+                        f"Remote shard actual HTTP size {self.remote_total_bytes} != expected {total_bytes}"
+                    )
+                off += chunk
+            out_f.flush()
+            os.fsync(out_f.fileno())
+
+
+def _coalesce_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Coalesce sorted `(start, end)` byte spans separated by `<= _COALESCE_GAP_BYTES`."""
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + _COALESCE_GAP_BYTES:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _default_hf_shard_url(repo_id: str, revision: str, filename: str) -> str:
+    endpoint = (env_str("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+    _url_origin(endpoint)
+    if not is_valid_hf_repo_id(repo_id):
+        raise ValueError(f"Invalid HF repo_id={repo_id!r}")
+    if not is_pinned_commit_sha(revision):
+        raise ValueError(f"HF source revision must be a pinned 40-char commit SHA, got {revision!r}")
+    safe_fn = validate_safe_shard_filename(filename, "hf_shard_url")
+    return f"{endpoint}/{repo_id}/resolve/{revision}/{safe_fn}"
+
+
+def _open_source_shard(
+    source_spec: dict[str, Any],
+    filename: str,
+    *,
+    hf_token: str | None = None,
+    url_resolver: Callable[[str, str, str], str] | None = None,
+) -> _RangeShardSource:
+    safe_fn = validate_safe_shard_filename(filename, "source_shard")
+    kind = str(source_spec.get("source_kind", ""))
+    if kind == "local":
+        base_dir = pathlib.Path(source_spec["local_dir"]).expanduser().resolve()
+        cand = require_safe_rel_path(base_dir, safe_fn, "source_shard")
+        return _RangeShardSource(local_path=cand)
+    if kind != "hf":
+        raise ValueError(
+            f"Unsupported source_kind={kind!r} for shard fetch (expected 'hf' with pinned SHA or 'local')"
+        )
+    repo_id = source_spec.get("repo_id")
+    if not is_valid_hf_repo_id(repo_id):
+        raise ValueError(f"Invalid HF repo_id={repo_id!r}")
+    rev = source_spec.get("revision")
+    if not is_pinned_commit_sha(rev):
+        raise ValueError(f"HF source revision must be a pinned 40-char commit SHA, got {rev!r}")
+    fn_url = url_resolver or _default_hf_shard_url
+    url = fn_url(str(repo_id), str(rev), safe_fn)
+    return _RangeShardSource(url=url, auth_token=hf_token)
