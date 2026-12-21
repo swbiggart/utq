@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub Release tag to upload to PyPI (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify GitHub Release artifacts & publish to PyPI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/utq
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Validate tag and download published GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9._-]*)?$ ]]; then
+            echo "ERROR: Invalid release tag format: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          REL_JSON=$(gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft)
+          TAG_NAME=$(printf '%s' "$REL_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tagName"])')
+          IS_DRAFT=$(printf '%s' "$REL_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["isDraft"]).lower())')
+          if [ "$TAG_NAME" != "$RELEASE_TAG" ]; then
+            echo "ERROR: Release tag mismatch ($TAG_NAME != $RELEASE_TAG)." >&2
+            exit 1
+          fi
+          if [ "$IS_DRAFT" != "false" ]; then
+            echo "ERROR: Refusing to publish draft release $RELEASE_TAG to PyPI (isDraft=$IS_DRAFT)." >&2
+            exit 1
+          fi
+
+          mkdir -p dist-verify pypi-dist
+          gh release download "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist-verify \
+            --pattern 'utq-*.whl' \
+            --pattern 'utq-*.tar.gz' \
+            --pattern 'SHA256SUMS.txt'
+
+          cd dist-verify
+          test -f SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, sys
+
+          ver = os.environ["RELEASE_TAG"].removeprefix("v")
+          raw_lines = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          if not raw_lines or any(not ln for ln in raw_lines):
+              sys.exit("ERROR: SHA256SUMS.txt must be non-empty with no blank lines")
+
+          expected = {}
+          for ln in raw_lines:
+              m = re.fullmatch(r"([0-9a-f]{64})  ([^\s/\\]+)", ln)
+              if not m:
+                  sys.exit(f"ERROR: Non-canonical SHA256SUMS.txt line: {ln!r}")
+              digest, fn = m.group(1), m.group(2)
+              if ".." in fn or fn.startswith("."):
+                  sys.exit(f"ERROR: Unsafe filename in SHA256SUMS.txt: {fn!r}")
+              if fn in expected:
+                  sys.exit(f"ERROR: Duplicate filename in SHA256SUMS.txt: {fn!r}")
+              expected[fn] = digest
+
+          actual = sorted(
+              p.name for p in pathlib.Path(".").iterdir()
+              if p.is_file() and p.name != "SHA256SUMS.txt"
+          )
+          if sorted(expected) != actual:
+              sys.exit(f"ERROR: Downloaded files {actual} != SHA256SUMS.txt {sorted(expected)}")
+
+          expected_sdist = f"utq-{ver}.tar.gz"
+          expected_prefix = f"utq-{ver}-"
+          wheels = [f for f in actual if f.endswith(".whl")]
+          sdists = [f for f in actual if f.endswith(".tar.gz")]
+          if sdists != [expected_sdist]:
+              sys.exit(f"ERROR: Expected sdist {[expected_sdist]}, got {sdists}")
+          if len(wheels) != 2 or not all(w.startswith(expected_prefix) for w in wheels):
+              sys.exit(f"ERROR: Expected 2 version-matched wheels ({expected_prefix}*), got {wheels}")
+          if len(wheels) + len(sdists) != len(actual):
+              sys.exit(f"ERROR: Unexpected extra files in release payload: {actual}")
+
+          for fn in actual:
+              h = hashlib.sha256()
+              with open(fn, "rb") as fh:
+                  while chunk := fh.read(1 << 20):
+                      h.update(chunk)
+              got = h.hexdigest()
+              if got != expected[fn]:
+                  sys.exit(f"ERROR: SHA-256 mismatch for {fn}: got {got}, expected {expected[fn]}")
+          print(f"Verified exact release payload & SHA-256 for v{ver}: {actual}")
+          PY
+
+          sha256sum --strict -c SHA256SUMS.txt
+
+          cp -- *.whl *.tar.gz ../pypi-dist/
+          ls -la ../pypi-dist/
+
+      - name: Publish verified artifacts to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
+          verify-metadata: true
+          attestations: true
+          skip-existing: false
