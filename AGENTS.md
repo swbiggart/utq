@@ -37,6 +37,13 @@ Editing hashed encoder, pipeline, or core modules (`QUANTIZER_PROVENANCE_SOURCES
 
 Adding or changing CLI flags requires updating [`docs/cli.md`](docs/cli.md), subcommand help `Examples:`, and [`python/utq/cli/agent_guide.md`](python/utq/cli/agent_guide.md). Drift is enforced by [`tests/test_utq_agent_docs.py`](tests/test_utq_agent_docs.py) and [`tests/test_cli_contract.py`](tests/test_cli_contract.py).
 
+## Pull Request & Release Workflow
+
+- Land all changes on `main` via pull request using **squash merge** (direct pushes, force-pushes, and branch deletion on `main` are blocked; merged PR branches auto-delete).
+- Every PR must pass `UTQ CI` (`conformance-and-tests (ubuntu-24.04, 3.9)` and `conformance-and-tests (ubuntu-latest, 3.12)`). When a PR touches code or packaging paths that trigger `Build Wheels`, wait for those builds to pass before merging as well.
+- For releases, squash-merge the release PR into `main` first, then push the annotated tag `vX.Y.Z` pointing to the merged `main` commit.
+- Wait for the tag `Build Wheels` run to attach `utq-*.whl`, `utq-*.tar.gz`, and `SHA256SUMS.txt` to the draft GitHub Release, update release notes with the final digests, publish the release, and dispatch `publish-pypi.yml` with `tag=vX.Y.Z`.
+
 ## Canonical Terminology & CLI Contract
 
 - **Format, wire keys & codebooks:** Frozen `utq.v1` (`min_reader_version = 1`; additive extensions stay under `utq.v1` via `required_features`; `min_reader_version = 2` / `utq.v2` is reserved for breaking core changes). Codebooks: `gauss128_i8` (`CB_GAUSS128_I8`), `gauss512_i8` (`CB_GAUSS512_I8`), `gauss1024_i8` (`CB_GAUSS1024_I8`). Canonical wire keys: `*.trellis`, `*.signs`, `*.scales`, `signs_alias` (`signs_alias_json`), `signs_dtype`, `scale_factor`, `bpw_x2` (`bpw_x2_map_json`), and `packed_1bit_u32_signs`.
