@@ -1,6 +1,6 @@
 # CLI reference
 
-`utq` has 17 top-level subcommands, grouped below by workflow (`utq mlx` nests `generate` and `serve`). Planning, finalization, inspection, verification, comparison, and model-card commands need only the Python 3.9+ standard library; calibration, quantization, evaluation, and MLX serving load their optional extras lazily.
+`utq` has 20 top-level subcommands, grouped below by workflow (`utq mlx` nests `generate` and `serve`). Planning, hardware checks, serving wrappers, benchmarking, finalization, inspection, verification, comparison, and model-card commands need only the Python 3.9+ standard library; calibration, quantization, evaluation, and MLX serving load their optional extras lazily.
 
 ## Global options and exit codes
 
@@ -322,6 +322,9 @@ utq index plan (--index PATH_OR_REPO | --source PATH_OR_REPO ...) (--target-byte
 | `--router-profile FILE` | — | none | Optional custom `utq.router_profile.v1` JSON file |
 | `--budget-component NAME=VARIANT` | — | none | Base component variant override (repeatable) |
 | `--kv-gib GIB` / `--fixed-overhead-gib GIB` | — | 0.0 / 0.0 | Reserved KV-cache and fixed overhead in GiB |
+| `--local-checkpoint DIR` | — | none | Local complete `utq.v1` checkpoint dir for carrier overhead and `--minimize-diff` planning |
+| `--minimize-diff` | — | off | Opt-in bounded sticky-expert planning (<= 0.5% predicted loss budget) to reduce remote delta bytes (requires `--local-checkpoint`) |
+| `--expert-hashes FILE` | — | none | Optional pinned `utq_expert_hashes.bin` sidecar verifying reusable local experts (requires `--local-checkpoint`) |
 | `--allow-cross-author` | — | off | Allow combining sources across multiple authors |
 | `--output FILE` | `-o` | stdout | Write `utq_recipe.json` to `FILE` |
 | `--json` | — | off | Output JSON recipe |
@@ -355,12 +358,14 @@ utq trace-router ./model-bf16 --prompts ./domain.jsonl -o ./router_profile.json
 
 ### `utq mix`
 
-Combine verified source checkpoints into a custom local UTQ overlay checkpoint (using resumable coalesced HTTP `Range` combining) or publish directly to Hugging Face Hub (`private=True` by default, refusing existing public repos unless `--public` is passed, with zero-upload server-side copies for whole-layer HF mixes). Supports two mutually exclusive modes:
+Combine verified source checkpoints into a custom local UTQ overlay checkpoint (using resumable coalesced concurrent keep-alive HTTP `Range` combining) or publish directly to Hugging Face Hub (`private=True` by default, refusing existing public repos unless `--public` is passed, with zero-upload server-side copies for whole-layer HF mixes). Supports two mutually exclusive planning modes:
 
 1. **Recipe mode (`--recipe FILE`):** Execute an existing `utq_recipe.json` (`utq.recipe.v1`) created by `utq plan --index ... -o recipe.json`.
 2. **One-shot mode (`--index` / `--source` + `--target-gib`):** Plan and combine in a single command.
 
-Use `utq finalize --base-dir <base>` afterwards to bundle dense/non-expert base weights into a standalone complete checkpoint. Per-expert mixed-bpw shards stay on `utq.v1` (`min_reader_version = 1`) and gate fail-closed via `required_features` containing `"per_expert_bpw"` (see [`spec/extensions.md`](../spec/extensions.md)).
+Pass `--local-checkpoint DIR` (with either mode) to delta-shrink, expand, or domain re-mix an existing local complete `utq.v1` checkpoint directly into a finalized complete checkpoint without a BF16 base, hardlinking shared shards and fetching only unproven or changed experts via concurrent keep-alive HTTP `Range` requests.
+
+Without `--local-checkpoint`, use `utq finalize --base-dir <base>` afterwards to bundle dense/non-expert base weights into a standalone complete checkpoint. Per-expert mixed-bpw shards stay on `utq.v1` (`min_reader_version = 1`) and gate fail-closed via `required_features` containing `"per_expert_bpw"` (see [`spec/extensions.md`](../spec/extensions.md)).
 
 ```text
 utq mix (--recipe FILE | (--index PATH_OR_REPO | --source PATH_OR_REPO ...) --target-gib GIB) (-o DIR | --to-hf OWNER/REPO) [options]
@@ -384,6 +389,9 @@ utq mix (--recipe FILE | (--index PATH_OR_REPO | --source PATH_OR_REPO ...) --ta
 | `--max-k {1,2,3}` | — | none | Exact DP max distinct `(bpw, codebook)` tiers per layer |
 | `--rare-prior FLOAT` | — | none | Exact DP uniform traffic shrinkage in [0.0, 1.0] |
 | `--dense-carrier DIR` | — | none | Hybrid dense carrier UTQ dir whose colocated 3D dense, `lm_head`, and `embed` shards are preserved |
+| `--local-checkpoint DIR` | — | none | Local complete `utq.v1` checkpoint dir to delta-shrink, expand, or re-mix into a finalized complete checkpoint without a BF16 base |
+| `--minimize-diff` | — | off | Opt-in bounded sticky-expert planning (<= 0.5% predicted loss budget) to reduce remote delta bytes (requires `--local-checkpoint` and 1-shot expert DP) |
+| `--expert-hashes FILE` | — | none | Optional pinned `utq_expert_hashes.bin` sidecar proving per-expert byte identity inside mixed local shards (requires `--local-checkpoint`) |
 | `--allow-cross-author` | — | off | Explicitly allow combining sources across multiple authors |
 | `--output DIR` | `-o` | none | Output local checkpoint directory |
 | `--to-hf OWNER/REPO` | — | none | Publish directly to HF Hub repo (private by default) |
@@ -396,6 +404,9 @@ utq mix --recipe ./utq_recipe.json -o ./model-utq-mix --dry-run
 
 # One-shot plan + mix from a UTQ Index
 utq mix --index ./utq_index.json --target-gib 14 -o ./model-utq-14g --dry-run
+
+# Delta-shrink, expand, or re-mix an existing local complete checkpoint (zero BF16 base required)
+utq mix --local-checkpoint ./model-utq-19g --index ./utq_index.json --target-gib 16 --minimize-diff -o ./model-utq-16g --dry-run
 ```
 
 ---
@@ -639,18 +650,105 @@ utq mlx serve swbiggart/Qwen4-35B-A3B-UTQ-3.0bpw-16G --host 127.0.0.1 --port 808
 
 ---
 
+## Serve & hardware tools
+
+### `utq doctor`
+
+Inspect NVIDIA CUDA or Apple Silicon hardware, host RAM, cuBLAS/vLLM/oMLX readiness, and recommend the best-fitting published checkpoint without downloading weights (stdlib-only).
+
+```text
+utq doctor [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--platform {auto,cuda,macos}` | `auto` | Target hardware platform |
+| `--vram-gib FLOAT` | auto | Override NVIDIA GPU VRAM in GiB for offline sizing |
+| `--sm TEXT` | auto | Override CUDA compute capability (for example, `sm_86`, `sm_89`, `sm_120`) |
+| `--ram-gib FLOAT` | auto | Override host RAM (Linux) or unified memory (macOS) in GiB |
+| `--mac-ram-gib FLOAT` | none | Shortcut for `--platform macos --ram-gib N` |
+| `--lm-only` | off | Size for `--language-model-only` on NVIDIA (skips vision encoder) |
+| `--json` | off | Emit machine-readable JSON output |
+
+```bash
+utq doctor
+utq doctor --vram-gib 24 --ram-gib 16 --sm sm_86
+utq doctor --mac-ram-gib 48 --json
+```
+
+### `utq serve`
+
+Unified launcher for UTQ checkpoints. Selects vLLM on NVIDIA CUDA and oMLX or MLX on Apple Silicon, applies memory-safe defaults (including auto `--language-model-only` on ≤ 16 GiB GPUs), and prints the exact underlying command.
+
+```text
+utq serve MODEL [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `MODEL` | required | Hugging Face repo ID or local checkpoint directory |
+| `--backend {auto,vllm,omlx,mlx}` | `auto` | Serving backend override |
+| `--host HOST` / `--port PORT` | `127.0.0.1` / 8000 | Bind address and listen port |
+| `--max-model-len N` | auto | Maximum context length (vLLM) |
+| `--kv-cache-dtype {fp8,auto}` | `fp8` | vLLM KV cache dtype |
+| `--gpu-memory-utilization FLOAT` | auto | vLLM GPU memory fraction (0.10–0.99) |
+| `--mtp` | off | Enable Qwen4 1-token MTP speculative decoding (vLLM) |
+| `--lm-only` / `--no-lm-only` | auto | Force or disable `--language-model-only` (vLLM) |
+| `--ple-mmap {auto,on,off}` | `auto` | Linux disk-backed `mmap` NF4 PLE mode (`auto` enables below 24 GiB RAM) |
+| `--api-key KEY` | none | Optional API key for vLLM serving (redacted from logs/JSON; rejected on oMLX/MLX) |
+| `--extra-arg ARG` | none | Extra backend flag forwarded verbatim (repeatable) |
+| `--dry-run` / `--json` | off | Print resolved command and env overrides without launching (`--json` requires `--dry-run`) |
+
+```bash
+utq serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --dry-run
+utq serve swbiggart/Qwen4-35B-A3B-UTQ-3.6bpw-18G --ple-mmap on --dry-run --json
+```
+
+### `utq bench`
+
+Run a quick streaming TTFT, prefill throughput, and decode throughput smoke benchmark against any running OpenAI-compatible UTQ server (vLLM, oMLX, or MLX; stdlib-only).
+
+```text
+utq bench [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--url URL` | `http://127.0.0.1:8000` | Running server base URL (`https://` or loopback `http://` only) |
+| `--model NAME` | auto | Served model ID (auto-discovered from `/v1/models` if omitted) |
+| `--endpoint {auto,chat,completions}` | `auto` | API endpoint (`auto` tries `/v1/chat/completions`, falling back to `/v1/completions` on HTTP 400) |
+| `--prompt-tokens LIST` | `256,2048` | Comma-separated approximate prompt lengths to test |
+| `--max-tokens N` | 64 | Generated tokens per prompt (4–4096) |
+| `--warmup N` | 1 | Warmup requests before timing |
+| `--api-key KEY` | none | Optional Bearer API key |
+| `--timeout SEC` | 180 | Per-request HTTP timeout in seconds |
+| `--json` | off | Emit machine-readable JSON receipt |
+
+```bash
+utq bench --url http://127.0.0.1:8000
+utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
+```
+
+---
+
 ## Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `UTQ_CACHE_DIR` | `~/.cache/utq` | Cache directory for on-demand compiled CUDA/Metal native libraries |
+| `UTQ_QUIET` | `0` | Set `1` to suppress per-layer `utq mix` progress lines on stderr |
+| `UTQ_RANGE_WORKERS` | `16` | Concurrent keep-alive HTTP Range workers for remote `utq mix` shard assembly (clamped to `1..32`) |
 | `UTQ_PREFILL_THRESHOLD` | 64 | Token threshold switching dense CUDA layers to dequant + `torch.mm` prefill |
 | `UTQ_MOE_PREFILL_THRESHOLD` | 8 (or `UTQ_PREFILL_THRESHOLD` if set) | Token threshold switching routed MoE CUDA layers to prefill dispatch |
 | `UTQ_MOE_PREFILL_MODE` | `bf16` | Routed MoE CUDA prefill dispatch mode (`bf16` BF16 TC default, or `int8` INT8 TC) |
 | `UTQ_CUDA_DEQUANT_WORKSPACE_MIB` | 64 | Pre-allocated BF16 dequant workspace size in MiB ([16, 256]) |
 | `UTQ_CUDA_DECODE_SPLIT_K` | auto | Optional fixed Split-K factor override ([1, 12]) for dense CUDA decode |
-| `UTQ_CUDA_PRE_CHUNK_SLOTS` | auto (32768 cap) | Optional max MoE prefill chunk slots ([512, 65536]) for CUDA VRAM-adaptive prefill scratch |
+| `UTQ_CUDA_PRE_CHUNK_SLOTS` | auto (65520 cap) | Optional max MoE prefill chunk slots ([512, 65520]) for CUDA VRAM-adaptive prefill scratch |
+| `UTQ_CUDA_MOE_PREFILL_CUBLAS` | `auto` | Chunked MoE BF16 dequant + dynamic `cublasGemmGroupedBatchedEx` long-prefill path on eligible (`dev_bf16_io` / host) entry points (`auto` enables above `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` when not capturing graphs or deterministic replay; `0` forces fused TC, `1` forces cuBLAS on eligible entry points; async `dev_bf16` always remains fused/async) |
+| `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` | 112 | Minimum average tokens per expert (`slots / E`) triggering the cuBLAS MoE long-prefill path |
 | `UTQ_VLLM_MATERIALIZE_EMBEDDING` | `0` | Set `1` to materialize compressed embeddings to BF16 in vLLM |
+| `UTQ_VLLM_PLE_MMAP` | `auto` | Disk-backed `mmap` NF4 PLE mode on Linux (`auto` enables below 24 GiB total or 15 GiB available host RAM to drop host RSS from ~15 GiB to ~4 GiB; `1` forces `mmap`, `0` forces pinned RAM) |
+| `UTQ_VLLM_PLE_MMAP_DIR` | system temp dir | Optional directory for temporary Linux `mmap` NF4 PLE backing files |
 | `UTQ_VLLM_INT8_HC` | `1` | `1` (default) keeps hyper-connection weights packed (~337 MiB saved, +37% 24 GB KV) and uses fused Qwen4 INT8 CUDA kernels for 1–32 tokens (+3.7% C=1); `0` promotes HC to model dtype at load time for native vLLM CuTe-DSL shortcuts |
 | `UTQ_VLLM_INT8_GDN` | `0` | Non-HC `int8_gs64` linear handling in vLLM (e.g. `linear_attn.out_proj`): `0` (default) promotes to model dtype at load time for full C=4/C=8 Tensor Core throughput; `1` keeps weights packed in INT8 (~248 MiB VRAM savings) |
 | `UTQ_MLX_EXACT_FP32` | `0` | Force IEEE-754 FP32 inner accumulation in MLX kernels |

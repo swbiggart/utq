@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 include LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md AGENTS.md SPEC.md INTEGRATING.md CITATION.cff CONTRIBUTING.md CHANGELOG.md pyproject.toml
 include scripts/lint.sh scripts/build_wheels.sh
-include tools/build_public_panel_v1.py tools/repack_wire_names.py
+include tools/build_public_panel_v1.py tools/repack_wire_names.py tools/build_reuse_hashes.py
 recursive-include docs *.md *.svg *.csv
 recursive-include examples *.cpp *.c *.h *.md
 recursive-include include *.h

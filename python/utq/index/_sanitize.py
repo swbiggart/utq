@@ -170,7 +170,12 @@ def _sanitize_layer_entry(lk: str, ls: dict[str, Any], valid_sources: set[str]) 
     raise ValueError(f"layers[{lk}]: unsupported layer mode {mode!r}")
 
 
-def _sanitize_recipe_for_hf(recipe: dict[str, Any], *, base_manifest_sha: str) -> dict[str, Any]:
+def _sanitize_recipe_for_hf(
+    recipe: dict[str, Any],
+    *,
+    base_manifest_sha: str,
+    include_overlay_warnings: bool = True,
+) -> dict[str, Any]:
     """Rebuild `recipe` strictly from the v1 publish schema allowlist so zero local paths or extra keys leak."""
     compat_fp = str(recipe["compat_fingerprint"])
     raw_bm = recipe.get("base_model")
@@ -218,10 +223,15 @@ def _sanitize_recipe_for_hf(recipe: dict[str, Any], *, base_manifest_sha: str) -
     }
     if safe_brev is not None:
         clean["base_revision"] = safe_brev
+    eh_sha = recipe.get("expert_hashes_sha256")
+    if isinstance(eh_sha, str) and _HEX64_RX.fullmatch(eh_sha):
+        clean["expert_hashes_sha256"] = eh_sha
     for sk in ("granularity", "author", "metric_source"):
         sv = recipe.get(sk)
         if isinstance(sv, str) and _SAFE_TOKEN_RX.fullmatch(sv):
             clean[sk] = sv
+    if recipe.get("budget_scope") in ("total_resident", "routed_shards_only"):
+        clean["budget_scope"] = str(recipe["budget_scope"])
     for fk in (
         "avg_quant_bpw",
         "target_gib",
@@ -262,9 +272,14 @@ def _sanitize_recipe_for_hf(recipe: dict[str, Any], *, base_manifest_sha: str) -
             if isinstance(cname, str) and _SAFE_TOKEN_RX.fullmatch(cname) and isinstance(cspec, dict)
         }
 
-    comp_warnings = budget_component_warnings(clean)
+    comp_warnings = list(budget_component_warnings(clean)) if include_overlay_warnings else []
+    if clean.get("budget_scope") == "routed_shards_only":
+        comp_warnings.append(
+            "Index declares no base_components and fixed_non_routed_bytes=0; "
+            "budget caps layer shard bytes only (excludes lm_head, passthrough, vision, MTP, and PLE)."
+        )
     if comp_warnings:
-        clean["warnings"] = comp_warnings
+        clean["warnings"] = list(dict.fromkeys(comp_warnings))
 
     validate_recipe_doc(clean, allow_local=False, allow_redacted=has_local)
     clean["recipe_sha256"] = canonical_json_sha256(clean)

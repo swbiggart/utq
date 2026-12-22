@@ -53,6 +53,7 @@ _PROVENANCE_KEYS: tuple[str, ...] = (
     "cal_file_sha256",
     "cal_shuffle_seed",
     "encoder_tag",
+    "hessian_fingerprint",
 )
 
 

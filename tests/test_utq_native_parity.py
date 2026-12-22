@@ -20,10 +20,10 @@ if str(UTQ_PY) not in sys.path:
 
 # Byte-frozen native/wire contract (ZERO unintended drift allowed across the 0.1.0 release).
 FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
-    "kernels/cuda/kernels_utq.cuh": "ab7eadc8fb7655ff7140d8e16f26ad5c3da4b3b5518e9fefb9253410df4f9a00",
-    "kernels/cuda/utq_cuda_runtime.cu": "66c69ce02e7f92b384fa0addcf8033d41af336c1e26a5b84e5fb425336acede2",
+    "kernels/cuda/kernels_utq.cuh": "420d21473c00923b6d8a185e34fcd19ba15cc0052dd5ca4ea63c54032e8477c9",
+    "kernels/cuda/utq_cuda_runtime.cu": "c45f3871cf8cb037a0290e7f9d636d05b23f254e68419b7d26f80702088f3e01",
     "kernels/cuda/utq_cuda_runtime.h": "dfb27ebb464371ce6929a11cc8fa07404022b553d1018eb0d6fadcf8aa22ea0c",
-    "kernels/cuda/utq_cuda_verify.cu": "87d475eac4e737c826eaeee355bb8360e12602ebd7e585d58c52d0ed8c7c467a",
+    "kernels/cuda/utq_cuda_verify.cu": "1adf0980d74e401954cd89da4bb883d227373b351c6cb63b2602fee254b3c3da",
     "kernels/metal/utq_kernels.metal": "596e2bc77d70c79f8b0bec57166da12adca881bab71c5337c2a5819ebcc77995",
     "kernels/metal/utq_metal_runtime.h": "0fb4ca92ea6a95cef62abf38dc2389367bdaf6334a92bbd3097dacefc53f66b1",
     "kernels/metal/utq_metal_runtime.mm": "1648605a78318b72ec7352d92fa33f674c3c03067d7fa589d4cd33a4edb25001",
@@ -422,12 +422,12 @@ def _ast_exported_names(path: pathlib.Path) -> set[str]:
 
 
 class TestUtqRefactorParity(unittest.TestCase):
-    def test_version_pinned_to_0_1_0(self) -> None:
+    def test_version_pinned_to_0_1_1(self) -> None:
         import utq
 
-        self.assertEqual(utq.__version__, "0.1.0")
+        self.assertEqual(utq.__version__, "0.1.1")
         pyproject_text = (UTQ_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.1.0"', pyproject_text)
+        self.assertIn('version = "0.1.1"', pyproject_text)
 
     def test_frozen_native_and_wire_files_sha256(self) -> None:
         # 1. Exact SHA-256 of every frozen native/wire/spec/notice file

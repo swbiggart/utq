@@ -73,7 +73,8 @@ class TestBuiltDistArtifacts(unittest.TestCase):
             "/kernels/metal/utq_kernels.metal", "/kernels/mlx/header_core.metal",
             "/kernels/mlx/exact_verify_lm.metal", "/kernels/mlx/exact_verify_can.metal",
             "/conformance/run.py", "/reference/utq_decode_ref.py", "/spec/luts.bin",
-            "/tools/build_public_panel_v1.py", "/tools/repack_wire_names.py", "/python/utq/_native.py", "/python/utq/_native_mlx.py",
+            "/tools/build_public_panel_v1.py", "/tools/repack_wire_names.py", "/tools/build_reuse_hashes.py",
+            "/python/utq/_native.py", "/python/utq/_native_mlx.py",
             "/python/utq/_core/__init__.py", "/python/utq/pack/__init__.py", "/python/utq/allocate/__init__.py",
             "/python/utq/calibrate/__init__.py", "/python/utq/card/__init__.py", "/python/utq/cli/__init__.py",
             "/python/utq/eval/__init__.py", "/python/utq/embed_head/__init__.py", "/python/utq/hf/__init__.py",
@@ -99,6 +100,7 @@ class TestBuiltDistArtifacts(unittest.TestCase):
         ):
             self.assertIn(req, names)
         self.assertTrue(any(n.endswith("share/utq/tools/repack_wire_names.py") for n in names))
+        self.assertTrue(any(n.endswith("share/utq/tools/build_reuse_hashes.py") for n in names))
         wheel_msg = email.message_from_string(wheel_meta)
         self.assertEqual(wheel_msg.get("Root-Is-Purelib"), "false")
         self.assertEqual(wheel_msg.get_all("Tag"), ["py3-none-manylinux_2_28_x86_64"])
@@ -130,6 +132,7 @@ class TestBuiltDistArtifacts(unittest.TestCase):
         ):
             self.assertIn(req, names)
         self.assertTrue(any(n.endswith("share/utq/tools/repack_wire_names.py") for n in names))
+        self.assertTrue(any(n.endswith("share/utq/tools/build_reuse_hashes.py") for n in names))
         wheel_msg = email.message_from_string(wheel_meta)
         self.assertEqual(wheel_msg.get("Root-Is-Purelib"), "false")
         self.assertEqual(wheel_msg.get_all("Tag"), ["py3-none-macosx_15_0_arm64"])

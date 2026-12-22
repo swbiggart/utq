@@ -4,9 +4,115 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
+import mmap
+import os
+import pathlib
 import re
+import shutil
+import tempfile
+from typing import Any
 
+from .._core.env import env_str
+from .._core.paths import assert_safe_output_dir
+from .._ple_policy import linux_host_ram_gib, resolve_vllm_ple_mmap
 from .aux_quant import ensure_aux_ops, matches_int8, nf4_gather
+
+_LOG = logging.getLogger(__name__)
+
+
+def _linux_host_ram_gib() -> tuple[float | None, float | None]:
+    """Read `(MemTotal, MemAvailable)` in GiB from `/proc/meminfo`, or `(None, None)` off-Linux."""
+    return linux_host_ram_gib()
+
+
+def ple_mmap_enabled() -> bool:
+    """Return True when NF4 PLE should use disk-backed mmap instead of 10.1 GiB pinned host RAM."""
+    tot_gib, avail_gib = _linux_host_ram_gib()
+    enabled, reason = resolve_vllm_ple_mmap("auto", total_gib=tot_gib, avail_gib=avail_gib)
+    if reason == "auto_low_total_ram" and tot_gib is not None:
+        _LOG.info(
+            "Low host RAM detected (%.1f GiB total); enabling disk-backed mmap NF4 PLE "
+            "(set UTQ_VLLM_PLE_MMAP=0 to force pinned RAM).",
+            tot_gib,
+        )
+    elif reason == "auto_low_avail_ram" and avail_gib is not None:
+        _LOG.info(
+            "Low available host RAM detected (%.1f GiB free); enabling disk-backed mmap NF4 PLE "
+            "(set UTQ_VLLM_PLE_MMAP=0 to force pinned RAM).",
+            avail_gib,
+        )
+    return enabled
+
+
+def _reserve_file_space(fd: int, nbytes: int) -> None:
+    """Reserve backing storage eagerly before mmap so low disk space fails with OSError, not SIGBUS."""
+    fallocate = getattr(os, "posix_fallocate", None)
+    if callable(fallocate):
+        try:
+            fallocate(fd, 0, nbytes)
+            return
+        except OSError as exc:
+            if exc.errno not in (getattr(os, "EOPNOTSUPP", 95), getattr(os, "EINVAL", 22)):
+                raise
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunk = b"\x00" * min(nbytes, 4 * 1024 * 1024)
+    rem = nbytes
+    while rem > 0:
+        piece = chunk if rem >= len(chunk) else b"\x00" * rem
+        written = os.write(fd, piece)
+        if written <= 0:
+            raise OSError("Short write reserving mmap NF4 PLE backing file")
+        rem -= written
+
+
+def _alloc_mmap_tensor(backing_dir: pathlib.Path, name: str, shape: tuple[int, int], dtype):
+    """Allocate a disk-backed mmap tensor and unlink its path immediately so storage owns its lifetime."""
+    import torch
+
+    elem_size = int(torch.empty((), dtype=dtype).element_size())
+    nbytes = max(1, int(shape[0]) * int(shape[1]) * elem_size)
+    path = backing_dir / f"{name}.bin"
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        _reserve_file_space(fd, nbytes)
+        mm = mmap.mmap(fd, nbytes, access=mmap.ACCESS_WRITE)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    # Unlink immediately on POSIX: kernel retains the anonymous inode until PyTorch drops the mmap buffer.
+    os.unlink(path)
+    tensor = torch.frombuffer(mm, dtype=dtype).view(shape)
+    return tensor, mm
+
+
+def _lookup_from_mmap(weight, scales, ids, output, start: int, rows: int) -> None:
+    """Gather active NF4 PLE rows from mmap backing on CPU and dequantize on CUDA (bit-exact vs UVA)."""
+    import torch
+
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Disk-backed mmap NF4 PLE (UTQ_VLLM_PLE_MMAP=1) cannot run inside CUDA Graph capture; "
+            "pass --enforce-eager or set UTQ_VLLM_PLE_MMAP=0 on hosts with >= 24 GiB RAM."
+        )
+    device = output.device
+    ids_flat = ids.reshape(-1)
+    ids_cpu = ids_flat.to("cpu", dtype=torch.int64, non_blocking=False)
+    local = ids_cpu - int(start)
+    valid = (local >= 0) & (local < int(rows))
+    safe_idx = local.clamp(0, max(int(rows) - 1, 0))
+    w_sub = weight.index_select(0, safe_idx).to(device=device, non_blocking=True)
+    s_sub = scales.index_select(0, safe_idx).to(device=device, non_blocking=True)
+    values = nf4_gather(w_sub, s_sub, None, output.dtype)
+    if not bool(valid.all().item()):
+        mask = valid.to(device=device, non_blocking=True).unsqueeze(-1)
+        values = values.masked_fill(~mask, 0)
+    output.copy_(values.view_as(output))
 
 
 def _make_ple_method(base):
@@ -25,15 +131,38 @@ def _make_ple_method(base):
             width = input_size_per_partition
             if width % 64:
                 raise ValueError("NF4 PLE head width must be divisible by 64")
-            for name, divisor, dtype in (("weight", 2, torch.uint8), ("weight_scale", 64, torch.float16)):
-                data = layer.allocate_embedding_weight(sum(output_partition_sizes), width // divisor, dtype)
-                param = ModelWeightParameter(
-                    data=data, input_dim=1, output_dim=0, weight_loader=extra_weight_attrs["weight_loader"],
-                )
-                if hasattr(layer, "register_embedding_weight"):
-                    layer.register_embedding_weight(name, param, data)
-                else:
-                    layer.register_parameter(name, param)
+            use_mmap = ple_mmap_enabled()
+            self._mmap_mode = use_mmap
+            backing_dir: pathlib.Path | None = None
+            mmaps: list[Any] = []
+            if use_mmap:
+                base_tmp = env_str("UTQ_VLLM_PLE_MMAP_DIR") or None
+                if base_tmp:
+                    base_tmp = str(assert_safe_output_dir(pathlib.Path(base_tmp).expanduser(), "UTQ_VLLM_PLE_MMAP_DIR"))
+                backing_dir = pathlib.Path(tempfile.mkdtemp(prefix="utq_ple_mmap_", dir=base_tmp))
+            try:
+                for name, divisor, dtype in (("weight", 2, torch.uint8), ("weight_scale", 64, torch.float16)):
+                    rows_total = sum(output_partition_sizes)
+                    cols = width // divisor
+                    if use_mmap:
+                        assert backing_dir is not None
+                        data, mm = _alloc_mmap_tensor(backing_dir, name, (rows_total, cols), dtype)
+                        mmaps.append(mm)
+                    else:
+                        data = layer.allocate_embedding_weight(rows_total, cols, dtype)
+                    param = ModelWeightParameter(
+                        data=data, input_dim=1, output_dim=0, weight_loader=extra_weight_attrs["weight_loader"],
+                    )
+                    if hasattr(layer, "register_embedding_weight"):
+                        layer.register_embedding_weight(name, param, data)
+                    else:
+                        layer.register_parameter(name, param)
+            finally:
+                if backing_dir is not None:
+                    shutil.rmtree(backing_dir, ignore_errors=True)
+            if use_mmap:
+                self._mmap_handles = mmaps
+                return
             if layer.weight.device.type == "cpu" and layer.weight.is_pinned():
                 from vllm.platforms import current_platform
 
@@ -53,11 +182,21 @@ def _make_ple_method(base):
             return layer.params_dtype
 
         def embedding(self, layer, input_):
+            if getattr(self, "_mmap_mode", False):
+                import torch
+
+                out_shape = (*input_.shape, layer.weight.shape[-1] * 2)
+                out = torch.empty(out_shape, dtype=layer.params_dtype, device=input_.device)
+                _lookup_from_mmap(layer.weight, layer.weight_scale, input_, out, 0, int(layer.weight.shape[0]))
+                return out
             return nf4_gather(layer.weight, layer.weight_scale, input_, layer.params_dtype)
 
         def lookup_from_pinned(self, layer, ids, output):
             start = layer.shard_indices.org_vocab_start_index
             rows = layer.shard_indices.org_vocab_end_index - start
+            if getattr(self, "_mmap_mode", False):
+                _lookup_from_mmap(layer.weight, layer.weight_scale, ids, output, int(start), int(rows))
+                return
             scales = getattr(self, "_uva_scales", layer.weight_scale)
             uva_w = getattr(layer, "_uva_weight", None)
             if uva_w is None:
@@ -71,6 +210,14 @@ def _make_ple_method(base):
 
         def process_weights_after_loading(self, layer):
             _validate_ple_coverage(layer)
+            if getattr(self, "_mmap_mode", False):
+                for mm in getattr(self, "_mmap_handles", ()):
+                    mm.flush()
+                    if hasattr(mm, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+                        try:
+                            mm.madvise(mmap.MADV_RANDOM)
+                        except OSError:
+                            pass
             super_fn = getattr(super(), "process_weights_after_loading", None)
             if callable(super_fn):
                 super_fn(layer)

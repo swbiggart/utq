@@ -14,6 +14,8 @@ from typing import Any
 from .. import __version__
 from .._cli_util import CliUsageError
 from .._core.enc_common import MetalToolchainError
+from .cmd_bench import register_bench_parser
+from .cmd_doctor import register_doctor_parser
 from .cmd_inspect import (  # noqa: F401
     _cmd_build_encoder,
     _cmd_finalize,
@@ -25,6 +27,7 @@ from .cmd_inspect import (  # noqa: F401
     _format_inspect_bitrate_and_cb,
 )
 from .cmd_quant import _cmd_calibrate, _cmd_quantize  # noqa: F401
+from .cmd_serve import register_serve_parser
 from .common import (  # noqa: F401
     PRESET_DEFAULTS,
     _CANONICAL_CMD_MAP,
@@ -143,6 +146,11 @@ def build_parser() -> argparse.ArgumentParser:
     omlx.add_argument("action", choices=("serve",))
     omlx.add_argument("arguments", nargs=argparse.REMAINDER, help="oMLX serve arguments")
     omlx.set_defaults(func=serve)
+
+    # --- Serve & Hardware ---
+    register_doctor_parser(sub)
+    register_serve_parser(sub)
+    register_bench_parser(sub)
 
     # --- Developer ---
     register_dev_parsers(sub)

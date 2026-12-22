@@ -14,6 +14,7 @@ from .._cli_util import CliUsageError
 from .._core.env import env_str
 from .._core.paths import write_json_atomic
 from ..allocate import bpw_to_bpw_x2, plan_source_mix
+from ..pack import canonical_json_sha256
 from ..pack.index_schemas import budget_component_warnings
 from ..index import (
     build_utq_index,
@@ -101,9 +102,24 @@ def _run_source_plan(args: argparse.Namespace, *, force_exact: bool = False) -> 
         raise CliUsageError("cannot combine --index and --source; pass either --index or repeatable --source")
     target_bytes = getattr(args, "target_bytes", None)
     target_gib_raw = getattr(args, "target_gib", None)
-    use_exact = force_exact or any(
-        getattr(args, a, None) is not None
-        for a in ("target_bytes", "fixed_non_routed_bytes", "tie_mode", "max_k", "rare_prior")
+    local_ckpt = getattr(args, "local_checkpoint", None)
+    min_diff = bool(getattr(args, "minimize_diff", False))
+    exp_hashes_arg = getattr(args, "expert_hashes", None)
+    if min_diff and not local_ckpt:
+        raise CliUsageError("--minimize-diff requires --local-checkpoint DIR")
+    if exp_hashes_arg and not local_ckpt:
+        raise CliUsageError("--expert-hashes requires --local-checkpoint DIR")
+    if local_ckpt and getattr(args, "dense_carrier", None):
+        raise CliUsageError("cannot combine --local-checkpoint and --dense-carrier")
+    raw_gran = getattr(args, "granularity", None)
+    use_exact = (
+        force_exact
+        or min_diff
+        or (bool(local_ckpt) and raw_gran in (None, "expert"))
+        or any(
+            getattr(args, a, None) is not None
+            for a in ("target_bytes", "fixed_non_routed_bytes", "tie_mode", "max_k", "rare_prior")
+        )
     )
     if target_bytes is not None and target_gib_raw is not None:
         raise CliUsageError("cannot combine --target-bytes and --target-gib; specify exactly one budget")
@@ -142,11 +158,14 @@ def _run_source_plan(args: argparse.Namespace, *, force_exact: bool = False) -> 
     comp_ov = _parse_component_overrides(getattr(args, "budget_component", None))
     min_rx2 = bpw_to_bpw_x2(args.min_bpw) if getattr(args, "min_bpw", None) is not None else None
     max_rx2 = bpw_to_bpw_x2(args.max_bpw) if getattr(args, "max_bpw", None) is not None else None
-    granularity = str(getattr(args, "granularity", None) or ("expert" if use_exact else "layer"))
+    granularity = str(raw_gran or ("expert" if use_exact else "layer"))
     domain = str(getattr(args, "domain", None) or "general")
     if use_exact:
         if granularity != "expert":
-            raise CliUsageError("--tie-mode/--max-k/--rare-prior/--target-bytes require --granularity expert (or 'utq index plan')")
+            raise CliUsageError(
+                "--tie-mode/--max-k/--rare-prior/--target-bytes/--minimize-diff require "
+                "--granularity expert (or 'utq index plan')"
+            )
         recipe = plan_exact_per_expert_mix(
             index_doc,
             target_bytes=int(target_bytes) if target_bytes is not None else None,
@@ -165,6 +184,9 @@ def _run_source_plan(args: argparse.Namespace, *, force_exact: bool = False) -> 
             allow_cross_author=allow_cross,
             allow_local=not is_remote,
             dense_carrier_dir=getattr(args, "dense_carrier", None),
+            local_checkpoint_dir=local_ckpt,
+            minimize_diff=min_diff,
+            expert_hashes_path=exp_hashes_arg,
         )
         return recipe, is_remote
     assert target_gib is not None
@@ -182,12 +204,20 @@ def _run_source_plan(args: argparse.Namespace, *, force_exact: bool = False) -> 
         allow_cross_author=allow_cross,
         allow_local=not is_remote,
     )
+    if index_doc.get("expert_hashes_sha256"):
+        recipe["expert_hashes_sha256"] = str(index_doc["expert_hashes_sha256"])
+        recipe["recipe_sha256"] = canonical_json_sha256({k: v for k, v in recipe.items() if k != "recipe_sha256"})
     return recipe, is_remote
 
 
 def _cmd_index_plan(args: argparse.Namespace) -> int:
     recipe, _ = _run_source_plan(args, force_exact=True)
-    warnings = recipe.get("warnings") or budget_component_warnings(recipe)
+    if "warnings" in recipe:
+        warnings = recipe["warnings"]
+    elif getattr(args, "local_checkpoint", None):
+        warnings = []
+    else:
+        warnings = budget_component_warnings(recipe)
     out_path = getattr(args, "output", None)
     if out_path:
         write_json_atomic(pathlib.Path(out_path), recipe)
@@ -212,7 +242,12 @@ def _cmd_index_plan(args: argparse.Namespace) -> int:
 
 def _cmd_plan_source(args: argparse.Namespace) -> int:
     recipe, _ = _run_source_plan(args)
-    warnings = recipe.get("warnings") or budget_component_warnings(recipe)
+    if "warnings" in recipe:
+        warnings = recipe["warnings"]
+    elif getattr(args, "local_checkpoint", None):
+        warnings = []
+    else:
+        warnings = budget_component_warnings(recipe)
     out_path = getattr(args, "output", None)
     if out_path:
         write_json_atomic(pathlib.Path(out_path), recipe)
@@ -372,6 +407,8 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             bad_plan_flags.append("--budget-component")
         if bool(getattr(args, "allow_cross_author", False)):
             bad_plan_flags.append("--allow-cross-author")
+        if bool(getattr(args, "minimize_diff", False)):
+            bad_plan_flags.append("--minimize-diff")
         if bad_plan_flags:
             raise CliUsageError(
                 f"planning option(s) {', '.join(bad_plan_flags)} cannot be combined with --recipe; "
@@ -380,6 +417,9 @@ def _cmd_mix(args: argparse.Namespace) -> int:
 
     to_hf = getattr(args, "to_hf", None)
     out_dir = getattr(args, "output", None)
+    local_ckpt = getattr(args, "local_checkpoint", None)
+    min_diff = bool(getattr(args, "minimize_diff", False))
+    exp_hashes_arg = getattr(args, "expert_hashes", None)
     if to_hf and out_dir:
         raise CliUsageError("cannot combine -o/--output and --to-hf; specify exactly one destination")
     if not to_hf and not out_dir:
@@ -390,6 +430,22 @@ def _cmd_mix(args: argparse.Namespace) -> int:
         raise CliUsageError("--no-resume and --no-finalize apply only to local -o/--output mixing, not --to-hf")
     if to_hf and getattr(args, "dense_carrier", None):
         raise CliUsageError("--dense-carrier is only supported for local -o/--output mixing, not --to-hf")
+    if min_diff and not local_ckpt:
+        raise CliUsageError("--minimize-diff requires --local-checkpoint DIR")
+    if exp_hashes_arg and not local_ckpt:
+        raise CliUsageError("--expert-hashes requires --local-checkpoint DIR")
+    if local_ckpt:
+        if to_hf:
+            raise CliUsageError("--local-checkpoint is only supported for local -o/--output mixing, not --to-hf")
+        if getattr(args, "dense_carrier", None):
+            raise CliUsageError("cannot combine --local-checkpoint and --dense-carrier")
+        if getattr(args, "base_dir", None):
+            raise CliUsageError(
+                "cannot combine --local-checkpoint and --base-dir "
+                "(complete local checkpoint supplies all non-routed weights)"
+            )
+        if getattr(args, "no_finalize", False):
+            raise CliUsageError("cannot combine --local-checkpoint and --no-finalize")
 
     tok = _resolve_hf_token()
     if recipe_arg:
@@ -413,6 +469,8 @@ def _cmd_mix(args: argparse.Namespace) -> int:
                 finalize=not bool(getattr(args, "no_finalize", False)),
                 base_dir=getattr(args, "base_dir", None),
                 dense_carrier_dir=getattr(args, "dense_carrier", None),
+                local_checkpoint_dir=local_ckpt,
+                expert_hashes_path=exp_hashes_arg,
             )
         print(json.dumps(res, indent=2))
         for w in res.get("warnings") or []:
@@ -442,16 +500,24 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             allow_local=not is_remote,
             base_dir=getattr(args, "base_dir", None),
             dense_carrier_dir=getattr(args, "dense_carrier", None),
+            local_checkpoint_dir=local_ckpt,
+            expert_hashes_path=exp_hashes_arg,
         )
     combined = {"plan": recipe, "mix": res_mix}
     if getattr(args, "json", False):
         print(json.dumps(combined, indent=2))
     else:
         verb = "Dry run" if getattr(args, "dry_run", False) else "Mixed"
+        delta_note = ""
+        if local_ckpt and "remote_delta_bytes" in res_mix:
+            reused_gib = float(res_mix.get("local_reused_bytes", 0)) / float(1 << 30)
+            delta_gib = float(res_mix.get("remote_delta_bytes", 0)) / float(1 << 30)
+            delta_note = f" [local reused {reused_gib:.2f} GiB, remote delta {delta_gib:.2f} GiB]"
+        scope_lbl = "routed" if recipe.get("budget_scope") == "routed_shards_only" else "resident"
         print(
             f"{verb} {recipe['base_model']} ({recipe['avg_quant_bpw']:.2f} bpw, "
-            f"{recipe['weights_gib']:.2f} GiB weights / {recipe['estimated_resident_gib']:.2f} GiB resident) "
-            f"-> {to_hf or out_dir}"
+            f"{recipe['weights_gib']:.2f} GiB weights / {recipe['estimated_resident_gib']:.2f} GiB {scope_lbl})"
+            f"{delta_note} -> {to_hf or out_dir}"
         )
     for w in res_mix.get("warnings") or []:
         print(f"utq mix: warning: {w}", file=sys.stderr)

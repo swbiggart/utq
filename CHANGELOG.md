@@ -15,6 +15,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Python package `utq` [0.1.1] - 2026-12-22
+
+### Added
+
+- **Chunked MoE BF16 dequant + dynamic cuBLAS grouped prefill (`kernels/cuda/`):** Coalesced 128-byte BF16 expert dequant (`utq_dequant_moe_bf16_kernel`, uniform K=1 and mixed `per_expert_bpw` K=2) paired with runtime `dlopen` `cublasGemmGroupedBatchedEx` (`libcublas.so.13` / `libcublas.so.12`, zero hard `libcublas` `DT_NEEDED`, 64 MiB L2-resident scratch). Automatically engages on `utq_cuda_moe_forward_dev_bf16_io` (vLLM) at `m/E >= 112` (controlled by `UTQ_CUDA_MOE_PREFILL_CUBLAS` and `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E`), improving 11,556-token cold prefill by +20.0% on H100 PCIe (17,392 vs 14,496 tok/s) and +11.6% on RTX PRO 6000 (16,468 vs 14,750 tok/s; 18,093 tok/s at 4,367 tokens via `utq bench`) while keeping the decode kernel path unchanged. Deterministic batching (`UTQ_VLLM_DETERMINISTIC_BATCH=1` / `VLLM_BATCH_INVARIANT=1`), CUDA Graph capture, and the asynchronous `utq_cuda_moe_forward_dev_bf16` contract remain unaffected.
+- **Linux disk-backed `mmap` NF4 PLE fallback (`utq.vllm`, `UTQ_VLLM_PLE_MMAP=auto|1|0`, `UTQ_VLLM_PLE_MMAP_DIR`):** Automatically switches NF4 PLE from 10.13 GiB pinned host RAM to eager `posix_fallocate` unlinked-inode `mmap` storage on Linux hosts below 24 GiB total or 15 GiB available RAM. Shared stdlib policy (`utq/_ple_policy.py`) keeps `utq doctor`, `utq serve`, and `utq.vllm` aligned and automatically adds `--enforce-eager` when `mmap` PLE is active.
+- **Keep-alive concurrent `utq mix` Range downloads and progress (`utq/index/_http_keepalive.py`, `utq/index/range_io.py`, `utq/index/_progress.py`):** HTTP/1.1 keep-alive connection pooling with system proxy support and safe idle/eviction handling, concurrent HTTP `Range` worker pool (`UTQ_RANGE_WORKERS`, default 16, clamped `1..32`) for faster remote `utq mix` shard assembly, bounded retries with numeric and HTTP-date `Retry-After` backoff on HTTP 408/425/429/500/502/503/504, atomic CDN URL resolution and generation capture on HTTP 403/410 refresh (preventing stale-generation overwrites under concurrent refresh) with strict cross-origin Bearer stripping, and stderr per-layer progress/ETA (`UTQ_QUIET=1` suppresses output).
+- **Local-checkpoint delta shrink, expand, and domain re-mix (`utq mix --local-checkpoint DIR`, `--minimize-diff`, `--expert-hashes`, `tools/build_reuse_hashes.py`):** Resizes or re-mixes any verified local complete `utq.v1` checkpoint into a new finalized complete checkpoint on CPU without a BF16 base download. Hardlinks shared auxiliary, PLE, and passthrough shards (with atomic `EXDEV` copy fallback), reuses cryptographically proven local routed experts (whole-shard SHA-256 for uniform tiers, optional pinned `UTQEH01` sidecar for mixed K>=2 shards, failing closed to strict partial HTTP `Range` delta fetches on unproven experts), preserves colocated 3D dense tensors, and supports opt-in bounded `--minimize-diff` planning (<= 0.5% predicted loss budget).
+- **Three zero-dependency CLI subcommands (`utq doctor`, `utq serve`, `utq bench`, 20 commands total):**
+  - `utq doctor`: zero-download NVIDIA CUDA and Apple Silicon pre-flight advisor with `docs/hardware-guide.md`-aligned Qwen4 quick picks, `max_fitting` slot, cuBLAS/vLLM/oMLX probes, and exact serve commands.
+  - `utq serve`: unified vLLM / oMLX / MLX launcher with safe memory defaults, `--api-key` redaction in logs/JSON (rejected on Apple backends), and automatic `--enforce-eager` for `mmap` PLE.
+  - `utq bench`: streaming SSE TTFT, prefill, and decode smoke benchmark with HTTPS/loopback enforcement, cross-origin Bearer stripping, strict SSE error/truncation rejection, and automatic `/v1/completions` fallback on HTTP 400.
+
+### Fixed
+
+- Preserved warmed prefill scratch capacity across prefill CUDA Graph captures while honoring `UTQ_CUDA_PRE_CHUNK_SLOTS` bounds (≤ 65,520 slots).
+- Enforced full-chunk fused fallback repeatability if a cuBLAS down-projection fails mid-chunk.
+- Suppressed overlay-only guidance warnings during complete-mode `--local-checkpoint` finalization when assembling a finalized complete checkpoint.
+
+---
+
 ## Python package `utq` [0.1.0] - 2026-12-21
 
 ### Initial release

@@ -30,7 +30,7 @@ from .pack import (
     write_aligned_safetensors_streaming,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 def _pkg_dir() -> pathlib.Path:

@@ -65,9 +65,12 @@ _CLASSIFIED_SAFETY_FLAGS: dict[str, str] = {
 _ALLOWED_STDOUT_MODULES: frozenset[str] = frozenset({
     "card/cli.py",
     "cli/__init__.py",
+    "cli/cmd_bench.py",
+    "cli/cmd_doctor.py",
     "cli/cmd_index.py",
     "cli/cmd_inspect.py",
     "cli/cmd_quant.py",
+    "cli/cmd_serve.py",
     "cli/common.py",
     "eval/cli.py",
     "mlx/cli.py",
@@ -512,10 +515,12 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
             if any("--json" in act.option_strings for act in sp._actions)
         )
         bad_argvs: dict[str, list[str]] = {
+            "bench": ["bench", "--url", "ftp://bad", "--json"],
             "build-encoder": ["build-encoder", "--device", "baddev", "--json"],
             "calibrate": ["calibrate", "./m", "--corpus", "./c.jsonl", "--json"],
             "card": ["card", "--json"],
             "compare": ["compare", "--json"],
+            "doctor": ["doctor", "--vram-gib", "0", "--json"],
             "eval": ["eval", "./m", "--max-sequence-length", "0", "--json"],
             "finalize": ["finalize", "--json"],
             "index build": ["index", "build", "--json"],
@@ -529,6 +534,7 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
             "plan": ["plan", "--json"],
             "quantize": ["quantize", "./m", "-o", "./o", "-b", "bad", "--json"],
             "search": ["search", "--unknown-flag", "--json"],
+            "serve": ["serve", "./m", "--port", "0", "--json"],
             "trace-router": ["trace-router", "--json"],
             "verify": ["verify", "--json"],
         }

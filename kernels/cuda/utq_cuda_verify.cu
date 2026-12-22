@@ -1,17 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 // Live NVIDIA CUDA (sm_86 / sm_89 / sm_120 / sm_121) Verifier & Benchmark for `utq.v1`
 // Mirrors `kernels/metal/utq_metal_verify.mm` bit-for-bit on identical seeds & shards!
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
 #include "kernels_utq.cuh"
 #include "utq_cuda_runtime.h"
+
+extern "C" uint64_t utq_cuda_moe_cublas_proj_count(const UtqCudaCtx* ctx);
+
+static bool verify_env_truthy(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v) return false;
+    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    std::string s;
+    while (*v) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*v++))));
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    return (s == "1" || s == "true" || s == "yes" || s == "on");
+}
+
+static bool verify_cublas_grouped_available() {
+    static const char* const kNames[] = {"libcublas.so.13", "libcublas.so.12", "libcublas.so", nullptr};
+    for (const char* name : kNames) {
+        void* dl = name ? dlopen(name, RTLD_LAZY | RTLD_LOCAL) : RTLD_DEFAULT;
+        if (!dl && name) continue;
+        bool ok = dlsym(dl, "cublasCreate_v2") && dlsym(dl, "cublasDestroy_v2") &&
+                  dlsym(dl, "cublasSetStream_v2") && dlsym(dl, "cublasGemmGroupedBatchedEx");
+        if (dl && name) dlclose(dl);
+        if (ok) return true;
+    }
+    return false;
+}
+
+static float verify_bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
 
 using namespace utq;
 
@@ -1250,41 +1284,106 @@ static int verify_large_m_and_graph(
         CK(cudaMalloc(&d_wts, wts.size() * sizeof(float)));        CK(cudaMemcpy(d_wts, wts.data(),     wts.size() * sizeof(float),        cudaMemcpyHostToDevice));
         CK(cudaMalloc(&d_y,   y_dec.size() * sizeof(float)));
 
-        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 1u, act_mode, limit, lin_beta, d_y) != 0) return 8;
+        const char* prev_cb_env = getenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+        const bool had_prev_cb = (prev_cb_env != nullptr);
+        std::string saved_cb_env = had_prev_cb ? std::string(prev_cb_env) : std::string();
+        auto restore_cb = [&]() {
+            if (had_prev_cb) setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", saved_cb_env.c_str(), 1);
+            else unsetenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+        };
+
+        setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", "0", 1);
+        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 1u, act_mode, limit, lin_beta, d_y) != 0) { restore_cb(); return 8; }
         CK(cudaStreamSynchronize(st));
         CK(cudaMemcpy(y_pre_i8.data(), d_y, y_pre_i8.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 1u, act_mode, limit, lin_beta, d_y) != 0) return 8;
+        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 1u, act_mode, limit, lin_beta, d_y) != 0) { restore_cb(); return 8; }
         CK(cudaStreamSynchronize(st));
         CK(cudaMemcpy(y_pre_i8_2.data(), d_y, y_pre_i8_2.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, d_y) != 0) return 8;
+        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, d_y) != 0) { restore_cb(); return 8; }
         CK(cudaStreamSynchronize(st));
         CK(cudaMemcpy(y_pre_bf16.data(), d_y, y_pre_bf16.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, d_y) != 0) return 8;
+        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, d_y) != 0) { restore_cb(); return 8; }
         CK(cudaStreamSynchronize(st));
         CK(cudaMemcpy(y_pre_bf16_2.data(), d_y, y_pre_bf16_2.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-        CK(cudaFree(d_x)); CK(cudaFree(d_ids)); CK(cudaFree(d_wts)); CK(cudaFree(d_y));
+        std::vector<uint16_t> y_pre_cb_bf16(y_dec.size()), y_pre_cb_bf16_2(y_dec.size());
+        uint16_t* d_y_bf16 = nullptr;
+        CK(cudaMalloc(&d_y_bf16, y_dec.size() * sizeof(uint16_t)));
+        const char* prev_cs_env = getenv("UTQ_CUDA_PRE_CHUNK_SLOTS");
+        const bool had_prev_cs = (prev_cs_env != nullptr);
+        std::string saved_cs_env = had_prev_cs ? std::string(prev_cs_env) : std::string();
+        auto restore_all = [&]() {
+            restore_cb();
+            if (had_prev_cs) setenv("UTQ_CUDA_PRE_CHUNK_SLOTS", saved_cs_env.c_str(), 1);
+            else unsetenv("UTQ_CUDA_PRE_CHUNK_SLOTS");
+        };
+        const bool det_batch_active = verify_env_truthy("UTQ_VLLM_DETERMINISTIC_BATCH") ||
+                                      verify_env_truthy("VLLM_BATCH_INVARIANT");
+        const bool expect_cublas = !det_batch_active && verify_cublas_grouped_available();
 
+        setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", "1", 1);
+        if (n_tok >= 512u) setenv("UTQ_CUDA_PRE_CHUNK_SLOTS", "512", 1); // exercises multi-chunk cuBLAS path!
+        // Async dev_bf16 API MUST stay strictly free of cuBLAS D2H/sync even when forced=1!
+        const uint64_t cb_forced_async0 = utq_cuda_moe_cublas_proj_count(rctx);
+        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, d_y) != 0) {
+            CK(cudaFree(d_y_bf16)); restore_all(); return 8;
+        }
+        CK(cudaStreamSynchronize(st));
+        const uint64_t cb_forced_async_delta = utq_cuda_moe_cublas_proj_count(rctx) - cb_forced_async0;
+
+        // Eligible dev_bf16_io entry point exercises forced cuBLAS (or fused fallback when unavailable/deterministic).
+        const uint64_t cb_before = utq_cuda_moe_cublas_proj_count(rctx);
+        if (utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, H, d_y_bf16) != 0) {
+            CK(cudaFree(d_y_bf16)); restore_all(); return 8;
+        }
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(y_pre_cb_bf16.data(), d_y_bf16, y_pre_cb_bf16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        const uint64_t cb_mid = utq_cuda_moe_cublas_proj_count(rctx);
+
+        if (utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_x, d_ids, d_wts, n_tok, topk, 2u, act_mode, limit, lin_beta, H, d_y_bf16) != 0) {
+            CK(cudaFree(d_y_bf16)); restore_all(); return 8;
+        }
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(y_pre_cb_bf16_2.data(), d_y_bf16, y_pre_cb_bf16_2.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        const uint64_t cb_after = utq_cuda_moe_cublas_proj_count(rctx);
+        restore_all();
+
+        CK(cudaFree(d_x)); CK(cudaFree(d_ids)); CK(cudaFree(d_wts)); CK(cudaFree(d_y)); CK(cudaFree(d_y_bf16));
+
+        const uint64_t min_expected_projs = (n_tok >= 512u && topk >= 2u) ? 6u : 3u;
+        bool cb_exec_ok = (cb_forced_async_delta == 0u) && (
+            expect_cublas
+                ? ((cb_mid - cb_before >= min_expected_projs) && (cb_after - cb_mid >= min_expected_projs))
+                : ((cb_mid == cb_before) && (cb_after == cb_mid))
+        );
         bool rep_i8_ok   = (memcmp(y_pre_i8.data(),   y_pre_i8_2.data(),   y_pre_i8.size() * sizeof(float)) == 0);
         bool rep_bf16_ok = (memcmp(y_pre_bf16.data(), y_pre_bf16_2.data(), y_pre_bf16.size() * sizeof(float)) == 0);
-        double e2_i8 = 0.0, e2_bf16 = 0.0, r2 = 0.0;
+        bool rep_cb_ok   = (memcmp(y_pre_cb_bf16.data(), y_pre_cb_bf16_2.data(), y_pre_cb_bf16.size() * sizeof(uint16_t)) == 0);
+        double e2_i8 = 0.0, e2_bf16 = 0.0, e2_cb = 0.0, r2 = 0.0;
         bool all_fin = true;
         for (size_t i = 0; i < y_dec.size(); ++i) {
-            if (!std::isfinite(y_pre_i8[i]) || !std::isfinite(y_pre_bf16[i])) all_fin = false;
+            float y_cb = verify_bf16_to_f32(y_pre_cb_bf16[i]);
+            if (!std::isfinite(y_pre_i8[i]) || !std::isfinite(y_pre_bf16[i]) || !std::isfinite(y_cb)) all_fin = false;
             double di8 = double(y_pre_i8[i]) - double(y_dec[i]);
             double dbf = double(y_pre_bf16[i]) - double(y_dec[i]);
+            double dcb = double(y_cb) - double(y_dec[i]);
             e2_i8   += di8 * di8;
             e2_bf16 += dbf * dbf;
+            e2_cb   += dcb * dcb;
             r2      += double(y_dec[i]) * double(y_dec[i]);
         }
         double rel_i8   = (r2 > 0.0) ? sqrt(e2_i8 / r2) : 1.0;
         double rel_bf16 = (r2 > 0.0) ? sqrt(e2_bf16 / r2) : 1.0;
-        bool ok = all_fin && rep_i8_ok && rep_bf16_ok && rel_i8 < 2.5e-2 && rel_bf16 < 5e-4;
-        printf("  [%s] %s Prefill M=%3u (dev_bf16): TC-I8 rel=%.2e (rep=%d) | TC-BF16 rel=%.2e (rep=%d)\n",
-               ok ? "PASS" : "FAIL", label, n_tok, rel_i8, int(rep_i8_ok), rel_bf16, int(rep_bf16_ok));
+        double rel_cb   = (r2 > 0.0) ? sqrt(e2_cb / r2) : 1.0;
+        bool ok = all_fin && cb_exec_ok && rep_i8_ok && rep_bf16_ok && rep_cb_ok &&
+                  rel_i8 < 2.5e-2 && rel_bf16 < 5e-4 && rel_cb < 1.0e-2;
+        printf("  [%s] %s Prefill M=%3u (dev_bf16/io): TC-I8 rel=%.2e (rep=%d) | TC-BF16 rel=%.2e (rep=%d) | cuBLAS-BF16 rel=%.2e (rep=%d projs=%llu async_forced=%llu req_cb=%d)\n",
+               ok ? "PASS" : "FAIL", label, n_tok, rel_i8, int(rep_i8_ok), rel_bf16, int(rep_bf16_ok),
+               rel_cb, int(rep_cb_ok), static_cast<unsigned long long>(cb_mid - cb_before),
+               static_cast<unsigned long long>(cb_forced_async_delta), int(expect_cublas));
         if (!ok) return 8;
     }
 
@@ -1297,10 +1396,105 @@ static int verify_large_m_and_graph(
     printf("  [%s] %s Decode CUDA Graph replay after M=300 & M=512 prefill (0-ULP exact=%d)\n",
            graph_ok ? "PASS" : "FAIL", label, int(graph_ok));
 
+    // 4. Verify dev_bf16 stays strictly async in auto mode AND prefill graph capture preserves
+    //    warmed chunk capacity for subsequent long auto-cuBLAS prefill on dev_bf16_io.
+    bool pgraph_ok = true;
+    {
+        const uint32_t long_tok = (4096u / std::max(1u, topk)) + 128u; // > PRE_CHUNK_SLOTS (4096) slots
+        const uint32_t cap_tok  = 32u;
+        std::vector<uint16_t> h_lx(size_t(long_tok) * H), h_py0(size_t(cap_tok) * H), h_py1(size_t(cap_tok) * H);
+        std::vector<uint32_t> h_lids(size_t(long_tok) * topk);
+        std::vector<float>    h_lwts(size_t(long_tok) * topk);
+        for (size_t i = 0; i < h_lx.size(); ++i) h_lx[i] = f32_to_bf16_rne(float(int((i * 17u + 3u) % 23u) - 11) * 0.04f);
+        for (uint32_t t = 0; t < long_tok; ++t) {
+            for (uint32_t k = 0; k < topk; ++k) {
+                h_lids[size_t(t) * topk + k] = (t * 7u + k * 3u) % E;
+                h_lwts[size_t(t) * topk + k] = 1.0f / float(topk);
+            }
+        }
+        uint16_t *d_lx = nullptr, *d_ly_bf16 = nullptr;
+        uint32_t *d_lids = nullptr;
+        float    *d_lwts = nullptr, *d_ly_f32 = nullptr;
+        CK(cudaMalloc(&d_lx,      h_lx.size() * sizeof(uint16_t)));
+        CK(cudaMalloc(&d_lids,    h_lids.size() * sizeof(uint32_t)));
+        CK(cudaMalloc(&d_lwts,    h_lwts.size() * sizeof(float)));
+        CK(cudaMalloc(&d_ly_bf16, h_lx.size() * sizeof(uint16_t)));
+        CK(cudaMalloc(&d_ly_f32,  h_lx.size() * sizeof(float)));
+        CK(cudaMemcpy(d_lx,   h_lx.data(),   h_lx.size() * sizeof(uint16_t),   cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_lids, h_lids.data(), h_lids.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_lwts, h_lwts.data(), h_lwts.size() * sizeof(float),    cudaMemcpyHostToDevice));
+
+        const char* prev_cb = getenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+        const char* prev_me = getenv("UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E");
+        const char* prev_cs = getenv("UTQ_CUDA_PRE_CHUNK_SLOTS");
+        std::string saved_cb = prev_cb ? prev_cb : "";
+        std::string saved_me = prev_me ? prev_me : "";
+        std::string saved_cs = prev_cs ? prev_cs : "";
+        const bool had_cb = (prev_cb != nullptr), had_me = (prev_me != nullptr), had_cs = (prev_cs != nullptr);
+        auto restore_env = [&]() {
+            if (had_cb) setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", saved_cb.c_str(), 1);
+            else unsetenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+            if (had_me) setenv("UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E", saved_me.c_str(), 1);
+            else unsetenv("UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E");
+            if (had_cs) setenv("UTQ_CUDA_PRE_CHUNK_SLOTS", saved_cs.c_str(), 1);
+            else unsetenv("UTQ_CUDA_PRE_CHUNK_SLOTS");
+        };
+        unsetenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+        unsetenv("UTQ_CUDA_PRE_CHUNK_SLOTS");
+        setenv("UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E", "1", 1);
+
+        // 4a. Warm large prefill scratch on dev_bf16 and verify auto mode stays async (0 cuBLAS calls).
+        const uint64_t cb_async0 = utq_cuda_moe_cublas_proj_count(rctx);
+        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_lx, d_lids, d_lwts, long_tok, topk, 2u, act_mode, limit, lin_beta, d_ly_f32) != 0) { restore_env(); return 8; }
+        CK(cudaStreamSynchronize(st));
+        const uint64_t cb_async_delta = utq_cuda_moe_cublas_proj_count(rctx) - cb_async0;
+
+        // 4b. Capture a real prefill CUDA Graph on dev_bf16_io (sets pre_graph_captured = true).
+        cudaGraph_t pgraph = nullptr;
+        cudaGraphExec_t pexec = nullptr;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        if (utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_lx, d_lids, d_lwts, cap_tok, topk, 2u, act_mode, limit, lin_beta, H, d_ly_bf16) != 0) { restore_env(); return 8; }
+        CK(cudaStreamEndCapture(st, &pgraph));
+        CK(cudaGraphInstantiate(&pexec, pgraph, nullptr, nullptr, 0));
+        CK(cudaGraphDestroy(pgraph));
+        CK(cudaGraphLaunch(pexec, st));
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(h_py0.data(), d_ly_bf16, h_py0.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        // 4c. Long auto-cuBLAS prefill (> 4096 slots) AFTER prefill graph capture MUST stay 1 chunk (projs == 3).
+        const uint64_t cb_post0 = utq_cuda_moe_cublas_proj_count(rctx);
+        if (utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_lx, d_lids, d_lwts, long_tok, topk, 2u, act_mode, limit, lin_beta, H, d_ly_bf16) != 0) { restore_env(); return 8; }
+        CK(cudaStreamSynchronize(st));
+        const uint64_t cb_post_delta = utq_cuda_moe_cublas_proj_count(rctx) - cb_post0;
+
+        // 4d. Replay captured prefill CUDA Graph (0-ULP exact, no UAF).
+        CK(cudaMemsetAsync(d_ly_bf16, 0, h_py0.size() * sizeof(uint16_t), st));
+        CK(cudaGraphLaunch(pexec, st));
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(h_py1.data(), d_ly_bf16, h_py1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        restore_env();
+
+        const bool expect_cb_post = !verify_env_truthy("UTQ_VLLM_DETERMINISTIC_BATCH") &&
+                                    !verify_env_truthy("VLLM_BATCH_INVARIANT") &&
+                                    verify_cublas_grouped_available();
+        const uint64_t expected_post_projs = expect_cb_post ? 3u : 0u;
+        const bool pgraph_exact = (memcmp(h_py0.data(), h_py1.data(), h_py0.size() * sizeof(uint16_t)) == 0);
+        pgraph_ok = (cb_async_delta == 0u) && (cb_post_delta == expected_post_projs) && pgraph_exact;
+        printf("  [%s] %s Post-Prefill-Graph Long Prefill (dev_bf16 async_projs=%llu | dev_bf16_io 1-chunk projs=%llu exp=%llu | pgraph 0-ULP=%d)\n",
+               pgraph_ok ? "PASS" : "FAIL", label,
+               static_cast<unsigned long long>(cb_async_delta),
+               static_cast<unsigned long long>(cb_post_delta),
+               static_cast<unsigned long long>(expected_post_projs),
+               int(pgraph_exact));
+
+        CK(cudaGraphExecDestroy(pexec));
+        CK(cudaFree(d_lx)); CK(cudaFree(d_lids)); CK(cudaFree(d_lwts)); CK(cudaFree(d_ly_bf16)); CK(cudaFree(d_ly_f32));
+    }
+
     CK(cudaGraphExecDestroy(exec));
     CK(cudaFree(d_gx)); CK(cudaFree(d_gids)); CK(cudaFree(d_gwts)); CK(cudaFree(d_gy));
     CK(cudaStreamDestroy(st));
-    return graph_ok ? 0 : 8;
+    return (graph_ok && pgraph_ok) ? 0 : 8;
 }
 
 int main(int argc, char** argv) {
