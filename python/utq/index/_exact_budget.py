@@ -139,35 +139,46 @@ def resolve_dense_carrier_overheads(
     source_stats: dict[str, Any],
     source_keys: Sequence[str],
     roles_by_layer: dict[str, tuple[str, str, str]],
+    *,
+    layer_paths_by_layer: dict[str, pathlib.Path] | None = None,
 ) -> dict[str, int] | None:
-    """Measure exact per-layer non-trellis shard overhead from a local `--dense-carrier` directory."""
-    if dense_carrier_dir is None:
+    """Measure exact per-layer non-trellis shard overhead from a local `--dense-carrier` or `--local-checkpoint` dir."""
+    if dense_carrier_dir is None and layer_paths_by_layer is None:
         return None
-    cdir = pathlib.Path(dense_carrier_dir).expanduser().resolve()
-    if not cdir.is_dir():
+    cdir = pathlib.Path(dense_carrier_dir).expanduser().resolve() if dense_carrier_dir is not None else None
+    if cdir is not None and not cdir.is_dir():
         raise FileNotFoundError(f"Dense carrier directory does not exist: {cdir}")
     out: dict[str, int] = {}
     for lkey in common_layers:
-        fn = str(sources[0]["shards"][lkey]["filename"])
-        sp = cdir / fn
+        if layer_paths_by_layer is not None and lkey in layer_paths_by_layer:
+            sp = layer_paths_by_layer[lkey]
+        else:
+            assert cdir is not None
+            fn = str(sources[0]["shards"][lkey]["filename"])
+            sp = cdir / fn
         if not sp.is_file():
             raise FileNotFoundError(f"Dense carrier missing shard for layer {lkey}: {sp}")
         hdr, _, _ = read_safetensors_header(sp)
-        trellis_bytes = 0
+        routed_var_bytes = 0
         for k, v in hdr.items():
-            if k == "__metadata__" or not k.endswith(".trellis"):
+            if k == "__metadata__" or not isinstance(v, dict):
                 continue
             shp = v.get("shape") or []
-            if len(shp) == 4:
-                offs = v.get("data_offsets") or [0, 0]
-                trellis_bytes += max(0, int(offs[1]) - int(offs[0]))
-        if trellis_bytes <= 0:
+            offs = v.get("data_offsets") or [0, 0]
+            span = max(0, int(offs[1]) - int(offs[0]))
+            if (k.endswith(".trellis") and len(shp) == 4) or k.endswith(
+                (".trellis_flat", ".expert_bpw_x2", ".expert_codebook_id")
+            ):
+                routed_var_bytes += span
+        if routed_var_bytes <= 0:
             p0 = source_stats[source_keys[0]]
             lay_map = p0["layers"] if ("layers" in p0 and lkey not in p0) else p0
             projs = lay_map[lkey]["projections"]
             roles = roles_by_layer[lkey]
-            trellis_bytes = sum(int(projs[r]["num_experts"]) * int(projs[r]["trellis_bytes_per_expert"]) for r in roles)
-        out[lkey] = max(_SHARD_HEADER_PAD, int(sp.stat().st_size) - trellis_bytes)
+            routed_var_bytes = sum(
+                int(projs[r]["num_experts"]) * int(projs[r]["trellis_bytes_per_expert"]) for r in roles
+            )
+        out[lkey] = max(_SHARD_HEADER_PAD, int(sp.stat().st_size) - routed_var_bytes)
     return out
 
 

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
-import shutil
+import tempfile
 from typing import Any
 
 from .._core.compat import check_sources_compatible, shard_compat_fingerprint_from_header
@@ -68,7 +69,10 @@ def _append_dense_carrier_layer(
                 f"Dense carrier {c_path} compat_fingerprint={c_fp!r} disagrees with MoE donor {r_fp!r}"
             )
         r_meta = dict(ref_hdr.get("__metadata__", {}) or {})
-        check_sources_compatible([(str(c_path), c_meta), (f"moe_donor:L{lkey}", r_meta)], require_weight_fp=False)
+        c_check = dict(c_meta)
+        if c_check.get("scope") == "all" and r_meta.get("scope") == "experts":
+            r_meta["scope"] = "all"
+        check_sources_compatible([(str(c_path), c_check), (f"moe_donor:L{lkey}", r_meta)], require_weight_fp=False)
     c_cb_map = json.loads(c_meta.get("codebook_map_json", "{}"))
     c_rate_map = json.loads(c_meta.get("bpw_x2_map_json", "{}"))
     c_su_al = json.loads(c_meta.get("signs_alias_json", "{}"))
@@ -121,7 +125,21 @@ def _copy_dense_carrier_aux_shards(
         aux_src = require_safe_rel_path(dense_carrier_dir, aux_name, "dense_carrier_aux")
         if aux_src.is_file():
             aux_dst = assert_safe_output_file(odir / aux_name, "dense_carrier_aux", root=odir)
-            shutil.copy2(aux_src, aux_dst)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{aux_name}.", suffix=".tmp", dir=str(odir))
+            tmp_p = pathlib.Path(tmp_name)
+            try:
+                with aux_src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
+                    while True:
+                        chunk = fin.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        fout.write(chunk)
+                    fout.flush()
+                    os.fsync(fout.fileno())
+                os.replace(tmp_p, aux_dst)
+            except Exception:
+                tmp_p.unlink(missing_ok=True)
+                raise
             expected_filenames.add(aux_name)
             expected_paths.append(aux_dst)
             expected_shas[aux_name] = _sha256_file(aux_dst)

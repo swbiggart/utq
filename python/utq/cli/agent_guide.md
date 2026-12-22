@@ -4,9 +4,9 @@
 
 ## Cost tiers & consent rules
 
-- **T0 (run freely, read-only):** `--help`, `--version`, `--agent-guide`, `plan` (stdout), `search`, `index verify`, `inspect`, `verify`, `compare`, `codebooks`, `card` (stdout), `mix --dry-run` (reads headers/metadata only; remote Hub specs may cache manifests locally).
+- **T0 (run freely, read-only):** `--help`, `--version`, `--agent-guide`, `doctor`, `serve --dry-run`, `plan` (stdout), `search`, `index verify`, `inspect`, `verify`, `compare`, `codebooks`, `card` (stdout), `mix --dry-run` (reads headers/metadata only; remote Hub specs may cache manifests locally).
 - **T1 (writes local files/GiBs, no GPU):** `plan -o` (local JSON metadata), `finalize --base-dir`, `index build`, `mix -o`, `card -o`.
-- **T2 (summarize cost & ask human first):** `calibrate`, `quantize`, `index stats`, `trace-router`, `eval`, `build-encoder`, `mlx generate`, `mlx serve`, `omlx serve`, or passing a remote Hub repo ID.
+- **T2 (summarize cost & ask human first):** `calibrate`, `quantize`, `index stats`, `trace-router`, `eval`, `build-encoder`, `serve`, `bench`, `mlx generate`, `mlx serve`, `omlx serve`, or passing a remote Hub repo ID.
 - **T3 (never without explicit human approval):** uploading to Hugging Face/PyPI (`--to-hf`, `--public`), deleting outputs/Hessians/teacher caches/pools, `sudo` (including `sysctl iogpu.wired_limit_mb`), any `--allow-*` flag, `--trust-remote-code`, `UTQ_OMLX_TRUST_DIR`, `--no-resume`, risky native/override env vars (`UTQ_ALLOW_*`, `*_LIB`, `*METALLIB`, `UTQ_SRC_DIR`, `UTQ_NVCC`, `UTQ_CLANGXX`, `UTQ_BASE_MODEL_DIR`), binding servers beyond `127.0.0.1`, or upgrading `torch`/`vllm`/`mlx-lm`/`transformers`.
 - **Before T2, present a cost summary:** target backend/GPUs/VRAM, source & output GiB from `utq plan`, Hessian pack size, `df -P` free space & same-mount `--shard-pool` check, and the exact command.
 
@@ -14,10 +14,8 @@
 
 ```bash
 utq --version
-python3 -c 'import importlib.util as u; print({p: bool(u.find_spec(p)) for p in ("torch","transformers","safetensors","accelerate","vllm","mlx_lm")})'
-nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader 2>/dev/null || true
-command -v nvcc || true
-xcode-select -p 2>/dev/null && sysctl -n vm.swapusage hw.memsize 2>/dev/null || true
+utq doctor --json
+utq serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --dry-run --json
 df -P .
 ```
 
@@ -67,9 +65,10 @@ utq omlx serve --model-dir ./models --host 127.0.0.1
 utq mlx serve ./model-utq-16g --base-dir ./model-bf16 --host 127.0.0.1 --port 8080
 ```
 
-### 5. Paired evaluation and comparison
+### 5. Live serving smoke and paired evaluation (T2 — ask human first)
 
 ```bash
+utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048 --json
 CUDA_DEVICE_ORDER=PCI_BUS_ID utq eval ./model-utq-16g --teacher ./model-bf16 --teacher-revision "${TEACHER_COMMIT:?Set TEACHER_COMMIT first}" --teacher-cache ./tcache --panel ./panel.jsonl --device cuda:0 --output-json ./eval_a.json
 utq compare ./eval_a.json ./eval_b.json --json
 ```
@@ -106,15 +105,15 @@ utq compare ./eval_a.json ./eval_b.json --json
 
 ## Environment variables
 
-- **Safe as needed:** `UTQ_CACHE_DIR`, `NO_COLOR`, `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER`, `HF_HOME`, `VLLM_PLUGINS` (set `VLLM_PLUGINS=""` to disable vLLM auto-discovery).
-- **Tuning `UTQ_*` (leave unset by default):** `UTQ_PREFILL_THRESHOLD`, `UTQ_MOE_PREFILL_THRESHOLD`, `UTQ_MOE_PREFILL_MODE`, `UTQ_CUDA_DEQUANT_WORKSPACE_MIB`, `UTQ_CUDA_DECODE_SPLIT_K`, `UTQ_VLLM_MATERIALIZE_EMBEDDING`, `UTQ_MLX_EXACT_FP32`, `UTQ_MLX_DISABLE_NAX`, `UTQ_MLX_STREAM_LARGE_PROJECTIONS`, `UTQ_MLX_LAYOUT`, `UTQ_METAL_LAYOUT`, `UTQ_CUDA_ARCH`, `UTQ_ENCODER_SLOTS`, `UTQ_METAL_ENCODER_THREADGROUP_SIZE`.
+- **Safe as needed:** `UTQ_CACHE_DIR`, `UTQ_QUIET`, `UTQ_RANGE_WORKERS`, `NO_COLOR`, `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER`, `HF_HOME`, `VLLM_PLUGINS` (set `VLLM_PLUGINS=""` to disable vLLM auto-discovery).
+- **Tuning `UTQ_*` (leave unset by default):** `UTQ_PREFILL_THRESHOLD`, `UTQ_MOE_PREFILL_THRESHOLD`, `UTQ_MOE_PREFILL_MODE`, `UTQ_CUDA_DEQUANT_WORKSPACE_MIB`, `UTQ_CUDA_DECODE_SPLIT_K`, `UTQ_CUDA_PRE_CHUNK_SLOTS`, `UTQ_CUDA_MOE_PREFILL_CUBLAS`, `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E`, `UTQ_VLLM_MATERIALIZE_EMBEDDING`, `UTQ_VLLM_PLE_MMAP`, `UTQ_VLLM_PLE_MMAP_DIR`, `UTQ_MLX_EXACT_FP32`, `UTQ_MLX_DISABLE_NAX`, `UTQ_MLX_STREAM_LARGE_PROJECTIONS`, `UTQ_MLX_LAYOUT`, `UTQ_METAL_LAYOUT`, `UTQ_CUDA_ARCH`, `UTQ_ENCODER_SLOTS`, `UTQ_METAL_ENCODER_THREADGROUP_SIZE`.
 - **Risky overrides (T3 approval required):** `UTQ_ALLOW_*`, `*_LIB`, `*METALLIB`, `UTQ_SRC_DIR`, `UTQ_NVCC`, `UTQ_CLANGXX`, `UTQ_BASE_MODEL_DIR`.
 
 ## Local checkpoint assembly
 
 ```bash
 utq index build --source ./low --source ./high -o ./utq_index.json
-utq index verify ./utq_index.json --json
 utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --max-k 2 -o ./recipe.json
 utq mix --recipe ./recipe.json -o ./mixed --dry-run
+utq mix --local-checkpoint ./ckpt-19g --index ./utq_index.json --target-gib 16 --minimize-diff -o ./ckpt-16g --dry-run
 ```

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "utq"
-version = "0.1.0"
+version = "0.1.1"
 description = "UTQ (Unified Trellis Quantization, utq.v1): open 1.5-6.0 bpw cross-backend CUDA + Metal quantization format and quantizer"
 readme = "README.md"
 license = "Apache-2.0"
@@ -135,7 +135,7 @@ utq = ["_libs/*.so", "_libs/*.dylib", "_libs/*.metallib"]
 
 [tool.setuptools.data-files]
 "share/utq" = ["SPEC.md", "INTEGRATING.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
-"share/utq/tools" = ["tools/repack_wire_names.py"]
+"share/utq/tools" = ["tools/repack_wire_names.py", "tools/build_reuse_hashes.py"]
 
 [tool.ruff]
 # Style target for newly authored/edited code; E501 is intentionally omitted from lint select

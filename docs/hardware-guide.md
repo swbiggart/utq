@@ -2,7 +2,7 @@
 
 Encoding your own model instead? See [Encode a model](../README.md#encode-a-model).
 
-Verified on the final UTQ 0.1.0 wheel on **RTX 5090**, **RTX PRO 6000 Max-Q**, **RTX 4090**, **RTX 5080**, **M5 Ultra**, **M5 Max**, and **M4 Pro**. Wheel digests and earlier pre-release checks (H100, A100, RTX 3090) are in [verification.md](verification.md).
+Verified on UTQ 0.1.0 / 0.1.1 wheels across **RTX 5090**, **RTX PRO 6000 Max-Q**, **RTX 4090**, **RTX 5080**, **H100 PCIe**, **A100 SXM4**, **RTX 3090**, **M5 Ultra**, **M5 Max**, and **M4 Pro** (all five NVIDIA architectures sm_80, sm_86, sm_89, sm_90, sm_120 plus Apple Silicon). Run `utq doctor` locally for a zero-download hardware check and exact serve command. Wheel digests and full receipts are in [verification.md](verification.md).
 
 ## Quick picks
 
@@ -32,18 +32,18 @@ utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 docker run --gpus all --rm -it --ipc=host -p 127.0.0.1:8000:8000 \
   -v "$PWD/qwen4-utq-4.0bpw-19G:/model:ro" \
   --entrypoint bash vllm/vllm-openai:nightly-x86_64 -c '
-    pip install -q utq==0.1.0 && \
+    pip install -q utq==0.1.1 && \
     vllm serve /model --trust-remote-code --max-model-len 16384
   '
 
 # 3. Apple Silicon: oMLX 0.8.7 wrapper (point --model-dir at the parent directory
 #    containing your checkpoint; review checkpoint code before setting UTQ_OMLX_TRUST_DIR)
-python -m pip install --no-deps utq==0.1.0
+python -m pip install --no-deps utq==0.1.1
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # 4. Standalone MLX for Qwen4 needs tiktoken and xgrammar
-python -m pip install "utq[mlx,vlm]==0.1.0" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar
 ```
 
 - **16 GB GPUs:** serve 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off.
@@ -54,35 +54,38 @@ python -m pip install "utq[mlx,vlm]==0.1.0" tiktoken xgrammar
 | Hugging Face repo (`swbiggart/...`) | Kind | Active GPU (text / non-PLE) | Weight files (with NF4 PLE) | NVIDIA CUDA fit | Apple Silicon unified memory |
 |---|---|---:|---:|---|---|
 | [Qwen4-35B-A3B-UTQ-2.0bpw-12G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-2.0bpw-12G) | Uniform (K=1) | 10.14 / 11.40 GiB | 21.54 GiB | **16 GB** (RTX 5080, LM-only, 48.4K KV) | 16–24 GB |
-| [Qwen4-35B-A3B-UTQ-3.0bpw-16G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.0bpw-16G) | Uniform (K=1) | 14.03 / 15.29 GiB | 25.42 GiB | 24 GB *(estimated, max KV)* | 24–32 GB |
-| [Qwen4-35B-A3B-UTQ-3.6bpw-18G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.6bpw-18G) | Per-expert (K=2, 3.59 bpw) | 16.22 / 17.48 GiB | 27.62 GiB | **24 GB** (RTX 4090, Full VLM, 38.2K KV) | 32–48 GB (M4 Pro 48 GB) |
+| [Qwen4-35B-A3B-UTQ-3.0bpw-16G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.0bpw-16G) | Uniform (K=1) | 14.03 / 15.29 GiB | 25.42 GiB | **24 GB** (RTX 3090, Full VLM, 129.5K KV) | 24–32 GB |
+| [Qwen4-35B-A3B-UTQ-3.6bpw-18G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.6bpw-18G) | Per-expert (K=2, 3.59 bpw) | 16.22 / 17.48 GiB | 27.62 GiB | **24 GB** (RTX 4090 / RTX 3090, Full VLM, 38.2K–44.5K KV) | 32–48 GB (M4 Pro 48 GB) |
 | [Qwen4-35B-A3B-UTQ-4.0bpw-19G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G) | Per-expert (K=2, 4.00 bpw) | 17.78 / 19.04 GiB | 29.17 GiB | **32 GB** (RTX 5090, 260K KV / 138K MTP-1) · 24 GB *(estimated, LM-only)* | **36–48 GB** (M4 Pro) · **64–128 GB** (M5 Max) |
 | [Qwen4-35B-A3B-UTQ-4.7bpw-22G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-4.7bpw-22G) | Per-expert (K=2, 4.72 bpw) | 20.62 / 21.88 GiB | 32.02 GiB | **32 GB** (RTX 5090, 158K KV / 74K MTP-1) | 48–64 GB |
 | [Qwen4-35B-A3B-UTQ-5.0bpw-23G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-5.0bpw-23G) | Uniform (K=1) | 21.66 / 22.92 GiB | 33.05 GiB | 32 GB+ | 48–64 GB+ |
 
-## What ran on each machine (final 0.1.0 wheel)
+## What ran on each machine (0.1.0 / 0.1.1 wheels)
 
 | Machine | Recommended slot | Measured checkpoint | C=1 (Undrafted / MTP) | Key results |
 |---|---|---|---|---|
-| **RTX 5080 · 16 GB** | 2.0bpw-12G | 2.0bpw-12G (LM-only) | **208.5** / — | 562 C=4, 696 C=8, 8.6K long PF, **48.4K KV** (2.91 GiB), 15.0 GiB RSS |
+| **RTX 5080 · 16 GB** (sm_120) | 2.0bpw-12G | 2.0bpw-12G (LM-only) | **208.5** / — | 562 C=4, 696 C=8, 8.6K long PF, **48.4K KV** (2.91 GiB), 15.0 GiB RSS |
+| **RTX 3090 · 24 GB** (sm_86, 0.1.1) | 3.6bpw-18G (VLM) / 3.0bpw-16G (max KV) | 3.6bpw-18G · 3.0bpw-16G (Full VLM) | **131.4** / — · **142.0** / — | 328 / 349 C=4, 451 / 437 C=8, 5.3K / 5.4K long PF, **44.5K / 129.5K KV**, 14.7–15.1 GiB RSS, VLM PASS |
 | **RTX 4090 · 24 GB** (sm_89) | 3.6bpw-18G (VLM) / 4.0bpw-19G *(est. LM-only)* | 3.6bpw-18G (Full VLM) | **196.4** / — | 531 C=4, 762 C=8, 11.7K long PF, **38.2K KV** (1.90 GiB), 14.8 GiB RSS, VLM PASS |
 | **RTX 5090 · 32 GB** (sm_120) | 4.0bpw-19G or 4.7bpw-22G | 4.0bpw-19G · 4.7bpw-22G | **248.0 / 342.6** · **246.4 / 346.4** | 663 / 632 C=4, **912** / 883 C=8, 14.4K / 14.8K long PF, **260K / 158K KV** (138K / 74K MTP-1), 15.2–15.5 GiB RSS, VLM PASS |
-| **RTX PRO 6000 Max-Q · 96 GB** | 5.0bpw-23G or 4.7bpw-22G | 4.0bpw-19G (`nightly` / `qwen4`) | **238.3 / 333.6** · **226.0 / 293.9** | 650 C=4, 708 / 820 C=8, 15.1K long PF, 2.24M KV, 15.6 GiB RSS (`nightly`) / ~22.1 GiB (`qwen4`), VLM PASS |
+| **A100 SXM4 · 40 GB** (sm_80, 0.1.1) | 5.0bpw-23G or 4.7bpw-22G | 4.0bpw-19G (Full VLM) | **133.1 / 186.8** | 91.5% MTP-1 accept, 340 C=4, 448 C=8, 9.1K long PF, **493K KV** (13.8 GiB), 15.2 GiB RSS, VLM PASS |
+| **H100 PCIe · 80 GB** (sm_90, 0.1.1) | 5.0bpw-23G or 4.7bpw-22G | 4.0bpw-19G (Full VLM) | **163.1 / 217.5** | 85.3% MTP-1 accept, 410 C=4, 430 C=8, **17.4K long PF** (+20.0% cuBLAS), **1.76M KV** (48.4 GiB), 15.2 GiB RSS, VLM PASS |
+| **RTX PRO 6000 Max-Q · 96 GB** (sm_120) | 5.0bpw-23G or 4.7bpw-22G | 4.0bpw-19G (`nightly` 0.1.1 / 0.1.0) | **227.1 / 311.5** · **238.3 / 333.6** | 614–650 C=4, 620–708 C=8 (`nightly`; 820 on `qwen4`), **16.5K long PF** (+11.6% cuBLAS; 18.1K at 4.4K via `utq bench`), 2.22M–2.24M KV, 15.5 GiB RSS, VLM PASS |
 | **M4 Pro · 48 GB** | 3.6bpw-18G or 4.0bpw-19G | 3.6bpw-18G · 4.0bpw-19G | **54.7 / 60.5** · **53.0** / — | SSD NF4 PLE, 3.0 / 3.1 GiB process RSS, 797 / 778 long PF, 8/8 exact cold==warm (384 / 236 ms), +0 MB swap |
 | **M5 Max · 128 GB** | 4.0bpw-19G or 4.7bpw-22G | 4.0bpw-19G · 4.5bpw (Sources) | **103.1 / 117.4** · **96.4 / 109.2** | Resident NF4 PLE, 23.3 GiB process RSS, 4,067 long PF (SSD mode: 98.8 tok/s, 4,289 long PF), 8/8 exact cold==warm (202 / 139 ms), 0 MB swap |
 | **M5 Ultra · 512 GB** | 4.7bpw-22G or 5.0bpw-23G | 4.0bpw-19G | **91.1 / 121.5** | Resident NF4 PLE, 23.5 GiB process RSS, 6,128 long PF, 0 MB swap; native HybridAFD Metal 4 smoke PASS |
 
-**Measurement notes:** CUDA C=1 is the 3-trial median of a single code prompt including TTFT; Apple Silicon oMLX C=1 is a 7-prompt pooled decode rate excluding TTFT. KV is aggregate allocated KV-cache capacity in tokens under the configured per-request limit (`max-model-len` 12K on RTX 5080, 16K on RTX 4090/5090/PRO 6000). Mac RSS figures are process RSS snapshots (not full unified-memory allocation; Metal GPU buffers live outside process RSS). Long PF is cold prefill tok/s on the long prompt.
+**Measurement notes:** CUDA C=1 is the 3-trial median of a single code prompt including TTFT; Apple Silicon oMLX C=1 is a 7-prompt pooled decode rate excluding TTFT. KV is aggregate allocated KV-cache capacity in tokens under the configured per-request limit (`max-model-len` 12K on RTX 5080, 16K on RTX 3090/4090/5090/A100/H100/PRO 6000). Mac RSS figures are process RSS snapshots (not full unified-memory allocation; Metal GPU buffers live outside process RSS). Long PF is cold prefill tok/s on the long prompt.
 
-- **Earlier pre-release checks** (H100, A100, RTX 3090): see [verification.md](verification.md).
-- **vLLM launch settings:** RTX 5080 used `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8`. RTX 4090 and RTX 5090 ran Full VLM with GPU memory utilization 0.94 and 0.93, a 16K context, and 16 sequences. On a physical 24,564 MiB RTX 4090, 3.6bpw-18G is the verified Full VLM checkpoint; 4.0bpw-19G LM-only on 24 GB is an estimate (Full VLM was verified on 32 GB RTX 5090).
+- **vLLM launch settings:** RTX 5080 used `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8`. RTX 3090, RTX 4090, and RTX 5090 ran Full VLM with GPU memory utilization 0.94, 0.94, and 0.93, a 16K context, and 16 sequences; A100 and H100 used 0.90. On 24 GB cards (RTX 3090 and RTX 4090), 3.6bpw-18G (38.2K–44.5K KV) and 3.0bpw-16G (129.5K KV on RTX 3090) are the verified Full VLM checkpoints; 4.0bpw-19G LM-only on 24 GB is an estimate (Full VLM was verified on 32 GB RTX 5090).
 - **Prompt lengths:** short / long cold prefill is 2,916 / 11,556 tokens on CUDA vLLM and 2,750 / 10,850 tokens on Apple Silicon oMLX; cold==warm prompt-cache parity uses 10,854 tokens.
 
 ## Budget for more than the text core
 
 - **Disk:** Deployed `.safetensors` weight files (including 10.13 GiB group-64 NF4 PLE, 0.83 GiB vision, 0.43 GiB NF4 MTP, and group-64 INT8 auxiliary projections) occupy **21.54–33.05 GiB**, plus ~15 MiB of JSON and tokenizer metadata (29.17 GiB weights / 29.19 GiB directory for 4.0bpw-19G). That saves 10.65 GiB vs FP8 PLE and ~29.7 GiB vs BF16 PLE.
-- **Linux host RAM:** `utq.vllm` pins the 10.13 GiB NF4 PLE in host RAM with UVA zero-copy GPU gather. Total process RSS is **14.8–15.6 GiB** on `vllm:nightly` (~22.1 GiB on `vllm:qwen4`), so **32 GB of host RAM** is enough (vs 48–64 GB for FP8 PLE and ≥ 80 GB for BF16 PLE).
+- **Linux host RAM:** `utq.vllm` pins the 10.13 GiB NF4 PLE in host RAM with UVA zero-copy GPU gather. Total process RSS is **14.7–15.6 GiB** on `vllm:nightly` (~22.1 GiB on `vllm:qwen4`), so **32 GB of host RAM** is enough (vs 48–64 GB for FP8 PLE and ≥ 80 GB for BF16 PLE). On hosts with < 24 GiB total or < 15 GiB available RAM, `UTQ_VLLM_PLE_MMAP=auto` switches NF4 PLE to disk-backed `mmap` (with `--enforce-eager`, handled automatically by `utq serve`).
 - **Apple Silicon:** `UTQ_MLX_RESIDENT_PLE=auto` keeps the 10.13 GiB NF4 PLE resident in unified memory on 48–512 GB Macs when swap is zero and headroom fits; otherwise it streams from disk via `mmap` (force with `UTQ_MLX_RESIDENT_PLE=0`) with 0 MB added swap.
 - **Two machines:** pick a checkpoint that fits the smaller machine; the same directory runs on Linux CUDA and Apple Silicon without re-encoding.
+- **Resize or re-mix locally:** pass `utq mix --local-checkpoint <dir>` to shrink, expand, or domain re-mix an existing complete checkpoint on CPU without downloading the BF16 base (add `--minimize-diff` to minimize remote delta fetches).
 
 [Hardware coverage](verification.md) · [Quality and speed tables](benchmarks/qwen4-35b-a3b.md) · [Troubleshooting](faq.md)

@@ -86,9 +86,10 @@ def _inspect_local_source(source_dir: pathlib.Path) -> dict[str, Any]:
             s_entry["projection_roles"] = list(proj_roles)
         if num_experts > 0:
             s_entry["num_experts"] = int(num_experts)
-        wfp = str(meta.get("weight_content_fp") or "").strip()
-        if wfp:
-            s_entry["weight_content_fp"] = wfp
+        for mk in ("weight_content_fp", "encoder_tag", "hessian_fingerprint"):
+            mv = str(meta.get(mk) or "").strip()
+            if mv:
+                s_entry[mk] = mv
         shard_map[lkey] = s_entry
 
     if not shard_map:
@@ -286,9 +287,10 @@ def _populate_hf_source_shard_metas(
             sinfo["num_experts"] = int(num_experts)
         else:
             sinfo.pop("num_experts", None)
-        wfp = str(meta.get("weight_content_fp") or "").strip()
-        if wfp:
-            sinfo["weight_content_fp"] = wfp
+        for mk in ("weight_content_fp", "encoder_tag", "hessian_fingerprint"):
+            mv = str(meta.get(mk) or "").strip()
+            if mv:
+                sinfo[mk] = mv
         d_metas.append((lbl, meta))
     source["shard_metas"] = d_metas
 

@@ -91,6 +91,11 @@ Evaluate:
   eval             Evaluate a utq.v1 checkpoint against a BF16 teacher
   compare          Compare two evaluation reports with paired bootstrap confidence intervals
 
+Serve & Hardware:
+  doctor           Inspect hardware/runtime readiness and recommend a fitting checkpoint
+  serve            Launch a UTQ server (vLLM on NVIDIA CUDA, oMLX/MLX on Apple Silicon)
+  bench            Run a streaming TTFT, prefill, and decode smoke benchmark against a server
+
 Apple Silicon:
   omlx             Run oMLX serve with the process-local UTQ loader
   mlx              Generate text (`mlx generate`) or serve (`mlx serve`) a utq.v1 checkpoint via MLX

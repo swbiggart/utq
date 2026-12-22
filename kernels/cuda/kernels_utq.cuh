@@ -1154,6 +1154,32 @@ static __global__ void __launch_bounds__(256) utq_swiglu_kernel(
     out[idx] = utq_swiglu_act(gate[idx], up[idx], act_mode, limit, linear_beta);
 }
 
+static __global__ void __launch_bounds__(256) utq_swiglu_bf16_in_kernel(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    const float*         __restrict__ gate_srow, // [E, I] folded s_row_eff
+    const float*         __restrict__ up_srow,   // [E, I] folded s_row_eff
+    const uint32_t*      __restrict__ grp_eid,   // [slots] expert id per grouped row
+    float*               __restrict__ out,
+    uint32_t slots, uint32_t I, uint32_t E,
+    uint32_t act_mode, float limit, float linear_beta = 0.0f
+) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n   = slots * I;
+    if (idx >= n) return;
+    const uint32_t slot = idx / I;
+    const uint32_t col  = idx - slot * I;
+    const uint32_t e    = grp_eid[slot];
+    if (e >= E) {
+        out[idx] = 0.0f;
+        return;
+    }
+    const size_t sr_idx = static_cast<size_t>(e) * I + col;
+    const float g = __bfloat162float(gate[idx]) * __ldg(gate_srow + sr_idx);
+    const float u = __bfloat162float(up[idx])   * __ldg(up_srow + sr_idx);
+    out[idx] = utq_swiglu_act(g, u, act_mode, limit, linear_beta);
+}
+
 // Expand [M, H] input (F32 or BF16) into [slots, H] F32 (contiguous or grouped via dst_tok_map)
 static __global__ void __launch_bounds__(256) utq_gather_x_f32_kernel(
     const float*    __restrict__ x_in,       // [M, H]
@@ -1369,6 +1395,63 @@ static __global__ void __launch_bounds__(256) utq_moe_reduce_bf16_kernel(
     y_bf16[static_cast<size_t>(tok) * orig_H + col] = bits;
 }
 
+static __global__ void __launch_bounds__(256) utq_moe_reduce_bf16_in_f32_kernel(
+    const __nv_bfloat16* __restrict__ slot_out,   // [M * topk, H] BF16 unscaled (grouped)
+    const float*         __restrict__ down_srow,  // [E, H] folded s_row_eff
+    const uint32_t*      __restrict__ expert_ids, // [M * topk] (original token order)
+    const float*         __restrict__ weights,    // [M * topk] (original token order)
+    const uint32_t*      __restrict__ slot_map,   // [M * topk] -> grouped row
+    float*               __restrict__ y_out,      // [M, H]
+    uint32_t M, uint32_t topk, uint32_t H, uint32_t E
+) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t tok = blockIdx.y;
+    if (col >= H || tok >= M) return;
+    float acc = 0.0f;
+    const size_t base = static_cast<size_t>(tok) * topk;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const size_t orig_slot = base + k;
+        const uint32_t e = expert_ids[orig_slot];
+        if (e >= E) continue;
+        const uint32_t mapped = slot_map ? slot_map[orig_slot] : static_cast<uint32_t>(orig_slot);
+        if (mapped == 0xFFFFFFFFu) continue;
+        const float val = __bfloat162float(slot_out[static_cast<size_t>(mapped) * H + col]) *
+                          __ldg(down_srow + static_cast<size_t>(e) * H + col);
+        acc = fmaf(val, weights[orig_slot], acc);
+    }
+    y_out[static_cast<size_t>(tok) * H + col] = acc;
+}
+
+static __global__ void __launch_bounds__(256) utq_moe_reduce_bf16_in_bf16_kernel(
+    const __nv_bfloat16* __restrict__ slot_out,   // [M * topk, H] BF16 unscaled (grouped)
+    const float*         __restrict__ down_srow,  // [E, H] folded s_row_eff
+    const uint32_t*      __restrict__ expert_ids, // [M * topk] (original token order)
+    const float*         __restrict__ weights,    // [M * topk] (original token order)
+    const uint32_t*      __restrict__ slot_map,   // [M * topk] -> grouped row
+    uint16_t*            __restrict__ y_bf16,     // [M, orig_H]
+    uint32_t M, uint32_t topk, uint32_t H, uint32_t orig_H, uint32_t E
+) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t tok = blockIdx.y;
+    if (col >= orig_H || tok >= M) return;
+    float acc = 0.0f;
+    const size_t base = static_cast<size_t>(tok) * topk;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const size_t orig_slot = base + k;
+        const uint32_t e = expert_ids[orig_slot];
+        if (e >= E) continue;
+        const uint32_t mapped = slot_map ? slot_map[orig_slot] : static_cast<uint32_t>(orig_slot);
+        if (mapped == 0xFFFFFFFFu) continue;
+        const float val = __bfloat162float(slot_out[static_cast<size_t>(mapped) * H + col]) *
+                          __ldg(down_srow + static_cast<size_t>(e) * H + col);
+        acc = fmaf(val, weights[orig_slot], acc);
+    }
+    const __nv_bfloat16 b = __float2bfloat16_rn(acc);
+    uint16_t bits;
+    memcpy(&bits, &b, sizeof(bits));
+    y_bf16[static_cast<size_t>(tok) * orig_H + col] = bits;
+}
+
 // ============================================================================
 // 5. ROOFLINE DENSE KERNELS (sm_80 / sm_86 / sm_89 / sm_90 / sm_120)
 //    - Compact bank-conflict-minimized SMEM LUT (`UtqLutSmem`, 0-way on cb=0!)
@@ -1548,6 +1631,81 @@ __global__ void __launch_bounds__(128) utq_dequant_dense_bf16_kernel(
             *reinterpret_cast<uint4*>(W_bf16 + static_cast<size_t>(out_row) * K + blk * 128u + lc) =
                 *reinterpret_cast<const uint4*>(&s_W[lr][lc]);
         }
+    }
+}
+
+// High-bandwidth chunked MoE dequant-to-BF16 kernel for cuBLAS Grouped Batched GEMM long prefill.
+// Grid: dim3(K / 128, N / 32, n_chunk_experts), Block: 128 threads (4 warps).
+// Emits EXACT unscaled BF16 codebook values (`m_i8 * 2^-7`, 0-ULP vs utq_prefill_bf16_tc_kernel),
+// while FP32 `s_row_eff` scaling is applied cleanly in SwiGLU / MoE reduce with zero extra passes.
+template <uint32_t CB_ID, uint32_t RATE_X2>
+__global__ void __launch_bounds__(128) utq_dequant_moe_bf16_kernel(
+    const uint32_t* __restrict__ words_all,       // [E, N/32, K/64, GRP_STRIDE] or trellis_flat
+    const uint16_t* __restrict__ d_lut_bf16,      // [LUT_SZ] signed exact (m_i8 * 2^-7) in BF16
+    const uint32_t* __restrict__ chunk_eids,      // [n_chunk_experts] active expert IDs
+    uint16_t*       __restrict__ W_bf16,          // [n_chunk_experts, N, K] row-major BF16
+    uint32_t N, uint32_t K,
+    const uint8_t*  __restrict__ expert_rate_cb = nullptr,
+    const uint64_t* __restrict__ expert_word_off = nullptr
+) {
+    constexpr uint32_t LUT_SZ   = (CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 512u : 1024u);
+    constexpr uint32_t SHIFT    = (CB_ID == 0u) ? 25u  : ((CB_ID == 1u) ? 23u  : 22u);
+    constexpr int      LD_BF16  = 136; // 272B (16B-aligned, 0-way SMEM bank conflict!)
+    constexpr uint8_t  WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+
+    const uint32_t c_idx = static_cast<uint32_t>(blockIdx.z);
+    const uint32_t e     = chunk_eids[c_idx];
+    if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
+
+    __shared__ alignas(16) uint16_t s_lut[LUT_SZ];
+    __shared__ alignas(16) uint16_t s_W[32][LD_BF16];
+
+    const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t blk  = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t rt   = static_cast<uint32_t>(blockIdx.y);
+
+    for (uint32_t i = tid; i < LUT_SZ; i += 128u) {
+        s_lut[i] = __ldg(d_lut_bf16 + i);
+    }
+    __syncthreads();
+
+    const size_t n_grp     = static_cast<size_t>(K >> 6);
+    const size_t stride_rt = n_grp * UtqLmHalf<RATE_X2>::GRP_STRIDE;
+    const size_t e_base    = expert_word_off
+        ? static_cast<size_t>(expert_word_off[e])
+        : static_cast<size_t>(e) * static_cast<size_t>(N >> 5) * stride_rt;
+    const uint32_t* w_base = words_all + e_base + static_cast<size_t>(rt) * stride_rt;
+    const auto hd = UtqLmHalf<RATE_X2>::load(w_base, static_cast<int>(blk * 4u + warp), lane);
+    const uint32_t half = warp & 1u;
+
+    auto store_dq_tile = [&](uint32_t k8, const uint32_t (&st)[8]) {
+        const uint32_t p0 = static_cast<uint32_t>(s_lut[(st[0] * MUL_CONST) >> SHIFT]) |
+                            (static_cast<uint32_t>(s_lut[(st[1] * MUL_CONST) >> SHIFT]) << 16);
+        const uint32_t p1 = static_cast<uint32_t>(s_lut[(st[2] * MUL_CONST) >> SHIFT]) |
+                            (static_cast<uint32_t>(s_lut[(st[3] * MUL_CONST) >> SHIFT]) << 16);
+        const uint32_t p2 = static_cast<uint32_t>(s_lut[(st[4] * MUL_CONST) >> SHIFT]) |
+                            (static_cast<uint32_t>(s_lut[(st[5] * MUL_CONST) >> SHIFT]) << 16);
+        const uint32_t p3 = static_cast<uint32_t>(s_lut[(st[6] * MUL_CONST) >> SHIFT]) |
+                            (static_cast<uint32_t>(s_lut[(st[7] * MUL_CONST) >> SHIFT]) << 16);
+        *reinterpret_cast<uint4*>(&s_W[lane][k8 * 8u]) = make_uint4(p0, p1, p2, p3);
+    };
+    uint32_t st[8];
+    hd.template unpack<0u>(half, lane, st); store_dq_tile(warp * 4u + 0u, st);
+    hd.template unpack<1u>(half, lane, st); store_dq_tile(warp * 4u + 1u, st);
+    hd.template unpack<2u>(half, lane, st); store_dq_tile(warp * 4u + 2u, st);
+    hd.template unpack<3u>(half, lane, st); store_dq_tile(warp * 4u + 3u, st);
+    __syncthreads();
+
+    uint16_t* dst_e = W_bf16 + static_cast<size_t>(c_idx) * static_cast<size_t>(N) * K;
+    #pragma unroll
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        const uint32_t idx16 = tid + p * 128u;
+        const uint32_t lr    = idx16 >> 4;
+        const uint32_t lc    = (idx16 & 15u) << 3;
+        *reinterpret_cast<uint4*>(dst_e + static_cast<size_t>(rt * 32u + lr) * K + blk * 128u + lc) =
+            *reinterpret_cast<const uint4*>(&s_W[lr][lc]);
     }
 }
 

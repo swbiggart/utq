@@ -331,6 +331,7 @@ required = (
     "/spec/luts.bin",
     "/tools/build_public_panel_v1.py",
     "/tools/repack_wire_names.py",
+    "/tools/build_reuse_hashes.py",
     "/kernels/mlx/header_core.metal",
     "/kernels/mlx/dual_rate.metal",
     "/kernels/mlx/dual_prefill.metal",

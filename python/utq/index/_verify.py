@@ -227,6 +227,7 @@ def _verify_remote_shard_pin(
     url_resolver: Callable[[str, str, str], str] | None = None,
     require_sha: bool = False,
     precomputed_sha: str | None = None,
+    allow_inline_full_download: bool = True,
 ) -> str | None:
     """Verify remote shard exact size & SHA-256 against pinned Hub metadata or bounded buffered full-stream hash."""
     if str(source.get("source_kind")) != "hf":
@@ -285,7 +286,7 @@ def _verify_remote_shard_pin(
     if declared is None and not require_sha:
         return None
 
-    if exp_sz <= _MAX_INLINE_REMOTE_HASH_BYTES:
+    if allow_inline_full_download and exp_sz <= _MAX_INLINE_REMOTE_HASH_BYTES:
         buf = bytearray()
         h = hashlib.sha256()
         off = 0

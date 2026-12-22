@@ -116,6 +116,18 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     si_pl.add_argument("--budget-component", dest="budget_component", action="append", default=None, help="Base component variant override NAME=VARIANT (repeatable)")
     si_pl.add_argument("--kv-gib", type=float, default=0.0, help="Reserved KV-cache memory in GiB (default: 0.0)")
     si_pl.add_argument("--fixed-overhead-gib", type=float, default=0.0, help="Extra fixed runtime overhead in GiB (default: 0.0)")
+    si_pl.add_argument(
+        "--local-checkpoint", default=None, metavar="DIR",
+        help="Optional local complete utq.v1 checkpoint dir for carrier overhead and --minimize-diff planning",
+    )
+    si_pl.add_argument(
+        "--minimize-diff", action="store_true",
+        help="Opt-in bounded sticky-expert planning (<= 0.5%% loss budget) to reduce delta bytes",
+    )
+    si_pl.add_argument(
+        "--expert-hashes", default=None, metavar="FILE",
+        help="Optional pinned utq_expert_hashes.bin sidecar verifying reusable local experts",
+    )
     si_pl.add_argument("--allow-cross-author", action="store_true", help="Allow combining source checkpoints across multiple authors")
     si_pl.add_argument("-o", "--output", dest="output", default=None, help="Output utq_recipe.json path")
     si_pl.add_argument("--json", action="store_true", help="Output JSON")
@@ -159,6 +171,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
             "  utq mix --recipe ./utq_recipe.json -o ./model-utq-custom\n"
             "  utq mix --recipe ./utq_recipe.json --to-hf owner/Model-UTQ-3.6bpw-20G\n"
             "  utq mix --index ./utq_index.json --target-gib 20 --domain 0.7:code,0.3:tools -o ./custom\n"
+            "  utq mix --local-checkpoint ./model-utq-19g --index ./utq_index.json "
+            "--target-gib 16 --minimize-diff -o ./model-utq-16g --dry-run\n"
             "  utq mix --index owner/Model-UTQ-Sources --target-gib 20 --to-hf owner/Model-UTQ-20G"
         ),
     )
@@ -186,6 +200,18 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     s_mix.add_argument("--max-k", type=int, choices=[1, 2, 3], default=None, help="Exact DP max distinct (bpw, codebook) tiers per layer")
     s_mix.add_argument("--rare-prior", type=float, default=None, help="Exact DP uniform traffic shrinkage in [0.0, 1.0]")
     s_mix.add_argument("--dense-carrier", default=None, metavar="DIR", help="Optional hybrid dense carrier UTQ dir whose 3D dense/lm_head/embed projections are preserved")
+    s_mix.add_argument(
+        "--local-checkpoint", default=None, metavar="DIR",
+        help="Local complete utq.v1 checkpoint dir to delta-shrink, expand, or re-mix without a BF16 base",
+    )
+    s_mix.add_argument(
+        "--minimize-diff", action="store_true",
+        help="Opt-in bounded sticky-expert planning (<= 0.5%% loss budget) to reduce remote delta bytes",
+    )
+    s_mix.add_argument(
+        "--expert-hashes", default=None, metavar="FILE",
+        help="Optional pinned utq_expert_hashes.bin sidecar proving per-expert byte identity in mixed local shards",
+    )
     s_mix.add_argument("--allow-cross-author", action="store_true", help="Explicitly allow combining source checkpoints across multiple authors")
     s_mix.add_argument("-o", "--output", dest="output", default=None, help="Output local checkpoint directory (mutually exclusive with --to-hf)")
     s_mix.add_argument("--to-hf", default=None, help="Publish directly to HF Hub repo (owner/repo, private by default; mutually exclusive with -o/--output)")

@@ -343,11 +343,11 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         from utq._core.env import temporary_env
 
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
-            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "ee1f8ecd311a")
-            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_552a6ed66e88")
+            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "180aba4c4653")
+            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_bbc4873f7c48")
         with temporary_env({"UTQ_SCALE_REFIT": "0"}):
-            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "ee1f8ecd311a")
-            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_552a6ed66e88")
+            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "180aba4c4653")
+            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_bbc4873f7c48")
 
     def test_trace_no_silent_64_truncation_tools_chat_and_fp64_g2(self) -> None:
         with tempfile.TemporaryDirectory() as td:

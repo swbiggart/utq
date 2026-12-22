@@ -14,10 +14,10 @@ Unified Trellis Quantization (`utq.v1`) is an open Apache-2.0 trellis quantizer 
 ## Install
 
 ```bash
-pip install utq==0.1.0               # core CLI, plan, inspect, verify, compare (stdlib only)
-pip install "utq[hf]==0.1.0"         # calibrate, quantize, eval, Transformers loader
-pip install "utq[hub]==0.1.0"        # Hugging Face Hub repo IDs in mix, index, and search
-pip install "utq[mlx,vlm]==0.1.0"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
+pip install utq==0.1.1               # core CLI, plan, doctor, serve, bench, verify (stdlib only)
+pip install "utq[hf]==0.1.1"         # calibrate, quantize, eval, Transformers loader
+pip install "utq[hub]==0.1.1"        # Hugging Face Hub repo IDs in mix, index, and search
+pip install "utq[mlx,vlm]==0.1.1"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
 ```
 
 Wheels cover Linux and WSL2 x86_64 (CUDA sm_80–sm_120) and macOS 15+ arm64; other platforms build from sdist. Encoding on NVIDIA needs the full CUDA Toolkit (`nvcc` and `cuda_runtime.h`). Coding agents: run `utq --agent-guide` for the operator guide and approval rules.
@@ -117,6 +117,7 @@ More: [CLI reference](docs/cli.md) · [Reproducibility](docs/reproducibility.md)
 | Goal | How | Hardware |
 |---|---|---|
 | Fit a memory cap | `--target-gib 19` | CPU |
+| Resize or re-mix a local checkpoint | `--local-checkpoint ./model-utq-19g` (zero BF16 base; optional `--minimize-diff`) | CPU |
 | Weight for domains | `--domain 0.7:code,0.3:tools` (code, math, tools, multilingual, thinking, long_context, prose, chat, structured, instruction, edu, arxiv) | CPU |
 | Fit your own corpus | `utq trace-router`, then `--router-profile` | 1 forward pass per prompt |
 | Use your own Hessians | `utq calibrate --hessians-only`, then `utq index stats --ref-dir ... --hessian-dir ...` | CUDA or Apple Silicon (MPS) |
@@ -124,7 +125,7 @@ More: [CLI reference](docs/cli.md) · [Reproducibility](docs/reproducibility.md)
 The example below uses [Qwen4-35B-A3B-UTQ-Sources](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-Sources) (7 uniform source checkpoints from 2.0 to 5.0 bpw, an index with 12 domain router profiles, and 3 published recipes):
 
 ```bash
-# Requires: pip install "utq[hub]==0.1.0" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.1.1" "numpy>=1.24"
 # Prerequisites for assembly/finalize:
 #   hf download swbiggart/Qwen4-35B-A3B-UTQ-Sources --revision 3.5bpw --local-dir ./qwen4-utq-3.5bpw
 #   hf download Qwen/Qwen4-35B-A3B --local-dir ./Qwen4-35B-A3B
@@ -141,6 +142,9 @@ utq mix --index swbiggart/Qwen4-35B-A3B-UTQ-Sources --granularity expert \
   --domain 0.7:code,0.3:tools --dense-carrier ./qwen4-utq-3.5bpw --no-finalize -o ./qwen4-custom
 utq finalize ./qwen4-custom --base-dir ./Qwen4-35B-A3B --ple-dir ./Qwen4-35B-A3B-FP8 \
   --ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64
+# Or resize / domain re-mix an existing local complete checkpoint directly (no BF16 base needed):
+utq mix --local-checkpoint ./Qwen4-35B-A3B-UTQ-4.0bpw-19G --index swbiggart/Qwen4-35B-A3B-UTQ-Sources \
+  --target-gib 18 --domain 0.7:code,0.3:tools --minimize-diff -o ./qwen4-code-18g --dry-run
 ```
 
 To mix your own model, encode two or more uniform rates plus a higher-precision reference tier with a shared `--shard-pool`, compute per-expert stats sidecars, index them, and plan a K=2 mix:
@@ -157,22 +161,22 @@ Custom mixes are unvalidated until scored with `utq eval`.
 
 ## Run a UTQ checkpoint
 
-Every example accepts a local directory or a Hugging Face repo ID. Review model code before passing `--trust-remote-code`.
+Every example accepts a local directory or a Hugging Face repo ID. Run `utq doctor` for a zero-download hardware check and exact serve command, `utq serve <model> --dry-run` to inspect launch flags, and `utq bench --url http://127.0.0.1:8000` to measure streaming TTFT and tok/s. Review model code before passing `--trust-remote-code`.
 
 **NVIDIA CUDA (vLLM).** Install vLLM separately (`vllm >= 0.8.0` for plugin auto-detection; Qwen4 runs in `vllm/vllm-openai:nightly-x86_64` or `vllm/vllm-openai:qwen4` with NVIDIA Container Toolkit).
 
 ```bash
-pip install utq==0.1.0
+pip install utq==0.1.1
 vllm serve ./model-utq-16g --trust-remote-code --max-model-len 16384
 ```
 
 **Apple Silicon (oMLX or MLX).** Requires an arm64 Mac, macOS 15+, and Python 3.11+. `--model-dir` takes the parent directory of downloaded checkpoints (set `UTQ_OMLX_TRUST_DIR` for checkpoints requiring custom model code).
 
 ```bash
-python -m pip install --no-deps utq==0.1.0    # into an existing oMLX 0.8.7 environment
+python -m pip install --no-deps utq==0.1.1    # into an existing oMLX 0.8.7 environment
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
-pip install "utq[mlx,vlm]==0.1.0" tiktoken xgrammar   # standalone MLX (tiktoken/xgrammar for Qwen4)
+pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar   # standalone MLX (tiktoken/xgrammar for Qwen4)
 utq mlx generate ./model-utq-16g --trust-remote-code -p "Write a Python LRU cache." -n 128
 ```
 
@@ -203,7 +207,7 @@ Pre-encoded Qwen4 checkpoints, 16 GB GPU flags, oMLX trust settings, and PLE pla
 ![Multi-domain KL against pure-text size for 39 Qwen4-35B-A3B checkpoints](docs/benchmarks/img/qwen4-35b-a3b-multi-domain.svg)
 
 - **Quality (matched BF16-PLE control & deployed NF4 PLE).** On Qwen4-35B-A3B (39 checkpoints, sized by pure-text tensor bytes), UTQ sits on the Multi-domain KL frontier ahead of EXL3, GGUF, NVFP4, and MLX across the sampled 3.0–4.7 bpw tiers. Under the matched BF16-PLE control, 4.0bpw-19G beats EXL3 4.17 (−10.7% Multi-domain / −2.3% WT2 at −0.07 GiB smaller) and oMLX oQ4h-mtp (−7.4% at −1.78 GiB smaller; 4.5bpw, within 1.2% pure-text size, cuts −25.3% / −22.0% WT2), while 4.7bpw-22G cuts −43.8% vs NVFP4, −18.9% vs UD-Q4_K_M, −15.3% vs QUASAR Q4_K_XL, and −12.9% vs FITQ 5.00\* (all strictly smaller pure-text payloads). Shipped group-64 NF4 PLE (10.13 GiB) saves 28.0 GiB vs BF16 PLE (8.94 GiB vs FP8) for +0.00029 to +0.00087 nats Multi-domain KL; on deployed 4-bit PLE head-to-head, 4.0bpw-19G beats oQ4h-mtp by −6.5% Multi-domain KL (+1.3% WT2 tie).
-- **Speed (0.1.0 wheel).** 4.0bpw-19G decodes at 248.0 tok/s (342.6 MTP-1 at 84.0% accept, 912 C=8, 260K aggregate KV, 15.5 GiB RSS) on RTX 5090 under vLLM (`nightly`), 238.3 tok/s (333.6 MTP-1) on RTX PRO 6000, and 103.1 tok/s (117.4 MTP) on M5 Max under `utq omlx serve`. 3.6bpw-18G runs Full VLM at 196.4 tok/s (38.2K aggregate KV) on RTX 4090 and 54.7 tok/s (3.0 GiB process RSS snapshot, +0 MB swap, 2.2–3.5× lower RSS than native oQh) on a 48 GB M4 Pro; 2.0bpw-12G fits 16 GB RTX 5080 (LM-only, 208.5 tok/s, 48.4K aggregate KV). CUDA C=1 rates include TTFT (3-trial single-prompt median); Mac oMLX C=1 rates exclude TTFT (7-prompt pooled). KV counts report total allocated cache across concurrent requests (12K/16K max request length).
+- **Speed (0.1.0 / 0.1.1 wheels).** 4.0bpw-19G decodes at 248.0 tok/s (342.6 MTP-1 at 84.0% accept, 912 C=8, 260K aggregate KV, 15.5 GiB RSS) on RTX 5090 under vLLM (`nightly`), 227.1–238.3 tok/s (311.5–333.6 MTP-1, 16.5K long PF at +11.6% via dynamic cuBLAS grouped GEMM, 18.1K at 4.4K via `utq bench`) on RTX PRO 6000, 163.1 tok/s (217.5 MTP-1, 17.4K long PF, +20.0% cuBLAS) on H100 PCIe, 133.1 tok/s (186.8 MTP-1, 493K KV) on A100 SXM4, and 103.1 tok/s (117.4 MTP) on M5 Max under `utq omlx serve`. 3.6bpw-18G runs Full VLM at 196.4 tok/s (38.2K KV) on RTX 4090, 131.4 tok/s (44.5K KV; 3.0bpw-16G: 142.0 tok/s, 129.5K KV) on RTX 3090, and 54.7 tok/s (3.0 GiB process RSS snapshot, +0 MB swap, 2.2–3.5× lower RSS than native oQh) on a 48 GB M4 Pro; 2.0bpw-12G fits 16 GB RTX 5080 (LM-only, 208.5 tok/s, 48.4K KV). CUDA C=1 rates include TTFT (3-trial single-prompt median); Mac oMLX C=1 rates exclude TTFT (7-prompt pooled). KV counts report total allocated cache across concurrent requests (12K/16K max request length).
 - **Where peers lead & method.** TFQ\* (Apache-2.0) achieves lower weight-only KL via sequential calibration and Q8 dense layers (\*TFQ and FITQ are scored weight-only with BF16 activations; native TensorFold and FITQ runtimes use INT8 activations), NVFP4 leads CUDA C=8 (980 tok/s) and prefill, and native oMLX oQh leads Apple decode (133–136 tok/s M5 Max, 66–68 tok/s M4 Pro). All 36 CUDA-evaluated checkpoints share one frozen BF16-PLE teacher cache (`max|Δteacher_nll| = 0.0`; 360 Multi-domain / 253K tok + 580 WT2 / 148K tok); the 3 MLX-evaluated oQh rows match `panel_sha256` and tokens within 0.00112 (Multi-domain) and 0.00030 (WT2).
 - **Pre-encoded reference checkpoints.** Six Qwen4-35B-A3B checkpoints (2.0–5.0 bpw) and `UTQ-Sources` are in the [HF collection](https://huggingface.co/collections/swbiggart/utq-unified-trellis-quantization-6b2287ded0b837e24f108743). [Choose a checkpoint](docs/hardware-guide.md) · [Full benchmarks and hardware tables](docs/benchmarks/qwen4-35b-a3b.md)
 
@@ -211,10 +215,10 @@ Pre-encoded Qwen4 checkpoints, 16 GB GPU flags, oMLX trust settings, and PLE pla
 
 | Backend | Highlights | Verified on |
 |---|---|---|
-| vLLM (`utq.vllm`) | Fused MoE (K=1 and K=2, TP ≥ 1), fused INT8 decode, pinned host-RAM PLE, NF4 MTP, CUDA Graphs, auto-detect | RTX PRO 6000, RTX 5090, RTX 4090, RTX 5080 *(earlier: H100, A100, RTX 3090)* |
+| vLLM (`utq.vllm`) | Fused MoE (K=1 and K=2, TP ≥ 1), dynamic cuBLAS long prefill, fused INT8 decode, pinned or `mmap` PLE, NF4 MTP, CUDA Graphs, auto-detect | RTX PRO 6000, RTX 5090, RTX 4090, RTX 5080, H100, A100, RTX 3090 |
 | oMLX / MLX (`utq omlx serve`, `utq.mlx`) | oMLX 0.8.7 wrapper, fused K=2 Metal kernels, resident or `mmap` PLE, 0 MB added swap on a 48 GB Mac | M5 Ultra, M5 Max, M4 Pro |
 | Transformers (`utq.hf`) | `utq.hf.load()` and a `transformers >= 5.0` quantizer | RTX PRO 6000 |
-| C ABI | `libutq_cuda_runtime.so` (sm_80–sm_120, 0 B spills) and `libutq_metal_runtime.dylib` | RTX PRO 6000, RTX 4090, M5 Ultra, M5 Max, M4 Pro |
+| C ABI | `libutq_cuda_runtime.so` (sm_80–sm_120, 0 B spills) and `libutq_metal_runtime.dylib` | RTX PRO 6000, RTX 5090, RTX 4090, H100, A100, RTX 3090, M5 Ultra, M5 Max, M4 Pro |
 
 The vLLM plugin stays dormant until a UTQ checkpoint loads (`VLLM_PLUGINS=""` disables it). Wheel digests and verification runs: [docs/verification.md](docs/verification.md).
 
