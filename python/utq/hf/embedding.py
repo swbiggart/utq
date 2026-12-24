@@ -95,15 +95,24 @@ class UTQEmbedding(_torch_nn_module_base()):  # type: ignore[misc]
         self.materialized = eff_mat
 
         if self.materialized:
-            w = dequantize_utq_tensor(
-                trellis_u32,
-                s_row_eff,
-                su_u32,
-                cb_id=cb_id,
-                orig_shape=[self.num_embeddings, self.embedding_dim],
-                device=dev,
-                out_dtype=out_dt,
-            )
+            w = torch.empty((self.num_embeddings, self.embedding_dim), dtype=out_dt, device=dev)
+            tile_step = max(128, self.chunk_tiles)
+            with torch.no_grad():
+                for rt0 in range(0, n_rt, tile_step):
+                    rt1 = min(rt0 + tile_step, n_rt)
+                    row_start = rt0 * 32
+                    row_end = min(rt1 * 32, self.num_embeddings)
+                    if row_end <= row_start:
+                        continue
+                    w[row_start:row_end] = dequantize_utq_tensor(
+                        trellis_u32[rt0:rt1],
+                        s_row_eff[row_start : rt1 * 32],
+                        su_u32,
+                        cb_id=cb_id,
+                        orig_shape=[row_end - row_start, self.embedding_dim],
+                        device=dev,
+                        out_dtype=out_dt,
+                    )
             self.register_buffer("weight", w)
         else:
             self.weight = None

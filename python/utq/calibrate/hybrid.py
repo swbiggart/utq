@@ -48,13 +48,15 @@ CALIBRATE_SCOPES = ("auto", "dense", "experts", "all")
 
 @dataclass(frozen=True)
 class TargetRateSpec:
-    """Resolved base rate spec plus optional per-target dense and `lm_head` `(rate_x2, cb_id)`."""
+    """Resolved base rate spec plus optional per-target dense, `embed`, and `lm_head` `(bpw_x2, cb_id)`."""
 
     base_spec: str
     dense_rx2: int | None = None
     dense_cid: int | None = None
     lm_head_rx2: int | None = None
     lm_head_cid: int | None = None
+    embed_rx2: int | None = None
+    embed_cid: int | None = None
 
 
 def parse_calibrate_target_spec(rspec: str) -> tuple[str, int | None, int | None]:
@@ -91,20 +93,24 @@ def resolve_target_extra_rates(
     *,
     default_dense_rate: str | float | None = None,
     default_lm_head_rate: str | float | None = None,
+    default_embed_rate: str | float | None = None,
     cb_id: int | None = None,
 ) -> TargetRateSpec:
-    """Resolve `(base_spec, dense_rx2, dense_cid, lm_head_rx2, lm_head_cid)` with codebook validation."""
+    """Resolve `(base_spec, dense_rx2, dense_cid, lm_head_rx2, lm_head_cid, embed_rx2, embed_cid)`."""
     base_spec, d_rx2, lm_rx2 = parse_calibrate_target_spec(rspec)
     if d_rx2 is None and default_dense_rate is not None:
         d_rx2 = bpw_to_bpw_x2(default_dense_rate)
     if lm_rx2 is None and default_lm_head_rate is not None:
         lm_rx2 = bpw_to_bpw_x2(default_lm_head_rate)
+    emb_rx2 = bpw_to_bpw_x2(default_embed_rate) if default_embed_rate is not None else None
     return TargetRateSpec(
         base_spec=base_spec,
         dense_rx2=d_rx2,
         dense_cid=_resolve_opt_cb(d_rx2, cb_id, f"Target {rspec!r} dense"),
         lm_head_rx2=lm_rx2,
         lm_head_cid=_resolve_opt_cb(lm_rx2, cb_id, f"Target {rspec!r} lm_head"),
+        embed_rx2=emb_rx2,
+        embed_cid=_resolve_opt_cb(emb_rx2, cb_id, f"Target {rspec!r} embed"),
     )
 
 
@@ -120,7 +126,11 @@ def preload_target_plans(
     plan_scopes: set[str] = set()
     for rspec in cfg.out_dirs:
         tr = resolve_target_extra_rates(
-            rspec, default_dense_rate=cfg.dense_rate, default_lm_head_rate=cfg.lm_head_rate, cb_id=cfg.cb_id
+            rspec,
+            default_dense_rate=cfg.dense_rate,
+            default_lm_head_rate=cfg.lm_head_rate,
+            default_embed_rate=getattr(cfg, "embed_rate", None),
+            cb_id=cfg.cb_id,
         )
         target_rate_specs[rspec] = tr
         if tr.base_spec.startswith("plan:"):
@@ -218,6 +228,73 @@ def build_hybrid_expected_proj_maps(
     return (pr or None), (pc or None)
 
 
+def validate_sequential_target_overrides(
+    cfg: CalibrationConfig,
+    eff_scope: str,
+    target_rate_specs: dict[str, TargetRateSpec],
+    has_any_moe: bool,
+    preloaded_plans: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Reject target/auxiliary overrides that sequential dual-stream QEP does not yet implement."""
+    if getattr(cfg, "capture_lm_head_hessian", False) or getattr(cfg, "capture_lm_head_fisher", False):
+        raise ValueError("Sequential mode does not yet support inline lm_head Hessian/Fisher capture.")
+    if any(tr.lm_head_rx2 is not None or tr.embed_rx2 is not None for tr in target_rate_specs.values()):
+        raise ValueError("Sequential mode does not yet support --embed-bpw / --lm-head-bpw / :lm_head= overrides.")
+    if cfg.dense_hessian_dir is not None:
+        raise ValueError("Sequential mode does not support pre-captured --dense-hessian-dir.")
+    has_dense_ov = any(tr.dense_rx2 is not None for tr in target_rate_specs.values())
+    if has_dense_ov and (eff_scope == "experts" or (has_any_moe and eff_scope == "auto")):
+        raise ValueError(
+            "Sequential mode requires --scope all or --scope dense when --dense-bpw / :dense= overrides are set "
+            "on an MoE model."
+        )
+    if preloaded_plans:
+        for rspec, tr in target_rate_specs.items():
+            plan = preloaded_plans.get(rspec)
+            if plan is not None and plan.get("granularity") == "projection" and tr.dense_rx2 is not None:
+                raise ValueError(
+                    f"Target {rspec!r} combines a projection-granularity plan with --dense-bpw / :dense= override; "
+                    "projection plans set per-projection bitrates directly and cannot be mixed with dense modifiers."
+                )
+
+
+def resolve_sequential_layer_proj_maps(
+    *,
+    lid: int,
+    eff_scope: str,
+    tgts: Any,
+    layer_rx2: int,
+    layer_cid: int,
+    target_rates: TargetRateSpec,
+    proj_overrides: dict[tuple[int, str], tuple[int, int]],
+    cb_id: int | None,
+) -> tuple[bool, bool, dict[str, int] | None, dict[str, int] | None]:
+    """Compute `(use_moe, use_dense, expected_proj_rates, expected_proj_cbs)` for one sequential layer."""
+    use_moe = tgts.moe_spec is not None and eff_scope != "dense"
+    use_dense = eff_scope in ("all", "dense") or (eff_scope == "auto" and not use_moe)
+    dense_specs = (
+        [
+            (t.full_prefix, t.hessian_key, t.sign_group or t.full_prefix, t.module)
+            for t in (tgts.attn_in_linears + tgts.attn_out_linears + tgts.mlp_in_linears + tgts.mlp_out_linears)
+        ]
+        if use_dense
+        else []
+    )
+    exp_pr, exp_pc = build_hybrid_expected_proj_maps(
+        lid=lid,
+        effective_scope=eff_scope,
+        use_moe=use_moe,
+        mspec=tgts.moe_spec,
+        dense_specs=dense_specs,
+        layer_rx2=layer_rx2,
+        layer_cid=layer_cid,
+        target_rates=target_rates,
+        proj_overrides=proj_overrides,
+        cb_id=cb_id,
+    )
+    return use_moe, use_dense, exp_pr, exp_pc
+
+
 def load_dense_hessians_for_layer(
     dense_hessian_dir: pathlib.Path,
     lid: int,
@@ -262,6 +339,7 @@ def quantize_hybrid_wave_layer(
     proj_ov_maps: dict[str, dict[tuple[int, str], tuple[int, int]]],
     make_prov: Callable[[str, int, str], ShardProvenance],
     layer_results: dict[str, dict[int, dict[str, Any]]],
+    progress: Any | None = None,
 ) -> None:
     """Quantize BOTH routed MoE experts and safe dense projections into ONE combined per-layer shard."""
     import torch
@@ -332,6 +410,7 @@ def quantize_hybrid_wave_layer(
             shard_path=sp, lid=lid, rspec=rspec, prov=prov, acc=acc, hessian_mode="hybrid_wave",
             shard_pool_dir=cfg.shard_pool_dir, t_l=t_l, block_ldl=cfg.block_ldl,
             log_tag=f" [Hybrid E={mspec.num_experts}+{len(l_specs)}D]",
+            progress=progress,
         )
 
     grp_cache.clear()
@@ -368,17 +447,27 @@ def quantize_calibrated_lm_heads(
     model_fp: str,
     enc_tag: str,
 ) -> dict[str, dict[str, Any]]:
-    """Quantize optional `lm_head` aux shards across all targets requesting `--lm-head-bpw` or `:lm_head=`."""
-    if not any(tr.lm_head_rx2 is not None for tr in target_rate_specs.values()):
-        return {}
+    """Quantize optional `embed` / `lm_head` aux shards across targets requesting `--embed-bpw` or `--lm-head-bpw`."""
     from ..embed_head import prune_stale_aux_shards, quantize_embed_and_lm_head
+
+    if cfg.finalize or cfg.layers is None or not cfg.resume:
+        for rspec, odir in cfg.out_dirs.items():
+            tr = target_rate_specs[rspec]
+            prune_stale_aux_shards(
+                odir,
+                keep_embed=(tr.embed_rx2 is not None),
+                keep_lm_head=(tr.lm_head_rx2 is not None),
+            )
+    if not any(tr.lm_head_rx2 is not None or tr.embed_rx2 is not None for tr in target_rate_specs.values()):
+        return {}
 
     out_aux: dict[str, dict[str, Any]] = {}
     tmp_ctx = None
     h_path, f_path = cfg.lm_head_hessian, cfg.lm_head_fisher
     h_dir = cfg.save_hessians_dir or cfg.dense_hessian_dir
+    need_lm_head = any(tr.lm_head_rx2 is not None for tr in target_rate_specs.values())
     try:
-        if h_path is None and lm_head_acc is not None:
+        if need_lm_head and h_path is None and lm_head_acc is not None:
             if cfg.save_hessians_dir is not None and (cfg.save_hessians_dir / "hessian_lm_head.pt").is_file():
                 h_path = cfg.save_hessians_dir / "hessian_lm_head.pt"
                 cand_f = cfg.save_hessians_dir / "lm_head_fisher.pt"
@@ -396,16 +485,29 @@ def quantize_calibrated_lm_heads(
                 h_dir = tdir
         for rspec, odir in cfg.out_dirs.items():
             tr = target_rate_specs[rspec]
-            if cfg.finalize or cfg.layers is None or not cfg.resume:
-                prune_stale_aux_shards(odir, keep_embed=False, keep_lm_head=(tr.lm_head_rx2 is not None))
-            if tr.lm_head_rx2 is None:
+            if tr.lm_head_rx2 is None and tr.embed_rx2 is None:
                 continue
+            has_lm = tr.lm_head_rx2 is not None
             aux = quantize_embed_and_lm_head(
-                model_dir=cfg.model_dir, out_dir=odir, lm_head_rate=0.5 * tr.lm_head_rx2,
-                lm_head_hessian=h_path, lm_head_fisher=f_path, no_lm_head_fisher=cfg.no_lm_head_fisher,
-                hessian_dir=h_dir, cb_id=tr.lm_head_cid, device_id=primary_gid, damp=cfg.damp,
-                block_ldl=cfg.block_ldl, warm_steps=cfg.warm_steps, seed=cfg.seed, resume=cfg.resume,
-                allow_no_hessian=False, so_path=so_path, backend="cuda", model_fingerprint=model_fp,
+                model_dir=cfg.model_dir,
+                out_dir=odir,
+                embed_rate=(0.5 * tr.embed_rx2 if tr.embed_rx2 is not None else None),
+                lm_head_rate=(0.5 * tr.lm_head_rx2 if has_lm else None),
+                lm_head_hessian=(h_path if has_lm else None),
+                lm_head_fisher=(f_path if has_lm else None),
+                no_lm_head_fisher=cfg.no_lm_head_fisher,
+                hessian_dir=(h_dir if has_lm else None),
+                cb_id=cfg.cb_id,
+                device_id=primary_gid,
+                damp=cfg.damp,
+                block_ldl=cfg.block_ldl,
+                warm_steps=cfg.warm_steps,
+                seed=cfg.seed,
+                resume=cfg.resume,
+                allow_no_hessian=False,
+                so_path=so_path,
+                backend="cuda",
+                model_fingerprint=model_fp,
                 encoder_tag=enc_tag,
             )
             if aux:
@@ -427,5 +529,7 @@ __all__ = [
     "prepare_target_rate_maps",
     "quantize_calibrated_lm_heads",
     "quantize_hybrid_wave_layer",
+    "resolve_sequential_layer_proj_maps",
     "resolve_target_extra_rates",
+    "validate_sequential_target_overrides",
 ]

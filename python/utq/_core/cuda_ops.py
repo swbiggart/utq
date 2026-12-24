@@ -29,6 +29,7 @@ from .cuda_binders import (
     swap_hf_moe_modules,
     verify_shard_metadata,
 )
+from .cuda_dequant import utq_dequant_trellis_to_bf16
 from .env import env_int
 
 
@@ -64,6 +65,7 @@ def _load_runtime_cdll(so_path: pathlib.Path) -> ctypes.CDLL:
         (False, "utq_cuda_dense_same_su", [vp, ci, ci], ci),
         (False, "utq_cuda_prep_dense_bf16", [vp, vp, ci, vp, u32, u32, vp], ci),
         (False, "utq_cuda_dequant_dense_bf16", [vp, vp, ci, u32, u32, u32, vp], ci),
+        (False, "utq_cuda_dequant_trellis_to_bf16", [vp, vp, vp, vp, vp, u32, u32, u32, u32, u32, u32, vp], ci),
         (False, "utq_cuda_dense_multi_decode_dev_bf16", [vp, vp, cip, u32p, u32p, u32, vp, u32, u32, u32, vp], ci),
         (False, "utq_cuda_embed_lookup_bf16", [vp, vp, ci, vp, u32, u32, u32, u32, vp], ci),
         (False, "utq_cuda_load_moe_shard_tp", [vp, u32, cp, u32, u32, u32, u32, cp, sz], ci),
@@ -586,5 +588,6 @@ __all__ = [
     "code_to_dtype", "default_moe_prefill_mode", "default_moe_prefill_threshold", "default_prefill_threshold",
     "dtype_to_code", "ensure_libutq_cuda_runtime", "locate_cuda_runtime_compat", "make_cuda_op_impls",
     "materialize_embedding_requested", "register_extra_torch_ops", "register_utq_torch_ops",
-    "resolve_cuda_device_id", "run_dense_roofline_bf16", "swap_hf_moe_modules", "verify_shard_metadata",
+    "resolve_cuda_device_id", "run_dense_roofline_bf16", "swap_hf_moe_modules",
+    "utq_dequant_trellis_to_bf16", "verify_shard_metadata",
 ]

@@ -233,8 +233,8 @@ def verify_utq_safetensors_header(
                     errors.append(
                         f"{tname}: n_cb={n_cb} exceeds max representable col tiles ({0x7FFFFFFF // 8})"
                     )
-                if nw % 4 != 0 or not (12 <= nw <= 48):
-                    errors.append(f"{tname}: invalid trellis nwords={nw} (bpw_x2 must be 3..12)")
+                if nw % 4 != 0 or not (8 <= nw <= 48):
+                    errors.append(f"{tname}: invalid trellis nwords={nw} (bpw_x2 must be 2..12)")
                 if (n_cb * 8) % 128 != 0:
                     errors.append(f"{tname}: K={n_cb * 8} not multiple of 128")
                 trellis_info[tname.removesuffix(".trellis")] = (shape, nw // 4)
@@ -308,8 +308,8 @@ def verify_utq_safetensors_header(
     if "bpw_x2" in meta:
         try:
             meta_rate = parse_strict_int(meta["bpw_x2"])
-            if meta_rate < 3 or meta_rate > 12:
-                errors.append(f"bpw_x2={meta_rate} out of range (expected 3..12)")
+            if meta_rate < 2 or meta_rate > 12:
+                errors.append(f"bpw_x2={meta_rate} out of range (expected 2..12)")
         except Exception as exc:
             errors.append(f"invalid bpw_x2: {exc}")
 
@@ -323,8 +323,8 @@ def verify_utq_safetensors_header(
                 rate_map_meta = {}
                 for k, v in parsed_rm.items():
                     rv = parse_strict_int(v)
-                    if rv < 3 or rv > 12:
-                        errors.append(f"bpw_x2_map_json[{k!r}]={rv} out of range (expected 3..12)")
+                    if rv < 2 or rv > 12:
+                        errors.append(f"bpw_x2_map_json[{k!r}]={rv} out of range (expected 2..12)")
                     if meta_rate is not None and rv != meta_rate:
                         errors.append(
                             f"bpw_x2={meta_rate} conflicts with bpw_x2_map_json[{k!r}]={rv} "

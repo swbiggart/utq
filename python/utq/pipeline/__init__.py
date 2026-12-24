@@ -13,17 +13,24 @@ from .._core.shard import (  # noqa: F401
 )
 from ..encode.metal import is_apple_silicon_macos  # noqa: F401
 from .config import (  # noqa: F401
+    VALID_QUANTIZE_MODES,
     QuantizeConfig,
     _load_layer_hessians,
     _resolve_quantize_backend,
     _save_to_pool,
     _shard_matches_expected,
     _verify_pool_shard_integrity,
+    resolve_quantize_mode,
 )
-from .runner import quantize_model
+from .runner import quantize_model, quantize_model_builtin
+from .sequential_runner import run_sequential_calibration
 
 __all__ = [
     "QuantizeConfig",
+    "VALID_QUANTIZE_MODES",
     "parse_bpw_map",
     "quantize_model",
+    "quantize_model_builtin",
+    "resolve_quantize_mode",
+    "run_sequential_calibration",
 ]

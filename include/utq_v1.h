@@ -26,7 +26,7 @@
 namespace utq {
 
 static constexpr uint32_t FORMAT_VERSION   = 1u;
-static constexpr uint32_t MUL_CONST        = 0x6B859E4Du; // Verified optimal across 1.5-6.0 bpw under right-shift trellis
+static constexpr uint32_t MUL_CONST        = 0x6B859E4Du; // Verified optimal across 1.0-6.0 bpw under right-shift trellis
 static constexpr uint32_t TILE_ROWS        = 32u;
 static constexpr uint32_t TILE_COLS        = 8u;
 static constexpr uint32_t TILE_ELEMS       = 256u;
@@ -38,7 +38,7 @@ static constexpr float    LUT_UNIT_SCALE   = 1.0f / 128.0f;        // Exact powe
 static constexpr float    SCALE_FACTOR     = 128.0f;
 
 enum CodebookId : uint32_t {
-    CB_GAUSS128_I8  = 0u, // 64 positive mags  -> 128 signed int8 entries  (shift=25), 1.5-3.5 bpw
+    CB_GAUSS128_I8  = 0u, // 64 positive mags  -> 128 signed int8 entries  (shift=25), 1.0-3.5 bpw
     CB_GAUSS512_I8  = 1u, // 256 positive mags -> 512 signed int8 entries  (shift=23), 4.0-6.0 bpw
     CB_GAUSS1024_I8 = 2u, // 512 positive mags -> 1024 signed int8 entries (shift=22), 4.0-6.0 bpw
 };
@@ -115,7 +115,7 @@ UTQ_HD uint32_t pad_up(uint32_t x, uint32_t align) {
 }
 
 // ============================================================================
-// Exact Little-Endian LSB-First Circular Ring Bit-Unpack (bpw_x2 = 3..12)
+// Exact Little-Endian LSB-First Circular Ring Bit-Unpack (bpw_x2 = 2..12)
 //
 // Input ring array `tw_ring[0 .. nwords + 1]` (nwords = 4 * bpw_x2):
 //   tw_ring[0]          = tw[nwords - 1]  (circular tail-biting prefix)
@@ -131,7 +131,7 @@ template <uint32_t BPW_X2>
 UTQ_HD void lane_states_ring(const uint32_t* tw_ring, uint32_t lane, uint32_t (&s)[8]) {
     constexpr uint32_t k_even = BPW_X2 >> 1;
     constexpr uint32_t k_odd  = (BPW_X2 + 1u) >> 1;
-    constexpr bool TWO_WORD = (BPW_X2 == 3u || BPW_X2 == 4u || BPW_X2 == 5u || BPW_X2 == 6u || BPW_X2 == 8u);
+    constexpr bool TWO_WORD = (BPW_X2 == 2u || BPW_X2 == 3u || BPW_X2 == 4u || BPW_X2 == 5u || BPW_X2 == 6u || BPW_X2 == 8u);
     const uint32_t b0   = 16u + 4u * lane * BPW_X2 + k_even;
     const uint32_t widx = b0 >> 5;
     const uint32_t off  = b0 & 31u;
@@ -139,7 +139,7 @@ UTQ_HD void lane_states_ring(const uint32_t* tw_ring, uint32_t lane, uint32_t (&
     const uint32_t t1   = tw_ring[widx + 1u];
     uint64_t bits;
     if constexpr (TWO_WORD) {
-        // Exact: for bpw_x2 in {3, 4, 5, 6, 8}, max(off + span) <= 64 -> 2 words strictly suffice (0 OOB!)
+        // Exact: for bpw_x2 in {2, 3, 4, 5, 6, 8}, max(off + span) <= 64 -> 2 words strictly suffice (0 OOB!)
         const uint64_t lo64 = (static_cast<uint64_t>(t1) << 32) | static_cast<uint64_t>(t0);
         bits = lo64 >> off;
     } else {
@@ -336,6 +336,7 @@ inline double build_signed_luts(uint32_t cb_id, int8_t* out_i8, uint16_t* out_f1
 // Default bpw-optimal cb_scale for N(0,1) Gaussianized weights (folded into row scales on disk)
 inline float default_cb_scale(uint32_t bpw_x2) {
     switch (bpw_x2) {
+        case 2u:  return 0.90f;
         case 3u:  return 0.96f;
         case 4u:  return 1.00f;
         case 5u:  return 1.04f;

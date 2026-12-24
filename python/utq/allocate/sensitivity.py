@@ -10,10 +10,11 @@ from typing import Any
 
 from .types import ProjectionSpec, bpw_to_bpw_x2
 
-# Measured UTQ relative KL distortion curve indexed by bpw_x2 (3..12 = 1.5..6.0 bpw), normalized to 1.0 at 2.5 bpw.
+# Measured UTQ relative KL distortion curve indexed by bpw_x2 (2..12 = 1.0..6.0 bpw), normalized to 1.0 at 2.5 bpw.
 # Matches the empirically measured ~2.88 dB / +0.5 bpw slope (gamma ~= 0.515) at >= 2.5 bpw and steeper sub-2.5 bpw
 # feedback curvature while remaining strictly convex (strictly decreasing marginal step gains) for exact greedy solving.
 EMPIRICAL_DISTORTION_CURVE: dict[int, float] = {
+    2: 10.5000,
     3: 4.6000,
     4: 2.1000,
     5: 1.0000,
@@ -33,6 +34,7 @@ def resolve_distortion_curve(
     gamma: float = 0.53,
     ref_rx2: int = 5,
     custom_curve: dict[int, float] | None = None,
+    min_rx2: int = 3,
 ) -> dict[int, float]:
     """Resolve `{bpw_x2: relative_loss}` curve (`power`, `empirical`, or validated custom curve)."""
     if custom_curve is not None:
@@ -43,14 +45,17 @@ def resolve_distortion_curve(
             if not math.isfinite(fv) or fv <= 0.0:
                 raise ValueError(f"Invalid distortion_curve entry {k!r}: {v!r} (must be finite positive)")
             out[rk] = fv
-        ks = sorted(out.keys())
-        missing = [r for r in range(3, 13) if r not in out]
+        req_lo = max(2, int(min_rx2))
+        missing = [r for r in range(req_lo, 13) if r not in out]
         if missing:
-            raise ValueError(f"custom_curve must cover all bpw_x2 3..12 (missing: {missing})")
+            raise ValueError(f"custom_curve must cover all bpw_x2 {req_lo}..12 (missing: {missing})")
+        ks = sorted(out.keys())
         for a, b in zip(ks, ks[1:]):
             if out[b] >= out[a]:
                 raise ValueError(f"distortion_curve must be strictly decreasing with bpw (got {a}:{out[a]} -> {b}:{out[b]})")
-        for r in range(3, 11):
+        for r in range(req_lo, 11):
+            if r not in out or (r + 1) not in out or (r + 2) not in out:
+                continue
             d0 = out[r] - out[r + 1]
             d1 = out[r + 1] - out[r + 2]
             if d1 >= d0:
@@ -60,7 +65,7 @@ def resolve_distortion_curve(
                 )
         return out
     if distortion_curve == "power":
-        return {r: float(gamma) ** (r - ref_rx2) for r in range(3, 13)}
+        return {r: float(gamma) ** (r - ref_rx2) for r in range(2, 13)}
     if distortion_curve == "empirical":
         return dict(EMPIRICAL_DISTORTION_CURVE)
     raise ValueError(f"Unsupported distortion_curve={distortion_curve!r} (expected 'power' or 'empirical')")

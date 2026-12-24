@@ -21,6 +21,7 @@ from .constants import (
     UTQ_ALIGN,
     UTQ_BIT_ORDER,
     UTQ_FEATURE_PER_EXPERT,
+    UTQ_FEATURE_RATE_1P0,
     UTQ_MIN_READER_VERSION,
     UTQ_MUL_CONST,
     UTQ_SCALE_FACTOR,
@@ -175,8 +176,8 @@ def pack_per_expert_moe_shard(
 
     for r_raw, p_raw in sorted(source_shards.items()):
         r = parse_strict_int(r_raw)
-        if not (3 <= r <= 12):
-            raise ValueError(f"Invalid source bpw_x2={r} (expected 3..12)")
+        if not (2 <= r <= 12):
+            raise ValueError(f"Invalid source bpw_x2={r} (expected 2..12)")
         p = pathlib.Path(p_raw)
         verify_utq_safetensors(p, strict_utq=True)
         hdr, data_start, _ = read_safetensors_header(p)
@@ -339,6 +340,8 @@ def pack_per_expert_moe_shard(
         req_feats = ["lsb_ring", "packed_1bit_u32_signs"]
         if any_flat:
             req_feats.append(UTQ_FEATURE_PER_EXPERT)
+        if 2 in rate_hist:
+            req_feats.append(UTQ_FEATURE_RATE_1P0)
         min_ver = UTQ_MIN_READER_VERSION
 
         meta_out: dict[str, str] = {

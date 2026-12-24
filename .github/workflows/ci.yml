@@ -35,3 +35,22 @@ jobs:
 
       - name: Run full lint, conformance, C++17 reference, and Python test suite
         run: bash scripts/lint.sh --ci
+
+  cpu-ml-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU ML test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy safetensors "transformers>=4.45"
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Run full Python test suite with CPU ML dependencies
+        run: PYTHONPATH=python python3 -m unittest discover -s tests -p 'test_*.py'

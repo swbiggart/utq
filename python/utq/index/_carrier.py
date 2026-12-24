@@ -53,12 +53,18 @@ def _append_dense_carrier_layer(
     written_su_keys: set[str],
     local_source_shas: dict[str, str],
     ref_hdr: dict[str, Any] | None = None,
+    expected_carrier_sha: str | None = None,
 ) -> None:
     """Append colocated 3D dense UTQ projections from `dense_carrier_dir/shard_name`."""
     c_path = require_safe_rel_path(dense_carrier_dir, shard_name, f"dense_carrier:L{lkey}")
     if not c_path.is_file():
         raise FileNotFoundError(f"dense_carrier_dir missing layer shard: {c_path}")
-    local_source_shas["__dense_carrier__"] = _sha256_file(c_path)
+    live_c_sha = _sha256_file(c_path)
+    if expected_carrier_sha is not None and live_c_sha != str(expected_carrier_sha).strip().lower():
+        raise ValueError(
+            f"Dense carrier {c_path} SHA-256 mismatch: live={live_c_sha[:16]} != planned={str(expected_carrier_sha)[:16]}"
+        )
+    local_source_shas["__dense_carrier__"] = live_c_sha
     c_hdr, c_dstart, _ = read_safetensors_header(c_path)
     c_meta = dict(c_hdr.get("__metadata__", {}) or {})
     if ref_hdr is not None:
@@ -112,6 +118,57 @@ def _append_dense_carrier_layer(
                 orig_shapes_extra[dpfx] = c_osh[dpfx]
 
 
+def _copy_aux_shard_file(
+    aux_src: pathlib.Path,
+    aux_name: str,
+    odir: pathlib.Path,
+    *,
+    expected_filenames: set[str],
+    expected_paths: list[pathlib.Path],
+    expected_shas: dict[str, str],
+    expected_size_bytes: int | None = None,
+    expected_sha256: str | None = None,
+) -> str:
+    """Atomically copy one auxiliary safetensors shard (`embed`/`lm_head`) into `odir`, verify, and record its SHA."""
+    from ..pack import verify_utq_safetensors
+
+    if not aux_src.is_file():
+        raise FileNotFoundError(f"Auxiliary donor shard does not exist: {aux_src}")
+    safe_name = validate_safe_shard_filename(aux_name, "aux_shard")
+    aux_dst = assert_safe_output_file(odir / safe_name, "dense_carrier_aux", root=odir)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_name}.", suffix=".tmp", dir=str(odir))
+    tmp_p = pathlib.Path(tmp_name)
+    try:
+        copied = 0
+        with aux_src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
+            while True:
+                chunk = fin.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                fout.write(chunk)
+            fout.flush()
+            os.fsync(fout.fileno())
+        if expected_size_bytes is not None and copied != int(expected_size_bytes):
+            raise ValueError(
+                f"Auxiliary donor {aux_src} size mismatch: copied={copied} != planned={int(expected_size_bytes)}"
+            )
+        sha = _sha256_file(tmp_p)
+        if expected_sha256 is not None and sha != str(expected_sha256).lower():
+            raise ValueError(
+                f"Auxiliary donor {aux_src} SHA-256 mismatch: live={sha[:16]} != planned={str(expected_sha256)[:16]}"
+            )
+        verify_utq_safetensors(tmp_p, strict_utq=True, strict_align=False)
+        os.replace(tmp_p, aux_dst)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
+    expected_filenames.add(safe_name)
+    expected_paths.append(aux_dst)
+    expected_shas[safe_name] = sha
+    return sha
+
+
 def _copy_dense_carrier_aux_shards(
     dense_carrier_dir: pathlib.Path,
     odir: pathlib.Path,
@@ -124,25 +181,78 @@ def _copy_dense_carrier_aux_shards(
     for aux_name in ("model-utq-lm_head.safetensors", "model-utq-embed.safetensors"):
         aux_src = require_safe_rel_path(dense_carrier_dir, aux_name, "dense_carrier_aux")
         if aux_src.is_file():
-            aux_dst = assert_safe_output_file(odir / aux_name, "dense_carrier_aux", root=odir)
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{aux_name}.", suffix=".tmp", dir=str(odir))
-            tmp_p = pathlib.Path(tmp_name)
-            try:
-                with aux_src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
-                    while True:
-                        chunk = fin.read(4 * 1024 * 1024)
-                        if not chunk:
-                            break
-                        fout.write(chunk)
-                    fout.flush()
-                    os.fsync(fout.fileno())
-                os.replace(tmp_p, aux_dst)
-            except Exception:
-                tmp_p.unlink(missing_ok=True)
-                raise
-            expected_filenames.add(aux_name)
-            expected_paths.append(aux_dst)
-            expected_shas[aux_name] = _sha256_file(aux_dst)
+            _copy_aux_shard_file(
+                aux_src,
+                aux_name,
+                odir,
+                expected_filenames=expected_filenames,
+                expected_paths=expected_paths,
+                expected_shas=expected_shas,
+            )
+
+
+def _resolve_joint_carrier_plan(
+    recipe: dict[str, Any],
+    odir: pathlib.Path | None = None,
+    *,
+    allow_local: bool = True,
+) -> tuple[dict[str, pathlib.Path], list[tuple[str, pathlib.Path, int | None, str | None]]]:
+    """Extract per-layer dense donor dirs and pinned auxiliary (`embed`/`lm_head`) specs from `joint_plan`."""
+    jp = recipe.get("joint_plan")
+    if not isinstance(jp, dict):
+        return {}, []
+    layer_carriers: dict[str, pathlib.Path] = {}
+    if jp.get("has_explicit_dense"):
+        donors = jp.get("dense_donors") or {}
+        for lkey, dkey in (jp.get("layer_dense_donor") or {}).items():
+            dinfo = donors.get(dkey)
+            if isinstance(dinfo, dict) and isinstance(dinfo.get("local_dir"), str) and dinfo["local_dir"].strip():
+                if not allow_local:
+                    raise ValueError(f"joint_plan references local dense donor {dinfo['local_dir']!r} with allow_local=False")
+                cdir = pathlib.Path(dinfo["local_dir"]).expanduser().resolve()
+                if odir is not None and same_dir_path(odir, cdir):
+                    raise ValueError(f"Output directory {odir} must not equal joint dense donor {cdir}")
+                layer_carriers[str(lkey)] = cdir
+    aux_files: list[tuple[str, pathlib.Path, int | None, str | None]] = []
+    for field, aux_name in (("embed", "model-utq-embed.safetensors"), ("lm_head", "model-utq-lm_head.safetensors")):
+        ainfo = jp.get(field)
+        if isinstance(ainfo, dict) and isinstance(ainfo.get("path"), str) and ainfo["path"].strip():
+            if not allow_local:
+                raise ValueError(f"joint_plan references local {field} donor {ainfo['path']!r} with allow_local=False")
+            ap = pathlib.Path(ainfo["path"]).expanduser().resolve()
+            if odir is not None and same_dir_path(odir, ap.parent):
+                raise ValueError(f"Output directory {odir} must not overlap joint {field} donor dir {ap.parent}")
+            exp_sz = int(ainfo["size_bytes"]) if ainfo.get("size_bytes") is not None else None
+            exp_sha = str(ainfo["sha256"]).strip().lower() if isinstance(ainfo.get("sha256"), str) and ainfo["sha256"].strip() else None
+            if (
+                exp_sz is None or exp_sz <= 0
+                or exp_sha is None or len(exp_sha) != 64 or any(c not in "0123456789abcdef" for c in exp_sha)
+            ):
+                raise ValueError(f"joint_plan.{field} local donor {ap} missing required sha256/size_bytes pin")
+            aux_files.append((aux_name, ap, exp_sz, exp_sha))
+    return layer_carriers, aux_files
+
+
+def _resolve_joint_carrier_shas(recipe: dict[str, Any]) -> dict[str, str]:
+    """Return pinned per-layer SHA-256 digests for local dense donors declared in `joint_plan`."""
+    jp = recipe.get("joint_plan")
+    if not isinstance(jp, dict) or not jp.get("has_explicit_dense"):
+        return {}
+    donors = jp.get("dense_donors") or {}
+    out: dict[str, str] = {}
+    for lkey, dkey in (jp.get("layer_dense_donor") or {}).items():
+        dinfo = donors.get(dkey)
+        has_local = isinstance(dinfo, dict) and isinstance(dinfo.get("local_dir"), str) and bool(dinfo["local_dir"].strip())
+        lshas = dinfo.get("layer_shas") if isinstance(dinfo, dict) else None
+        sha = lshas.get(str(lkey)) if isinstance(lshas, dict) else None
+        sha_s = sha.strip().lower() if isinstance(sha, str) and sha.strip() else None
+        if sha_s is not None and len(sha_s) == 64 and all(c in "0123456789abcdef" for c in sha_s):
+            out[str(lkey)] = sha_s
+        elif has_local:
+            raise ValueError(
+                f"joint_plan local dense donor {dkey!r} missing required layer_shas pin for layer {lkey}"
+            )
+    return out
 
 
 def _check_pre_finalize_shards(

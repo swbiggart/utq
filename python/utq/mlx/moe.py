@@ -48,6 +48,27 @@ class _UTQSwitchProjHandle:
             self.owner[key] = value
 
 
+def _apply_moe_scores(
+    mx: Any,
+    y: Any,
+    indices: Any,
+    scores: Any | None,
+    weighted_sum: bool,
+) -> Any:
+    """Optionally scale per-expert outputs by routing `scores` and/or reduce over `top_k` in FP32."""
+    if scores is None and not weighted_sum:
+        return y
+    out_dtype = y.dtype
+    yf = y.astype(mx.float32)
+    if scores is not None:
+        if tuple(int(d) for d in scores.shape) != tuple(int(d) for d in indices.shape):
+            raise ValueError(f"MoE scores shape {tuple(scores.shape)} != indices shape {tuple(indices.shape)}")
+        yf = yf * scores.astype(mx.float32)[..., None]
+    if weighted_sum:
+        yf = yf.sum(axis=-2)
+    return yf.astype(out_dtype)
+
+
 def _get_utq_mlx_switch_glu_cls() -> type:
     """Lazily construct and cache `UTQMLXSwitchGLU(mlx.nn.Module)`."""
     global _UTQ_MLX_SWITCH_GLU_CLS
@@ -443,7 +464,15 @@ def _get_utq_mlx_switch_glu_cls() -> type:
                 and not _exact_fp32_enabled(self.exact_fp32)
             )
 
-        def __call__(self, x: Any, indices: Any) -> Any:
+        def __call__(
+            self,
+            x: Any,
+            indices: Any,
+            scores: Any | None = None,
+            *,
+            weighted_sum: bool = False,
+            exact_rows: bool = False,
+        ) -> Any:
             pkg = _pkg()
             box = self._dec_box
             vg = self._validated_geom
@@ -460,9 +489,10 @@ def _get_utq_mlx_switch_glu_cls() -> type:
                         )
                     ):
                         assert box.plan is not None
-                        return self._launch_c1_plan(
+                        y = self._launch_c1_plan(
                             box.plan, x, indices, top_k, vg[1], gw, gsr, gsu, uw, usr, dw, dsr, dsu
                         )
+                        return _apply_moe_scores(mx, y, indices, scores, weighted_sum)
 
             cur_sig = self._current_geom_sig()
             if cur_sig != self._geom_sig:
@@ -519,45 +549,28 @@ def _get_utq_mlx_switch_glu_cls() -> type:
                         box.store_moe(
                             plan, self, xdt, top_k, pkg._IS_ULTRA_GPU, gw, gsr, gsu, uw, usr, usu, dw, dsr, dsu
                         )
-                        return self._launch_c1_plan(
+                        y = self._launch_c1_plan(
                             plan, x, indices, top_k, orig_h_in, gw, gsr, gsu, uw, usr, dw, dsr, dsu
                         )
+                        return _apply_moe_scores(mx, y, indices, scores, weighted_sum)
 
             down_bias = None if self._all_reduce_group is not None else (
                 self["down_bias"] if "down_bias" in self else None
             )
             y = pkg.utq_mlx_switch_glu(
-                x,
-                indices,
-                self.gate_trellis,
-                self.gate_s_row,
-                self.gate_s_u,
-                self.gate_codebook_id,
-                self.up_trellis,
-                self.up_s_row,
-                self.up_s_u,
-                self.up_codebook_id,
-                self.down_trellis,
-                self.down_s_row,
-                self.down_s_u,
-                self.down_codebook_id,
-                gate_orig_shape=self._gate_orig,
-                up_orig_shape=self._up_orig,
-                down_orig_shape=self._down_orig,
+                x, indices,
+                self.gate_trellis, self.gate_s_row, self.gate_s_u, self.gate_codebook_id,
+                self.up_trellis, self.up_s_row, self.up_s_u, self.up_codebook_id,
+                self.down_trellis, self.down_s_row, self.down_s_u, self.down_codebook_id,
+                gate_orig_shape=self._gate_orig, up_orig_shape=self._up_orig, down_orig_shape=self._down_orig,
                 gate_bias=self["gate_bias"] if "gate_bias" in self else None,
-                up_bias=self["up_bias"] if "up_bias" in self else None,
-                down_bias=down_bias,
-                act_mode=self.act_mode,
-                swiglu_limit=self.swiglu_limit,
-                linear_beta=self.linear_beta,
-                activation=self._custom_activation,
-                prefill_threshold=self.prefill_threshold,
-                min_slots_per_expert=self.min_slots_per_expert,
-                exact_fp32=self.exact_fp32,
-                strict_bounds=self.strict_bounds,
-                layout=self._layout,
-                _params_cache=self._params_cache,
-                _validated_geom=self._validated_geom,
+                up_bias=self["up_bias"] if "up_bias" in self else None, down_bias=down_bias,
+                act_mode=self.act_mode, swiglu_limit=self.swiglu_limit, linear_beta=self.linear_beta,
+                activation=self._custom_activation, prefill_threshold=self.prefill_threshold,
+                min_slots_per_expert=self.min_slots_per_expert, exact_fp32=self.exact_fp32,
+                exact_rows=bool(exact_rows or getattr(self, "_exact_rows", False)),
+                strict_bounds=self.strict_bounds, layout=self._layout,
+                _params_cache=self._params_cache, _validated_geom=self._validated_geom,
             )
             if self._all_reduce_group is not None:
                 y = mx.distributed.all_sum(y, group=self._all_reduce_group)
@@ -566,7 +579,7 @@ def _get_utq_mlx_switch_glu_cls() -> type:
                     db_cast = db if db.dtype == y.dtype else db.astype(y.dtype)
                     safe_idx = mx.clip(indices.astype(mx.int32), 0, self.num_experts - 1)
                     y = y + mx.take(db_cast, safe_idx, axis=0)
-            return y
+            return _apply_moe_scores(mx, y, indices, scores, weighted_sum)
 
     UTQMLXSwitchGLU.__module__ = "utq.mlx"
     UTQMLXSwitchGLU.__qualname__ = "UTQMLXSwitchGLU"

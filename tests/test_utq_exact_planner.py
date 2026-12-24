@@ -343,11 +343,19 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         from utq._core.env import temporary_env
 
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
-            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "180aba4c4653")
-            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_bbc4873f7c48")
+            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "e006d5b231b6")
+            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_e4d86893c880")
         with temporary_env({"UTQ_SCALE_REFIT": "0"}):
-            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "180aba4c4653")
-            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_bbc4873f7c48")
+            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "e006d5b231b6")
+            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_e4d86893c880")
+        from utq.pack.constants import canonical_equivalent_encoder_tag
+
+        self.assertEqual(canonical_equivalent_encoder_tag(["e006d5b231b6", "metal_6e11d629bb00"]), "e006d5b231b6")
+        self.assertEqual(canonical_equivalent_encoder_tag(["316ed74d7ed4", "metal_6e11d629bb00"]), "316ed74d7ed4")
+        self.assertEqual(canonical_equivalent_encoder_tag(["6e17efa7f874", "metal_6e11d629bb00"]), "6e17efa7f874")
+        self.assertEqual(canonical_equivalent_encoder_tag(["4f9c0118c5cd", "metal_6e11d629bb00"]), "4f9c0118c5cd")
+        self.assertEqual(canonical_equivalent_encoder_tag(["ccde124368bc", "metal_6e11d629bb00"]), "ccde124368bc")
+        self.assertEqual(canonical_equivalent_encoder_tag(["692bc2f7981b", "metal_6e11d629bb00"]), "692bc2f7981b")
 
     def test_trace_no_silent_64_truncation_tools_chat_and_fp64_g2(self) -> None:
         with tempfile.TemporaryDirectory() as td:

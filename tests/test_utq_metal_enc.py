@@ -193,7 +193,7 @@ extern "C" int utq_ref_viterbi_tiles(
     else if (cb_id == 2) { shift = 22u; half = 512u; }
     else return -2;
 
-    if (rate_x2 < 3 || rate_x2 > 12) return -2;
+    if (rate_x2 < 2 || rate_x2 > 12) return -2;
     const uint32_t k_even = static_cast<uint32_t>(rate_x2 >> 1);
     const uint32_t k_odd  = static_cast<uint32_t>((rate_x2 + 1) >> 1);
     const uint32_t nwords = 4u * static_cast<uint32_t>(rate_x2);

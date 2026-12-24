@@ -15,7 +15,10 @@ from .._core import enc_common as _enc_common
 from .._core.enc_common import (
     MetalToolchainError,
     is_apple_silicon_macos,
-    validate_cb_rate_lut as _validate_cb_rate_lut,
+)
+from ._determinism import (
+    deterministic_encode_context,
+    validate_encoder_rate_cb as _validate_cb_rate_lut,
 )
 
 _find_clangxx = _enc_common.find_clangxx
@@ -308,10 +311,12 @@ class UtqMetalEncoder:
         warm_steps: int = 256,
         collect_stats: bool = True,
         row_swt: Any | None = None,
+        deterministic: bool = False,
     ) -> tuple[Any, Any, int, int]:
         """Quantize contiguous NumPy float32 array `W [E, N, K]` on Metal GPU -> `(Wq_f32, words_u32, closed, fb)`."""
         import numpy as np
 
+        del deterministic
         self._require_open()
         w_arr = np.ascontiguousarray(W, dtype=np.float32)
         l_arr = np.ascontiguousarray(L, dtype=np.float32) if L is not None else None
@@ -379,8 +384,26 @@ class UtqMetalEncoder:
         warm_steps: int = 256,
         collect_stats: bool = True,
         row_swt: Any | None = None,
+        deterministic: bool = False,
     ) -> tuple[Any, Any, int, int]:
         """Quantize PyTorch FP32 tensor `d_W [E, N, K]` on Metal GPU -> `(d_Wq, d_words_i32, closed, fb)`."""
+        with deterministic_encode_context(deterministic):
+            return self._run_quantize_device_ldlq(
+                d_W, d_L, shared_L, d_lut_pos, cb_id, rate_x2, warm_steps, collect_stats, row_swt
+            )
+
+    def _run_quantize_device_ldlq(
+        self,
+        d_W: Any,
+        d_L: Any | None,
+        shared_L: bool,
+        d_lut_pos: Any,
+        cb_id: int,
+        rate_x2: int,
+        warm_steps: int,
+        collect_stats: bool,
+        row_swt: Any | None,
+    ) -> tuple[Any, Any, int, int]:
         import torch
 
         self._require_open()

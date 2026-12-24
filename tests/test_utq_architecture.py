@@ -35,6 +35,8 @@ _UPPER_UTQ_ROOTS = frozenset({
     "embed_head",
     "card",
     "encode",
+    "pv_tuning",
+    "sequential",
 })
 _ADAPTERS_FORBIDDEN_UTQ_ROOTS = _UPPER_UTQ_ROOTS | frozenset({"decode", "_cli_util"})
 
@@ -44,6 +46,7 @@ _ALLOWED_PLUGIN_CROSS_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 # Allowed lazy third-party imports inside function bodies of specific _core modules.
 _CORE_LAZY_THIRD_PARTY: dict[str, frozenset[str]] = {
     "_core/cuda_binders.py": frozenset({"torch"}),
+    "_core/cuda_dequant.py": frozenset({"torch"}),
     "_core/cuda_ops.py": frozenset({"torch"}),
     "_core/shard.py": frozenset({"torch", "numpy", "safetensors"}),
     "_core/hub.py": frozenset({"huggingface_hub"}),

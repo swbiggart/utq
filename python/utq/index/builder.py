@@ -16,8 +16,11 @@ from .._core.enc_common import hash_file
 from .._core.paths import read_safetensors_header, write_json_atomic
 from ..pack import (
     UTQ_INDEX_SCHEMA, UTQ_CROSS_SHARD_ALL_KEYS, canonical_json_sha256,
-    check_cross_shard_metadata_consistency, is_pinned_commit_sha, validate_index_doc,
-    validate_safe_shard_filename, validate_stats_doc, verify_utq_safetensors, verify_utq_safetensors_header,
+    check_cross_shard_metadata_consistency, is_pinned_commit_sha, validate_safe_shard_filename,
+)
+from ._rate_compat import (
+    validate_index_doc_compat as validate_index_doc, validate_stats_doc_compat as validate_stats_doc,
+    verify_shard_compat as verify_utq_safetensors, verify_shard_header_compat as verify_utq_safetensors_header,
 )
 from ._helpers import (
     _HEX64_RX, _check_shard_gu_signs_shared, _compute_validated_base_dir_sha, _list_utq_candidate_shards,

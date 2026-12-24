@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..pack import valid_bpw_codebook
 from ._state import _LazyWeightBox, _ParamsCache, _pkg, _validate_strict_bounds
 from .kernels import _get_kernels, _get_lut_f16
-from .layout import _get_lm_kernels, _prepare_module_trellis, _resolve_trellis_layout
+from .layout import _get_lm_kernels, _prepare_module_trellis, _resolve_trellis_layout, _valid_mlx_bpw_codebook
 
 _UTQ_MLX_EMBEDDING_CLS: type | None = None
 _EMBED_PREFILL_HOST_CHECK_THRESHOLD = 16
@@ -41,7 +40,7 @@ def utq_mlx_embedding(
         raise ValueError(f"Invalid trellis last dim {nwords} (must be 4 * bpw_x2)")
     rate_x2 = nwords // 4
     cid = int(codebook_id)
-    if not valid_bpw_codebook(rate_x2, cid):
+    if not _valid_mlx_bpw_codebook(rate_x2, cid):
         raise ValueError(f"Invalid (bpw_x2={rate_x2}, codebook_id={cid}) pair")
 
     pad_v = n_rt * 32
@@ -140,7 +139,7 @@ def _get_utq_mlx_embedding_cls() -> type:
                 raise ValueError(f"Invalid trellis word width {nwords}")
             rate_x2 = nwords // 4
             cid = int(codebook_id)
-            if not valid_bpw_codebook(rate_x2, cid):
+            if not _valid_mlx_bpw_codebook(rate_x2, cid):
                 raise ValueError(f"Invalid (bpw_x2={rate_x2}, codebook_id={cid}) pair")
 
             pad_v = n_rt * 32

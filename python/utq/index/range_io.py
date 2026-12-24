@@ -72,37 +72,19 @@ def _close_http_error(exc: Exception) -> None:
             pass
 
 
-class RemoteShardChangedError(IOError):
-    """Raised when a remote shard validator/ETag changes mid-read or across CDN refresh."""
-
-
-def _redact_url_for_error(url: str) -> str:
-    p = urllib.parse.urlsplit(url)
-    netloc = p.netloc.rsplit("@", 1)[-1]
-    return urllib.parse.urlunsplit((p.scheme, netloc, p.path, "", ""))
-
-
-def _extract_strong_etag(headers: Any) -> str | None:
-    if headers is None:
-        return None
-    raw = headers.get("X-Linked-Etag") or headers.get("ETag")
-    if not isinstance(raw, str):
-        return None
-    s = raw.strip()
-    if not s or s[:2].lower() == "w/":
-        return None
-    tag = s.strip('"').strip()
-    if not tag:
-        return None
-    return tag.lower() if len(tag) == 64 and all(c in "0123456789abcdefABCDEF" for c in tag) else tag
-
-
 def _is_retryable_exc(exc: Exception) -> bool:
-    if isinstance(exc, RemoteShardChangedError):
-        return False
     if isinstance(exc, urllib.error.HTTPError):
         return int(exc.code) in _RETRYABLE_HTTP_CODES
-    return isinstance(exc, (urllib.error.URLError, TimeoutError, IOError, http.client.HTTPException, ConnectionError))
+    return isinstance(
+        exc,
+        (
+            urllib.error.URLError,
+            TimeoutError,
+            IOError,
+            http.client.HTTPException,
+            ConnectionError,
+        ),
+    )
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -115,17 +97,18 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 def _url_origin(url: str) -> tuple[str, str, int]:
     parsed = urllib.parse.urlsplit(url)
-    scheme, host = (parsed.scheme or "").lower(), (parsed.hostname or "").lower()
-    safe_url = _redact_url_for_error(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
     if scheme not in ("https", "http"):
-        raise ValueError(f"Unsupported URL scheme {scheme!r} in {safe_url!r} (only https:// or loopback http://)")
+        raise ValueError(f"Unsupported URL scheme {scheme!r} in {url!r} (only https:// or loopback http:// allowed)")
     if not host:
-        raise ValueError(f"URL missing host: {safe_url!r}")
+        raise ValueError(f"URL missing host: {url!r}")
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"Refusing URL with embedded credentials: {safe_url!r}")
+        raise ValueError(f"Refusing URL with embedded credentials: {url!r}")
     if scheme == "http" and host not in _LOOPBACK_HOSTS:
         raise ValueError(f"Refusing cleartext http:// to non-loopback host {host!r}")
-    return scheme, host, int(parsed.port if parsed.port is not None else (443 if scheme == "https" else 80))
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, int(port)
 
 
 def _open_with_safe_redirects(
@@ -156,7 +139,7 @@ def _open_with_safe_redirects(
         except urllib.error.HTTPError as err:
             if err.code in (301, 302, 303, 307, 308):
                 loc = err.headers.get("Location")
-                _close_http_error(err)
+                err.close()
                 if not loc:
                     raise
                 nxt_url = urllib.parse.urljoin(cur_url, loc.strip())
@@ -169,7 +152,7 @@ def _open_with_safe_redirects(
                 cur_origin = nxt_origin
                 continue
             raise
-    raise urllib.error.URLError(f"Exceeded max redirects ({_MAX_REDIRECTS}) fetching {_redact_url_for_error(url)!r}")
+    raise urllib.error.URLError(f"Exceeded max redirects ({_MAX_REDIRECTS}) fetching {url!r}")
 
 
 class _RangeShardSource:
@@ -193,48 +176,12 @@ class _RangeShardSource:
         self._hdr: dict[str, Any] | None = None
         self._data_start: int = 0
         self.last_etag: str | None = None
-        self._pinned_validator: str | None = None
-        self._unvalidated_gen: int | None = None
-        self._unvalidated_url: str | None = None
         self.remote_total_bytes: int | None = None
         self._verified_buf: bytes | None = None
         self.bytes_fetched: int = 0
         self.http_requests: int = 0
         self._resolve_gen: int = 0
         self._lock = threading.Lock()
-
-    def _pin_validator_locked(self, validator: str) -> None:
-        self._pinned_validator = validator
-        if len(validator) == 64 and all(c in "0123456789abcdef" for c in validator):
-            self.last_etag = validator
-
-    def _check_and_pin_validator_locked(
-        self, validator: str | None, *, resolve_gen: int, final_url: str, accepts_data: bool
-    ) -> None:
-        safe_url = _redact_url_for_error(final_url)
-        if self._unvalidated_gen is not None:
-            if (
-                validator is not None or resolve_gen != self._unvalidated_gen
-                or self._resolve_gen != self._unvalidated_gen or final_url != self._unvalidated_url
-            ):
-                raise RemoteShardChangedError(
-                    f"Remote shard changed or redirected without strong ETag after data for {safe_url}"
-                )
-            return
-        if self._pinned_validator is not None:
-            if validator is None or validator != self._pinned_validator:
-                raise RemoteShardChangedError(
-                    f"Remote shard validator changed ({validator!r} != {self._pinned_validator!r}) for {safe_url}"
-                )
-            return
-        if resolve_gen != self._resolve_gen:
-            raise RemoteShardChangedError(
-                f"Remote shard URL refreshed across unvalidated gen ({resolve_gen} != {self._resolve_gen}) {safe_url}"
-            )
-        if validator is not None:
-            self._pin_validator_locked(validator)
-        elif accepts_data:
-            self._unvalidated_gen, self._unvalidated_url = resolve_gen, final_url
 
     def set_verified_buffer(self, data: bytes) -> None:
         """Pin subsequent reads to a SHA-verified buffer and confirm its header matches any prior cached header."""
@@ -273,10 +220,9 @@ class _RangeShardSource:
                     )
                     try:
                         resp.read(1)
-                        val = _extract_strong_etag(getattr(resp, "headers", None))
                     finally:
                         resp.close()
-                    resolved = (final_url, same_auth, val)
+                    resolved = (final_url, same_auth)
                     break
                 except Exception as exc:
                     if not _is_retryable_exc(exc) or attempt + 1 >= _MAX_HTTP_ATTEMPTS:
@@ -288,19 +234,15 @@ class _RangeShardSource:
             if resolved is None:
                 assert last_err is not None
                 raise last_err
-            final_url, same_auth, val = resolved
+            final_url, same_auth = resolved
             with self._lock:
                 if self._resolved_url is not None:
                     return self._resolved_url, self._same_host_as_auth, self._resolve_gen
-                if self._resolve_gen != start_gen:
-                    # Generation advanced while cache remained empty; retry under the new generation.
-                    continue
-                self._check_and_pin_validator_locked(
-                    val, resolve_gen=start_gen, final_url=final_url, accepts_data=False
-                )
-                self._resolved_url = final_url
-                self._same_host_as_auth = same_auth
-                return final_url, same_auth, start_gen
+                if self._resolve_gen == start_gen:
+                    self._resolved_url = final_url
+                    self._same_host_as_auth = same_auth
+                    return final_url, same_auth, start_gen
+                # Generation advanced while cache remained empty; retry under the new generation.
 
     def _resolve_once(self) -> str:
         return self._resolve_state()[0]
@@ -344,34 +286,36 @@ class _RangeShardSource:
                     auth_origin=self._auth_origin if same_auth_cur else None,
                     timeout=120,
                 )
-                req_gen = resolve_gen
-                safe_url = _redact_url_for_error(final_url)
+                with self._lock:
+                    if self._resolve_gen == resolve_gen:
+                        self._resolved_url = final_url
+                        self._same_host_as_auth = same_auth_cur and same_auth
+                        same_auth_cur = self._same_host_as_auth
+                    elif self._resolved_url is not None:
+                        target = self._resolved_url
+                        same_auth_cur = self._same_host_as_auth
+                        resolve_gen = self._resolve_gen
                 try:
-                    val = _extract_strong_etag(getattr(resp, "headers", None))
-                    with self._lock:
-                        self._check_and_pin_validator_locked(
-                            val, resolve_gen=req_gen, final_url=final_url, accepts_data=True
-                        )
-                        if self._resolve_gen == req_gen:
-                            self._resolved_url = final_url
-                            self._same_host_as_auth = same_auth_cur and same_auth
-                            same_auth_cur = self._same_host_as_auth
-                        elif self._resolved_url is not None:
-                            target = self._resolved_url
-                            same_auth_cur = self._same_host_as_auth
-                            resolve_gen = self._resolve_gen
+                    raw_etag = resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag")
+                    if isinstance(raw_etag, str):
+                        cand_et = raw_etag.strip().strip('"').lower()
+                        if len(cand_et) == 64 and all(c in "0123456789abcdef" for c in cand_et):
+                            with self._lock:
+                                self.last_etag = cand_et
                     status = int(getattr(resp, "status", 200))
                     if status == 206:
                         cr = resp.headers.get("Content-Range") or ""
                         m = _CONTENT_RANGE_RX.match(cr.strip())
                         if m is None:
-                            raise IOError(f"HTTP 206 missing/invalid Content-Range {cr!r} from {safe_url}")
+                            raise IOError(f"HTTP 206 missing/invalid Content-Range {cr!r} from {final_url}")
                         r_s, r_e, r_tot = int(m.group(1)), int(m.group(2)), m.group(3)
                         if r_tot == "*":
-                            raise IOError(f"HTTP 206 unknown Content-Range total '*' rejected for {safe_url}")
+                            raise IOError(f"HTTP 206 unknown Content-Range total '*' rejected for {final_url}")
                         tot_int = int(r_tot)
                         if r_s != start or r_e != req_end or r_e >= tot_int:
-                            raise IOError(f"HTTP 206 Content-Range mismatch: got {cr!r}, expected {start}-{req_end}")
+                            raise IOError(
+                                f"HTTP 206 Content-Range mismatch: got {cr!r}, expected {start}-{req_end}"
+                            )
                         with self._lock:
                             if self.remote_total_bytes is not None and self.remote_total_bytes != tot_int:
                                 raise IOError(
@@ -380,21 +324,21 @@ class _RangeShardSource:
                             self.remote_total_bytes = tot_int
                         data = resp.read(length + 1)
                         if len(data) != length:
-                            raise IOError(f"HTTP 206 byte length mismatch ({len(data)} != {length}) from {safe_url}")
+                            raise IOError(f"HTTP 206 byte length mismatch ({len(data)} != {length}) from {final_url}")
                     elif status == 200:
                         if self._strict_partial:
                             raise IOError(
-                                f"Server returned HTTP 200 instead of 206 Partial Content for {safe_url}; "
+                                f"Server returned HTTP 200 instead of 206 Partial Content for {final_url}; "
                                 "refusing full-shard fallback in strict Range mode"
                             )
                         cl_raw = resp.headers.get("Content-Length")
                         if cl_raw is None or not str(cl_raw).strip().isdigit():
-                            raise IOError(f"HTTP 200 fallback without valid Content-Length rejected for {safe_url}")
+                            raise IOError(f"HTTP 200 fallback without valid Content-Length rejected for {final_url}")
                         cl = int(str(cl_raw).strip())
                         if cl > _MAX_HTTP200_FALLBACK or start + length > cl:
                             raise IOError(
                                 f"Server ignored Range header (HTTP 200, Content-Length={cl}); "
-                                f"refusing unbounded download for {safe_url}"
+                                f"refusing unbounded download for {final_url}"
                             )
                         with self._lock:
                             if self.remote_total_bytes is not None and self.remote_total_bytes != cl:
@@ -402,10 +346,10 @@ class _RangeShardSource:
                             self.remote_total_bytes = cl
                         body = resp.read(cl + 1)
                         if len(body) != cl:
-                            raise IOError(f"Short HTTP 200 body ({len(body)} != {cl}) from {safe_url}")
+                            raise IOError(f"Short HTTP 200 body ({len(body)} != {cl}) from {final_url}")
                         data = body[start : start + length]
                     else:
-                        raise IOError(f"Unexpected HTTP status {status} for Range request on {safe_url}")
+                        raise IOError(f"Unexpected HTTP status {status} for Range request on {final_url}")
                 finally:
                     resp.close()
                 with self._lock:
@@ -423,11 +367,6 @@ class _RangeShardSource:
                     _close_http_error(exc)
                     cdn_re_resolved = True
                     with self._lock:
-                        if self._unvalidated_gen is not None:
-                            raise RemoteShardChangedError(
-                                f"Remote shard CDN URL expired without strong ETag after accepting data "
-                                f"for {_redact_url_for_error(target)}"
-                            )
                         if self._resolve_gen == resolve_gen and self._resolved_url == target:
                             self._resolve_gen += 1
                             self._resolved_url = None

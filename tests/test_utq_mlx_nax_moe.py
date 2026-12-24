@@ -19,7 +19,14 @@ from utq._native_mlx import load_mlx_shader  # noqa: E402
 from utq.mlx.dual_rate import _PAIRS  # noqa: E402
 
 
-def _dual_nax_src(gate: bool, pair: tuple[tuple[int, int], tuple[int, int]]) -> str:
+_DUAL_GEOMS = (
+    ("qwen4", 256, 2048, 512, 8, 0, 0),
+    ("ds41", 384, 5120, 2304, 6, 1, 0x41200000),
+)
+
+
+def _dual_nax_src(gate: bool, pair: tuple[tuple[int, int], tuple[int, int]], geom: tuple) -> str:
+    tag, num_e, h_dim, i_dim, top_k, act_mode, lim_u32 = geom
     (c0, r0), (c1, r1) = pair
     specs = (
         "half x,float scale,uint order,uint tiles,uint params,uint routes,half lut0,half lut1,"
@@ -32,8 +39,10 @@ def _dual_nax_src(gate: bool, pair: tuple[tuple[int, int], tuple[int, int]]) -> 
         args.append(f"uint {n} [[{n}]]")
     lbl = "GU" if gate else "DN"
     return (
-        f"kernel void nax_dual_{lbl}_{r0}_{r1}({', '.join(args)}) {{\n"
-        f"constexpr int C0={c0}, R0={r0}, C1={c1}, R1={r1}, GU={int(gate)};\n"
+        f"kernel void nax_dual_{tag}_{lbl}_{c0}_{r0}_{c1}_{r1}({', '.join(args)}) {{\n"
+        f"constexpr int C0={c0}, R0={r0}, C1={c1}, R1={r1}, GU={int(gate)}, "
+        f"NUM_E={num_e}, H={h_dim}, I={i_dim}, TOPK={top_k}, ACT_MODE={act_mode};\n"
+        f"constexpr uint ACT_LIM_U32={lim_u32}u;\n"
         + load_mlx_shader("_UTQ_MLX_NAX_DUAL_PRE_SRC")
         + "\n}\n"
     )
@@ -101,9 +110,10 @@ kernel void nax_dual_tiles(
                 + load_mlx_shader("_UTQ_MLX_NAX_DUAL_TILES_SRC")
                 + "\n}\n"
             )
-            for pair in _PAIRS:
-                for gate in (False, True):
-                    code += "\n" + _dual_nax_src(gate, pair)
+            for geom in _DUAL_GEOMS:
+                for pair in _PAIRS:
+                    for gate in (False, True):
+                        code += "\n" + _dual_nax_src(gate, pair, geom)
             for cb_id, rate_x2 in ((0, 4), (0, 6), (1, 8), (2, 8), (2, 12)):
                 code += "\n" + _k1_nax_gu_src(cb_id, rate_x2, 1, 0)
                 code += "\n" + _k1_nax_gu_src(cb_id, rate_x2, 0, 1)

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pathlib
+import re
+import stat
+import urllib.parse
 from typing import Any
 
 from .._core.compat import is_valid_hex64
@@ -23,6 +27,63 @@ from .summary import (
     _fmt_gib,
     summarize_utq_dir,
 )
+
+_COLLECTION_URL_RX = re.compile(r"^https://huggingface\.co/collections/[^\s\[\]()<>]+$")
+_COLL_SEG_RX = re.compile(r"^[A-Za-z0-9._-]+$")
+_X_HANDLE_RX = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+_MAX_FAMILY_TABLE_BYTES = 65536
+
+
+def _validate_collection_url(collection_url: str | None) -> str:
+    clean_coll = (collection_url or "").strip()
+    if not clean_coll:
+        return ""
+    u = urllib.parse.urlsplit(clean_coll)
+    segs = [s for s in u.path.split("/") if s]
+    bad = (not _COLLECTION_URL_RX.match(clean_coll) or u.scheme != "https" or u.netloc != "huggingface.co"
+           or bool(u.query or u.fragment) or "?" in clean_coll or "#" in clean_coll or len(segs) != 3
+           or segs[0] != "collections" or any(s in (".", "..") or not _COLL_SEG_RX.match(s) for s in segs[1:]))
+    if bad:
+        raise ValueError(
+            "--collection-url must be a valid https://huggingface.co/collections/<owner>/<slug> URL "
+            f"with no traversal, query, or Markdown delimiters, got {collection_url!r}"
+        )
+    return clean_coll
+
+
+def _validate_x_handle(x_handle: str | None) -> str:
+    raw = (x_handle or "").strip()
+    clean_x = raw[1:] if raw.startswith("@") else raw
+    if clean_x and not _X_HANDLE_RX.match(clean_x):
+        raise ValueError(f"--x-handle must be 1-15 alphanumeric/underscore characters, got {x_handle!r}")
+    return clean_x
+
+
+def _shields_escape(segment: str) -> str:
+    return segment.replace("-", "--").replace("_", "__")
+
+
+def _read_bounded_family_table(path: str | pathlib.Path) -> str:
+    p = pathlib.Path(path).expanduser()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(p), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"--family-table must be a regular file: {p}")
+        if st.st_size > _MAX_FAMILY_TABLE_BYTES:
+            raise ValueError(
+                f"--family-table exceeds {_MAX_FAMILY_TABLE_BYTES} byte limit ({st.st_size} B): {p}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_FAMILY_TABLE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_FAMILY_TABLE_BYTES:
+        raise ValueError(f"--family-table exceeds {_MAX_FAMILY_TABLE_BYTES} byte limit: {p}")
+    return raw.decode("utf-8")
 
 
 def _yaml_quote(value: str) -> str:
@@ -127,6 +188,8 @@ def render_model_card(
     title: str | None = None,
     spec_repo_url: str = DEFAULT_SPEC_REPO_URL,
     x_handle: str | None = DEFAULT_X_HANDLE,
+    collection_url: str | None = None,
+    family_table_markdown: str | None = None,
     eval_report: dict[str, Any] | None = None,
     measured_vram_gib: float | None = None,
 ) -> str:
@@ -144,15 +207,25 @@ def render_model_card(
     repo_base = spec_repo_url.rstrip("/")
     spec_url = f"{repo_base}/blob/main/SPEC.md"
     integrating_url = f"{repo_base}/blob/main/INTEGRATING.md"
-    clean_x = (x_handle or "").strip().lstrip("@")
-    header_links = f"[UTQ (`utq.v1`) on GitHub]({repo_base})"
+    clean_x = _validate_x_handle(x_handle)
+    clean_coll = _validate_collection_url(collection_url)
+    gh_img = "https://img.shields.io/badge/UTQ-utq.v1-0F766E?logo=github&logoColor=white"
+    badges: list[str] = [f"[![UTQ (utq.v1) on GitHub]({gh_img})]({repo_base})"]
+    if clean_coll:
+        hf_img = "https://img.shields.io/badge/Hugging_Face-UTQ_Collection-FFD21E?logo=huggingface&logoColor=black"
+        badges.append(f"[![UTQ Hugging Face Collection]({hf_img})]({clean_coll})")
     if clean_x:
-        header_links = f"{header_links} · [Follow @{clean_x} on X](https://x.com/{clean_x})"
+        esc_x = _shields_escape(clean_x)
+        x_img = f"https://img.shields.io/badge/Follow-%40{esc_x}-111827?logo=x&logoColor=white"
+        badges.append(f"[![Follow @{clean_x} on X]({x_img})](https://x.com/{clean_x})")
+    header_links = " ".join(badges)
 
     pkg_mode = str(summary["packaging_mode"])
     total_bytes = int(summary["total_bytes"])
     utq_bytes = int(summary["utq_shard_bytes"])
     pt_bytes = int(summary["passthrough_shard_bytes"])
+    ple_bytes = int(summary.get("ple_bytes") or 0)
+    non_ple_bytes = int(summary.get("non_ple_weight_bytes") or max(0, total_bytes - ple_bytes))
     aux_bytes = int(summary["aux_files_bytes"])
     all_bytes = int(summary["all_files_bytes"])
 
@@ -198,7 +271,9 @@ def render_model_card(
     tag_lines: list[str] = [
         "tags:",
         "  - utq",
+        "  - utq-v1",
         "  - quantization",
+        "  - trellis-quantization",
         "  - utq_source",
     ]
     if min_rx2 == max_rx2 and min_rx2 > 0:
@@ -212,6 +287,12 @@ def render_model_card(
     eff_bpw = float(summary.get("effective_weight_bpw") or 0.0)
     est_res_gib = summary.get("estimated_resident_gib")
 
+    ple_banner = (
+        f" · **Weight split (stored):** **{_fmt_gib(non_ple_bytes)} non-PLE weights** + "
+        f"**{_fmt_gib(ple_bytes)} PLE table** = **{_fmt_gib(total_bytes)} Total**"
+        if ple_bytes > 0
+        else ""
+    )
     lines.extend(tag_lines)
     lines.extend([
         "---",
@@ -221,7 +302,7 @@ def render_model_card(
         header_links,
         "",
         f"This repository contains a verified **`utq.v1`** (Unified Trellis Quantization) checkpoint "
-        f"(`packaging_mode: {pkg_mode}`, **{rate_desc}**, **{_fmt_gib(total_bytes)}** weights). "
+        f"(`packaging_mode: {pkg_mode}`, **{rate_desc}**, **{_fmt_gib(total_bytes)}** weights{ple_banner}). "
         "The same `.safetensors` shards execute directly across NVIDIA CUDA and Apple Silicon Metal/MLX "
         "without re-encoding.",
         "",
@@ -239,6 +320,14 @@ def render_model_card(
         (
             f"| Passthrough Shards (`passthrough_gib`) | {summary['n_passthrough_shards']} shard(s), "
             f"{_fmt_gib(pt_bytes)} ({_fmt_bytes(pt_bytes)}), {summary['n_passthrough_tensors']} tensor(s) |"
+        ),
+        *(
+            [
+                f"| Non-PLE Weights (stored) | **{_fmt_gib(non_ple_bytes)}** ({_fmt_bytes(non_ple_bytes)}) |",
+                f"| Offloaded PLE Table (stored) | **{_fmt_gib(ple_bytes)}** ({_fmt_bytes(ple_bytes)}) |",
+            ]
+            if ple_bytes > 0
+            else []
         ),
         (
             f"| Checkpoint Directory (`checkpoint_gib`) | **{_fmt_gib(all_bytes)}** "
@@ -392,6 +481,17 @@ def render_model_card(
         "pip install utq",
         "utq verify ./local-checkpoint-dir --check-sha256",
         "```",
+    ])
+
+    if family_table_markdown and family_table_markdown.strip():
+        lines.extend([
+            "",
+            "## All UTQ Sizes for This Model",
+            "",
+            family_table_markdown.strip(),
+        ])
+
+    lines.extend([
         "",
         "## Specification, Integration & Credits",
         "",
@@ -405,10 +505,22 @@ def render_model_card(
             "- **Format Provenance & Credits:** UTQ builds on trellis and incoherence quantization work from "
             "**QTIP** (Tseng et al., NeurIPS 2024), **QuIP#** (Tseng et al., ICML 2024), "
             "**EXL3** (`turboderp-org/exllamav3`), **TFQ5 / TensorFold** (`ashhart/TensorFold`), "
-            "and Apple Silicon Metal 4 NAX kernel patterns from **TurboNAX** (`davidtai/turbonax`)."
+            "Apple Silicon Metal 4 NAX kernel patterns from **TurboNAX** (`davidtai/turbonax`), "
+            "and clean-room hardware-budgeting / workflow insights from **FITQ 2.0** (`Morrowmake/fitq`) and "
+            "**CuteAFD** (`tpurtell/cuteafd`)."
         ),
         "- **Upstream Model License:** Quantized weights are derivative works of the upstream base model; "
         "see the bundled upstream `LICENSE*` / `NOTICE*` files in this repository.",
+        *(
+            [
+                "",
+                f"Quantized with **[UTQ (`utq.v1`)]({repo_base})** — follow **[@{clean_x}](https://x.com/{clean_x})**"
+                " on X for new quantization releases, benchmarks, and updates."
+                + (f" Browse all published checkpoints in the [UTQ Collection]({clean_coll})." if clean_coll else ""),
+            ]
+            if clean_x
+            else []
+        ),
         "",
     ])
     return "\n".join(lines)
@@ -426,6 +538,8 @@ def generate_model_card(
     title: str | None = None,
     spec_repo_url: str = DEFAULT_SPEC_REPO_URL,
     x_handle: str | None = DEFAULT_X_HANDLE,
+    collection_url: str | None = None,
+    family_table_path: str | pathlib.Path | None = None,
     eval_report_path: str | pathlib.Path | None = None,
     measured_vram_gib: float | None = None,
     strict_align: bool = False,
@@ -435,6 +549,11 @@ def generate_model_card(
     """Verify `model_dir`, render an engine-neutral HF `README.md`, and optionally write it atomically."""
     if measured_vram_gib is not None and (not math.isfinite(float(measured_vram_gib)) or float(measured_vram_gib) <= 0):
         raise ValueError(f"--measured-vram-gib must be a positive finite number, got {measured_vram_gib!r}")
+    _validate_collection_url(collection_url)
+    _validate_x_handle(x_handle)
+    family_table_md: str | None = None
+    if family_table_path is not None:
+        family_table_md = _read_bounded_family_table(family_table_path)
     summary = summarize_utq_dir(
         model_dir,
         strict_align=strict_align,
@@ -463,6 +582,8 @@ def generate_model_card(
         title=title,
         spec_repo_url=spec_repo_url,
         x_handle=x_handle,
+        collection_url=collection_url,
+        family_table_markdown=family_table_md,
         eval_report=eval_report,
         measured_vram_gib=measured_vram_gib,
     )

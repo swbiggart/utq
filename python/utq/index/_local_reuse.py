@@ -12,8 +12,9 @@ from typing import Any
 from .._core.compat import check_sources_compatible, shard_compat_fingerprint_from_header
 from .._core.paths import read_safetensors_header
 from ..pack import decode_u8_b64
+from ..pack.constants import encoder_tags_equivalent
 from ..pack.verify_per_expert import read_per_expert_tables
-from ._helpers import _HEX64_RX, _needed_sources_for_layer, _verify_declared_wfp, _verify_shard_tensor_layer_binding
+from ._helpers import _verify_declared_wfp, _verify_shard_tensor_layer_binding
 from ._local_base import LocalCheckpointInfo
 
 EXPERT_HASH_MAGIC = b"UTQEH01\x00"
@@ -321,55 +322,18 @@ def declared_source_prov_field(sources: dict[str, dict[str, Any]], dk: str, lkey
     sspec = sources[dk]
     sinfo = (sspec.get("shards") or {}).get(lkey)
     raw_sh = str(sinfo.get(field) or "").strip() if isinstance(sinfo, dict) else ""
-    return raw_sh or str(sspec.get(field) or "").strip()
+    if raw_sh:
+        return raw_sh
+    return str(sspec.get(field) or "").strip()
 
 
 def source_declares_full_provenance(sources: dict[str, dict[str, Any]], dks: list[str], lkey: str) -> bool:
     """Return True iff every source in `dks` declares non-whitespace `encoder_tag` and `hessian_fingerprint`."""
     return all(
-        declared_source_prov_field(sources, dk, lkey, "encoder_tag")
-        and declared_source_prov_field(sources, dk, lkey, "hessian_fingerprint") for dk in dks
+        bool(declared_source_prov_field(sources, dk, lkey, "encoder_tag"))
+        and bool(declared_source_prov_field(sources, dk, lkey, "hessian_fingerprint"))
+        for dk in dks
     )
-
-
-def _is_legacy_mixed_without_hfp(hdr: dict[str, Any], meta: dict[str, Any]) -> bool:
-    """True only for 0.1.0 per-expert mixed shards (`.trellis_flat`) omitting `hessian_fingerprint`."""
-    return (
-        not str(meta.get("hessian_fingerprint") or "").strip()
-        and bool(_HEX64_RX.fullmatch(str(meta.get("mix_recipe_sha256") or "").strip()))
-        and bool(str(meta.get("encoder_tag") or "").strip())
-        and "targets_json" not in meta and "hessian_mode" not in meta
-        and any(k.endswith(".trellis_flat") for k in hdr if k != "__metadata__")
-    )
-
-
-def verify_participating_sources_provenance(
-    lkey: str, participating_dks: list[str], sources: dict[str, dict[str, Any]],
-    headers: dict[str, tuple[dict[str, Any], int]] | None = None,
-) -> dict[str, str]:
-    """Fail closed if declared/header `encoder_tag` or `hessian_fingerprint` conflict or are asymmetric."""
-    agreed: dict[str, str] = {}
-    hdrs = headers or {}
-    for field in ("encoder_tag", "hessian_fingerprint"):
-        known: dict[str, str] = {}
-        for dk in participating_dks:
-            decl = declared_source_prov_field(sources, dk, lkey, field)
-            if dk in hdrs:
-                hv = str((hdrs[dk][0].get("__metadata__", {}) or {}).get(field) or "").strip()
-                if decl and hv != decl:
-                    raise ValueError(f"Layer {lkey}: source {dk!r} header {field}={hv!r} != declared {decl!r}")
-                known[dk] = hv
-            elif decl:
-                known[dk] = decl
-        present, absent = {dk: v for dk, v in known.items() if v}, sorted(dk for dk, v in known.items() if not v)
-        if present and absent:
-            raise ValueError(f"Layer {lkey}: {field} present in {sorted(present)[0]!r} but absent in {absent}")
-        uniq = set(present.values())
-        if len(uniq) > 1:
-            raise ValueError(f"Layer {lkey}: conflicting {field} across participating sources: {sorted(uniq)}")
-        if len(uniq) == 1 and len(present) == len(participating_dks):
-            agreed[field] = next(iter(uniq))
-    return agreed
 
 
 def verify_local_layer_declared_sources(
@@ -388,18 +352,20 @@ def verify_local_layer_declared_sources(
     _verify_shard_tensor_layer_binding(local_hdr, lkey, l_meta, lbl)
     l_enc = str(l_meta.get("encoder_tag") or "").strip()
     l_hfp = str(l_meta.get("hessian_fingerprint") or "").strip()
-    legacy_mix = _is_legacy_mixed_without_hfp(local_hdr, l_meta)
     for dk, sspec in sorted(sources.items()):
         sinfo = (sspec.get("shards") or {}).get(lkey)
         if not isinstance(sinfo, dict):
             continue
         _verify_declared_wfp(sinfo, l_meta, lbl)
-        d_enc = declared_source_prov_field(sources, dk, lkey, "encoder_tag")
-        if d_enc and l_enc != d_enc:
-            raise ValueError(f"Layer {lkey}: local encoder_tag={l_enc!r} != declared {dk!r} {d_enc!r}")
-        d_hfp = declared_source_prov_field(sources, dk, lkey, "hessian_fingerprint")
-        if d_hfp and l_hfp != d_hfp and not legacy_mix:
-            raise ValueError(f"Layer {lkey}: local hessian_fingerprint={l_hfp!r} != declared {dk!r} {d_hfp!r}")
+        for field, lval in (("encoder_tag", l_enc), ("hessian_fingerprint", l_hfp)):
+            dval = declared_source_prov_field(sources, dk, lkey, field)
+            if not dval:
+                continue
+            if field == "encoder_tag":
+                if not lval or not encoder_tags_equivalent((lval, dval)):
+                    raise ValueError(f"Layer {lkey}: local {field}={lval!r} != declared {dk!r} {dval!r}")
+            elif lval != dval:
+                raise ValueError(f"Layer {lkey}: local {field}={lval!r} != declared {dk!r} {dval!r}")
 
 
 def verify_local_layer_provenance(
@@ -425,16 +391,15 @@ def verify_local_layer_provenance(
     check_sources_compatible(pairs, require_weight_fp=False)
     l_enc = str(l_meta.get("encoder_tag") or "").strip()
     l_hfp = str(l_meta.get("hessian_fingerprint") or "").strip()
-    legacy_mix = _is_legacy_mixed_without_hfp(local_hdr, l_meta)
     for dk, (dhdr, _) in sorted(source_headers.items()):
         d_meta = dict(dhdr.get("__metadata__", {}) or {})
         d_enc = str(d_meta.get("encoder_tag") or "").strip()
-        if bool(l_enc) != bool(d_enc) or l_enc != d_enc:
+        if bool(l_enc) != bool(d_enc) or (l_enc and not encoder_tags_equivalent((l_enc, d_enc))):
             raise ValueError(
                 f"Layer {lkey}: local encoder_tag={l_enc!r} != source {dk!r} encoder_tag={d_enc!r}"
             )
         d_hfp = str(d_meta.get("hessian_fingerprint") or "").strip()
-        if (bool(l_hfp) != bool(d_hfp) or l_hfp != d_hfp) and not (legacy_mix and bool(d_hfp)):
+        if bool(l_hfp) != bool(d_hfp) or l_hfp != d_hfp:
             raise ValueError(
                 f"Layer {lkey}: local hessian_fingerprint={l_hfp!r} != source {dk!r} {d_hfp!r}"
             )
@@ -457,9 +422,6 @@ def build_local_layer_read_plan(
     lhdr, _, layouts, dense_bytes = read_local_projection_layouts(lpath, lkey)
 
     verify_local_layer_declared_sources(lpath, lhdr, lkey, sources, expected_compat_fp)
-    verify_participating_sources_provenance(
-        lkey, _needed_sources_for_layer(layer_spec, sources, lkey), sources, source_headers
-    )
     if source_headers:
         verify_local_layer_provenance(lpath, lhdr, lkey, expected_compat_fp, source_headers)
 
@@ -515,10 +477,7 @@ def build_local_layer_read_plan(
     # Check if local uniform shard SHA matches any single pinned source tier (proves all matching experts!).
     sha_matched_dk: str | None = None
     for dk, sspec in sources.items():
-        sinfo = (sspec.get("shards") or {}).get(lkey)
-        if not isinstance(sinfo, dict):
-            continue
-        dsha = str(sinfo.get("sha256") or "").lower()
+        dsha = str(sspec["shards"][lkey].get("sha256") or "").lower()
         if dsha and lsha == dsha:
             sha_matched_dk = dk
             break

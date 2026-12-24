@@ -5,7 +5,7 @@
 // Universal 8-Tile Group Lane-Major Coalesced Layout (0-ULP Bit-Exact utq.v1):
 //   - Exact 1.000x byte count: 8 tiles * (4*R) u32 = R coalesced 128B planes [R][32].
 //   - Zero wire/disk break: transcoded on GPU at load time from canonical utq.v1.
-//   - R in 3..8:  LSB-packed lane slices `own[0..7]` across planes 0..R-1 (streaming 3-reg window).
+//   - R in 2..8:  LSB-packed lane slices `own[0..7]` across planes 0..R-1 (streaming 3-reg window).
 //   - R in 9..12: Suffix-plane layout: planes 0..7 = top 32b of own[0..7], 8..R-1 = low (4R-32)b.
 template <uint BITS> struct UtqMask32 { static constant constexpr uint value = (1u << BITS) - 1u; };
 template <> struct UtqMask32<32u> { static constant constexpr uint value = 0xFFFFFFFFu; };
@@ -68,6 +68,13 @@ template <uint RATE_X2> struct UtqLmPrevLow {
         constexpr uint B = 4u * RATE_X2;
         constexpr uint P = 16u - (RATE_X2 >> 1);
         return simd_shuffle_rotate_up(own, 1) >> (B - P);
+    }
+};
+template <> struct UtqLmPrevLow<2u> {
+    static inline uint run(uint own) {
+        const uint p1 = simd_shuffle_rotate_up(own, 1);
+        const uint p2 = simd_shuffle_rotate_up(own, 2);
+        return (p2 >> 1u) | (p1 << 7u);
     }
 };
 template <> struct UtqLmPrevLow<3u> {
@@ -203,6 +210,17 @@ template <uint RATE_X2> struct UtqLmRowLoHi<RATE_X2, false> {
         hi32 = UtqLmHiLow<P, (P + B > 32u)>::run(own);
     }
 };
+template <> struct UtqLmRowLoHi<2u, false> {
+    template <typename PtrT>
+    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread uint& hi32) {
+        const uint bp = t * 8u, wi = bp >> 5, sh = bp & 31u;
+        const uint own = utq_lm_read_slice_dev<8u>(gp, wi, sh, r_lane);
+        const uint p1  = utq_lm_read_slice_dev<8u>(gp, wi, sh, (r_lane + 31u) & 31u);
+        const uint p2  = utq_lm_read_slice_dev<8u>(gp, wi, sh, (r_lane + 30u) & 31u);
+        lo32 = ((p2 >> 1u) | (p1 << 7u)) | (own << 15u);
+        hi32 = 0u;
+    }
+};
 template <> struct UtqLmRowLoHi<3u, false> {
     template <typename PtrT>
     static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread uint& hi32) {
@@ -309,7 +327,8 @@ struct UtqLmStreamGrp<CB_ID, RATE_X2, false> {
     template <typename VecT>
     static inline void run(
         const device uint* gp, uint lane, const threadgroup half* s_lut, VecT vx, uint gbase, thread VecT& acc) {
-        uint wa = gp[0u * 32u + lane], wb = gp[1u * 32u + lane], wc = gp[2u * 32u + lane];
+        uint wa = gp[0u * 32u + lane], wb = gp[1u * 32u + lane];
+        uint wc = (RATE_X2 > 2u) ? gp[2u * 32u + lane] : 0u;
         tile<0u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
         tile<1u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
         tile<2u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);

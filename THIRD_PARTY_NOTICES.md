@@ -140,9 +140,13 @@ The following components of `utq.v1` are original work by Scott Biggart:
 
 ## 4. Academic & Prior-Art Citations (Non-Code References)
 
+- **FITQ 2.0 (Morrowmake)** — https://github.com/Morrowmake/fitq — Clean-room inspiration (zero code copied): public empirical insights motivating OOM-safe KV-cache + runtime device-memory budgeting (`python/utq/allocate/vram_budget.py`).
+- **CuteAFD (TJ Purtell)** — https://github.com/tpurtell/cuteafd — Clean-room inspiration (zero code copied): architectural and calibration insights around large-corpus LDLQ/Hessian sweeps with error feedback, heterogeneous MoE serving topologies, and multi-format quantization workflows.
 - **QTIP** — Tseng et al., *QTIP: Quantization with Trellises and Incoherence Processing*, NeurIPS 2024.
 - **QuIP# / LDLQ** — Tseng et al., *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks*, ICML 2024.
 - **GPTQ** — Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers*, ICLR 2023 (layer-by-layer Hessian calibration Catcher pattern).
+- **SqueezeLLM** — Kim et al., *SqueezeLLM: Dense-and-Sparse Quantization*, ICML 2024 (Fisher-weighted sensitivity).
+- **PV-Tuning** — Malinovskii et al., *PV-Tuning: Beyond Straight-Through Estimation for Extreme LLM Compression*, NeurIPS 2024 (interleaved continuous and discrete post-quantization tuning).
 - **Acklam Inverse Normal CDF** — Peter J. Acklam, *An algorithm for computing the inverse normal cumulative distribution function* (rational minimax approximation used in `norm_ppf` in `include/utq_v1.h` and `python/utq/pack/lut.py`).
 - **Calibration Corpora (On-Demand Downloads, Not Bundled):** `utq` bundles zero dataset bytes. `utq calibrate --dataset mix` (`python/utq/calibrate/presets.py`) downloads on demand from `HuggingFaceFW/fineweb-edu` (`ODC-By-1.0`), `allenai/c4` (`ODC-By-1.0`), and `OpenAssistant/oasst1` (`Apache-2.0`).
 

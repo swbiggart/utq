@@ -313,13 +313,13 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             return src[i0 : src.index(b, i0)]
 
         body = (
-            "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdlib>\n#include <mutex>\n#include <vector>\n"
-            "using __nv_bfloat16=uint16_t; struct UtqExpertTile{}; using cudaStream_t=void*;\n"
-            "using cudaStreamCaptureStatus=int; const int cudaSuccess=0,cudaStreamCaptureStatusNone=0;\n"
-            "int qerr=0,cap_v=0,frees=0,allocs=0,n_prep=0,n_deq=0,n_emb=0;\n"
-            "int cudaStreamIsCapturing(void*,int*o){*o=cap_v;return qerr;} int cudaGetLastError(){return 0;}\n"
-            "int cudaFree(void*){++frees;return 0;} int cudaMemset(void*,int,size_t){return 0;}\n"
-            "int cudaMemGetInfo(size_t*f,size_t*t){*f=0;*t=0;return 0;}\n"
+            "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstdlib>\n#include <mutex>\n#include <unordered_map>\n#include <vector>\n"
+            "using __nv_bfloat16=uint16_t; struct UtqExpertTile{}; using cudaStream_t=void*; using cudaEvent_t=void*; using cudaError_t=int; using cudaStreamCaptureMode=int;\n"
+            "using cudaStreamCaptureStatus=int; const int cudaSuccess=0,cudaStreamCaptureStatusNone=0,cudaStreamCaptureModeRelaxed=2;\n"
+            "int qerr=0,cap_v=0,frees=0,allocs=0,n_prep=0,n_deq=0,n_emb=0,ev_rec=0,ev_wait=0,ev_rec_err=0;\n"
+            "int cudaStreamIsCapturing(void*,int*o){*o=cap_v;return qerr;} int cudaGetLastError(){return 0;} int cudaEventQuery(void*){return 0;} int cudaThreadExchangeStreamCaptureMode(int*){return 0;}\n"
+            "int cudaFree(void*){++frees;return 0;} int cudaMemset(void*,int,size_t){return 0;} int cudaStreamWaitEvent(void*,void*,unsigned){++ev_wait;return 0;}\n"
+            "int cudaMemGetInfo(size_t*f,size_t*t){*f=0;*t=0;return 0;} int cudaEventRecord(void*,void*){++ev_rec;return ev_rec_err;}\n"
             "int cudaMalloc(void**p,size_t){*p=reinterpret_cast<void*>(uintptr_t(256*++allocs));return 0;}\n"
             "struct CudaDeviceGuard{explicit CudaDeviceGuard(int){} bool ok=true;};\n"
             "struct CudaProj{uint32_t K=128,N=32,orig_N=32,orig_K=128; uint32_t* d_su=nullptr;};\n"
@@ -333,9 +333,9 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             + "DecScratch dec;PreScratch pre;DenseScratch dense;\n"
             + "bool moe_graph_captured=false,pre_graph_captured=false,dense_graph_captured=false;};\n"
             + _sec("// Returns 0 (not capturing)", "static bool ensure_host_io_scratch")
-            + _sec('extern "C" int utq_cuda_prep_dense_bf16(', 'extern "C" int utq_cuda_dense_multi_decode_dev_bf16_ex(')
+            + _sec('extern "C" int utq_cuda_prep_dense_bf16(', 'extern "C" int utq_cuda_dequant_trellis_to_bf16(')
               .replace("<<<n_blocks, 128, 0, st>>>", "")
-            + src[src.index('extern "C" int utq_cuda_embed_lookup_bf16(') :]
+            + _sec('extern "C" int utq_cuda_embed_lookup_bf16(', '// External Runtime Helpers (residual add, scratch pre-warm, dense bundles)')
             + "int main(){UtqCudaCtx ctx; alignas(16) uint16_t x[128]={},out[32*128+8]={}; alignas(8) uint64_t ids[4]={};\n"
             + "assert(utq_cuda_prep_dense_bf16(&ctx,nullptr,0,x,128,1,out)==0);\n"
             + "assert(utq_cuda_prep_dense_bf16(&ctx,nullptr,0,x,128,1,out+1)==-1);\n"
@@ -349,7 +349,7 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             + "assert(n_prep==1 && n_deq==1 && n_emb==1);\n"
             + "assert(ensure_dense_scratch(&ctx,128,32,false)==0); qerr=1; cap_v=0;\n"
             + "int cs=stream_is_capturing(&ctx); assert(cs==-1 && ensure_dense_scratch(&ctx,256,32,false,cs!=0)==-1 && frees==0);\n"
-            + "return 0;}\n"
+            + "ctx.dense.ev_sync=reinterpret_cast<void*>(1); {DenseScratchScope s{&ctx,reinterpret_cast<void*>(1),false}; assert(s.enter()==0);} assert(ev_rec==1 && ctx.dense.ev_recorded); {DenseScratchScope s{&ctx,reinterpret_cast<void*>(2),false}; assert(s.enter()==0 && ev_wait==1); ev_rec_err=1; assert(s.finish(0)==-4);} assert(ctx.dense.fence_poisoned); {DenseScratchScope s{&ctx,reinterpret_cast<void*>(2),false}; assert(s.enter()==-4);} return 0;}\n"
         )
         with tempfile.TemporaryDirectory() as td:
             exe = pathlib.Path(td) / "abi_chk"

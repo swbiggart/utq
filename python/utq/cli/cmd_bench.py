@@ -10,12 +10,11 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .._cli_util import CliUsageError
+from .._cli_util import CliUsageError, add_global_flags
 from .cmd_doctor import detect_hardware
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_REDIRECTS = 5
-_FAILURE_FINISH_REASONS = frozenset({"error", "failed", "abort", "aborted", "cancelled", "canceled"})
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -174,10 +173,7 @@ def _run_stream_once(
             usage = event["usage"]
         choices = event.get("choices") or []
         if choices and isinstance(choices[0], dict):
-            raw_fr = choices[0].get("finish_reason")
-            if raw_fr is not None:
-                if str(raw_fr).strip().lower() in _FAILURE_FINISH_REASONS:
-                    raise RuntimeError(f"Stream terminated with failure finish_reason={raw_fr!r} from {url}")
+            if choices[0].get("finish_reason") is not None:
                 saw_finish_reason = True
             delta = choices[0].get("delta") or {}
             piece = (
@@ -400,4 +396,5 @@ def register_bench_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--api-key", default=None, help="Optional Bearer API key")
     p.add_argument("--timeout", type=int, default=180, help="Per-request HTTP timeout in seconds (default: 180)")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON receipt")
+    add_global_flags(p)
     p.set_defaults(func=_cmd_bench)

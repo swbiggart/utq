@@ -62,7 +62,7 @@ def _collect_inspect_bitrate_and_cb(
     if raw_rx2 is not None:
         try:
             iv = int(str(raw_rx2).strip())
-            if iv >= 3:
+            if iv >= 2:
                 rates_x2.add(iv)
         except ValueError:
             pass
@@ -72,7 +72,7 @@ def _collect_inspect_bitrate_and_cb(
             if isinstance(rmap, dict):
                 for v in rmap.values():
                     iv = int(v)
-                    if iv >= 3:
+                    if iv >= 2:
                         rates_x2.add(iv)
         except Exception:
             pass
@@ -102,7 +102,7 @@ def _collect_inspect_bitrate_and_cb(
                 continue
             if tname.endswith(".trellis"):
                 sh = tinfo.get("shape") or []
-                if sh and int(sh[-1]) >= 12 and int(sh[-1]) % 4 == 0:
+                if sh and int(sh[-1]) >= 8 and int(sh[-1]) % 4 == 0:
                     rates_x2.add(int(sh[-1]) // 4)
             elif tname.endswith(".trellis_flat"):
                 has_flat = True
@@ -116,7 +116,7 @@ def _collect_inspect_bitrate_and_cb(
                         s0, s1 = hdr[rk]["data_offsets"]
                         fh.seek(data_start + int(s0))
                         for b in fh.read(int(s1) - int(s0)):
-                            if b >= 3:
+                            if b >= 2:
                                 rates_x2.add(int(b))
                     if ck in hdr and hdr[ck].get("dtype") == "U8":
                         s0, s1 = hdr[ck]["data_offsets"]
@@ -215,7 +215,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     tty = use_color()
 
     def _kv(label: str, val: str) -> str:
-        return sgr(f"{label:<12}", "dim", enabled=tty) + val
+        return sgr(f"{label:<18}", "dim", enabled=tty) + val
 
     fmt = str(meta.get("format") or meta.get("schema_version") or "safetensors")
     rate_str = str(prec["bitrate"])
@@ -235,7 +235,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         _kv("Format:", sgr(fmt, "cyan", enabled=tty)),
         _kv("Size:", sgr(fmt_size(int(info["file_bytes"])), "bold", enabled=tty)),
         _kv("Tensors:", str(int(info["n_tensors"]))),
-        _kv("Bitrate:", sgr(rate_str, "magenta_bold", enabled=tty)),
+        _kv("Precision:", sgr(rate_str, "magenta_bold", enabled=tty)),
     ]
     if cb_str is not None:
         lines.append(_kv("Codebook:", cb_str))
@@ -491,7 +491,18 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         "embed_bpw": getattr(args, "embed_bpw", None),
         "lm_head_bpw": getattr(args, "lm_head_bpw", None),
     }
+    from ..allocate.vram_budget import (
+        DEFAULT_GPU_MEMORY_UTILIZATION,
+        validate_vram_budget_cli_flags,
+    )
+
+    try:
+        validate_vram_budget_cli_flags(args)
+    except ValueError as exc:
+        raise CliUsageError(str(exc)) from exc
     if args.targets is not None:
+        if getattr(args, "device_memory_gib", None) is not None:
+            raise CliUsageError("cannot combine --targets with --device-memory-gib")
         raw_parts = [x.strip() for x in args.targets.split(",")]
         if not raw_parts or any(not x for x in raw_parts):
             raise CliUsageError(f"invalid --targets {args.targets!r}: expected comma-separated positive numbers")
@@ -504,12 +515,39 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         mode = "target_bpw" if args.targets_mode == "bpw" else "target_gib"
         result = plan_multi_target(model_dir, tvals, mode=mode, **common)
     else:
-        result = plan_allocation(
-            model_dir,
-            target_gib=args.target_gib,
-            target_bpw=args.target_bpw,
-            **common,
-        )
+        raw_tp = getattr(args, "tensor_parallel_size", None)
+        raw_kv = getattr(args, "kv_cache_dtype", None)
+        raw_util = getattr(args, "gpu_memory_utilization", None)
+        try:
+            result = plan_allocation(
+                model_dir,
+                target_gib=args.target_gib,
+                target_bpw=args.target_bpw,
+                device_memory_gib=getattr(args, "device_memory_gib", None),
+                max_model_len=getattr(args, "max_model_len", None),
+                tensor_parallel_size=1 if raw_tp is None else int(raw_tp),
+                kv_cache_dtype="fp8" if raw_kv is None else str(raw_kv),
+                gpu_memory_utilization=DEFAULT_GPU_MEMORY_UTILIZATION if raw_util is None else float(raw_util),
+                reserve_gib=getattr(args, "reserve_gib", None),
+                **common,
+            )
+        except ValueError as exc:
+            if getattr(args, "device_memory_gib", None) is not None and any(
+                k in str(exc)
+                for k in (
+                    "--device-memory-gib",
+                    "--max-model-len",
+                    "--tensor-parallel-size",
+                    "--kv-cache-dtype",
+                    "--gpu-memory-utilization",
+                    "--reserve-gib",
+                    "Cannot combine --device-memory-gib",
+                    "Cannot compute --device-memory-gib",
+                    "Unsupported tensor-parallel",
+                )
+            ):
+                raise CliUsageError(str(exc)) from exc
+            raise
 
     if out_path:
         write_json_atomic(pathlib.Path(out_path), result)

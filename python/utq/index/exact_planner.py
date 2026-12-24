@@ -13,8 +13,9 @@ from ..allocate.mix_planner import (
 )
 from ..pack import (
     UTQ_RECIPE_SCHEMA, canonical_json_sha256, encode_u8_b64,
-    validate_index_doc, validate_recipe_doc, validate_router_profile_doc,
+    validate_router_profile_doc,
 )
+from ._rate_compat import validate_index_doc_compat as validate_index_doc, validate_recipe_doc_compat as validate_recipe_doc
 from ..pack.index_schemas import budget_component_warnings, check_source_stats_coverage
 from ._exact_budget import (
     classify_roles as _classify_roles,

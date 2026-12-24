@@ -22,8 +22,14 @@ QUANTIZER_PROVENANCE_SOURCES: tuple[str, ...] = (
     "embed_head.py", "encode/math_ops.py", "pack.py", "pipeline.py",
 )
 
-_OPTIONAL_PROVENANCE_PACKAGES: tuple[str, ...] = ("_core", "allocate", "adapters", "encode")
-_OPTIONAL_PROVENANCE_FILES = ("__init__.py", "_native.py")
+_OPTIONAL_PROVENANCE_PACKAGES: tuple[str, ...] = ("_core", "allocate", "adapters", "encode", "sequential")
+_OPTIONAL_PROVENANCE_FILES = ("__init__.py", "_native.py", "plugins.py")
+# Pure terminal/UI and offline memory-budget modules never affect quantized weights or shard bytes.
+_UI_ONLY_PROVENANCE_EXCLUDES: tuple[str, ...] = (
+    "_core/encode_tui.py",
+    "_core/term.py",
+    "allocate/vram_budget.py",
+)
 
 
 class MetalToolchainError(RuntimeError):
@@ -37,20 +43,10 @@ def hash_file(h: Any, path: pathlib.Path) -> None:
             h.update(chunk)
 
 
-def env_cuda_arch() -> str | None:
-    return env_str("UTQ_CUDA_ARCH")
-
-
-def env_cuda_enc_lib() -> str | None:
-    return env_str("UTQ_CUDA_ENCODER_LIB")
-
-
-def env_metal_enc_lib() -> str | None:
-    return env_str("UTQ_METAL_ENC_LIB")
-
-
-def env_metal_enc_metallib() -> str | None:
-    return env_str("UTQ_METAL_ENC_METALLIB")
+def env_cuda_arch() -> str | None: return env_str("UTQ_CUDA_ARCH")
+def env_cuda_enc_lib() -> str | None: return env_str("UTQ_CUDA_ENCODER_LIB")
+def env_metal_enc_lib() -> str | None: return env_str("UTQ_METAL_ENC_LIB")
+def env_metal_enc_metallib() -> str | None: return env_str("UTQ_METAL_ENC_METALLIB")
 
 
 def format_cuda_sm(major: int, minor: int) -> str:
@@ -63,8 +59,8 @@ def validate_cb_rate_lut(cb_id: int, rate_x2: int, lut_shape: tuple[int, ...]) -
     """Validate `(cb_id, rate_x2)` and exact 1D `lut_pos` length before native C `memcpy`."""
     if cb_id not in _CB_HALF_SIZES:
         raise ValueError(f"Invalid cb_id={cb_id}; expected 0, 1, or 2")
-    if rate_x2 < 3 or rate_x2 > 12:
-        raise ValueError(f"Invalid rate_x2={rate_x2}; expected 3..12")
+    if rate_x2 < 2 or rate_x2 > 12:
+        raise ValueError(f"Invalid rate_x2={rate_x2}; expected 2..12")
     if not ((cb_id == 0) if rate_x2 <= 7 else (cb_id in (1, 2))):
         raise ValueError(f"Invalid (cb_id={cb_id}, rate_x2={rate_x2}) pair for utq.v1")
     expected_half = _CB_HALF_SIZES[cb_id]
@@ -239,7 +235,12 @@ def collect_encoder_provenance_files(
     """Return sorted deduplicated `.py` files on the encoder path for deterministic provenance hashing."""
     req_backend = "encode/metal.py" if backend == "metal" else "encode/cuda.py"
     req_entries = tuple(dict.fromkeys((*QUANTIZER_PROVENANCE_SOURCES, req_backend, *extra_entries)))
-    files = collect_provenance_py_files(pkg_dir, req_entries, optional_packages=_OPTIONAL_PROVENANCE_PACKAGES)
+    files = collect_provenance_py_files(
+        pkg_dir,
+        req_entries,
+        optional_packages=_OPTIONAL_PROVENANCE_PACKAGES,
+        exclude_rel_paths=_UI_ONLY_PROVENANCE_EXCLUDES,
+    )
     seen = set(files)
     for opt_name in _OPTIONAL_PROVENANCE_FILES:
         cand = pkg_dir / opt_name

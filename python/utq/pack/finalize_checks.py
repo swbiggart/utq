@@ -25,7 +25,11 @@ from .._core.shard import (
     layer_weight_content_fingerprint,
     tensor_weight_content_fingerprint,
 )
-from .constants import default_codebook_for_bpw_x2
+from .constants import (
+    canonical_equivalent_encoder_tag,
+    default_codebook_for_bpw_x2,
+    encoder_tags_equivalent,
+)
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -129,13 +133,6 @@ def _enforce_shard_metadata_consistency(
             present = [(sn, m[mk]) for sn, m in group if mk in m]
             if not present:
                 continue
-            first_sn, first_v = present[0]
-            for sn, v in present[1:]:
-                if v != first_v:
-                    raise ValueError(
-                        f"Inconsistent shard metadata for {mk!r}: {first_sn} has {first_v!r}, "
-                        f"but {sn} has {v!r}"
-                    )
             if 0 < len(present) < len(group):
                 present_set = {sn for sn, _ in present}
                 missing_in = [sn for sn, _ in group if sn not in present_set]
@@ -143,6 +140,20 @@ def _enforce_shard_metadata_consistency(
                     f"Stale/inconsistent shard provenance for {mk!r}: present in {[sn for sn, _ in present][:3]} "
                     f"but missing from {missing_in[:3]}"
                 )
+            vals_only = [v for _, v in present]
+            if mk == "encoder_tag":
+                if any(v is None or not str(v).strip() for v in vals_only):
+                    raise ValueError("Empty or whitespace encoder_tag in shard metadata")
+                if len(set(vals_only)) > 1 and encoder_tags_equivalent(vals_only):
+                    inferred_meta[mk] = canonical_equivalent_encoder_tag(vals_only)
+                    continue
+            first_sn, first_v = present[0]
+            for sn, v in present[1:]:
+                if v != first_v:
+                    raise ValueError(
+                        f"Inconsistent shard metadata for {mk!r}: {first_sn} has {first_v!r}, "
+                        f"but {sn} has {v!r}"
+                    )
             inferred_meta[mk] = first_v
 
     all_group = [(sn, m) for sn, m, _ in utq_shard_records]

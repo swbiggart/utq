@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..pack import valid_bpw_codebook
 from . import _state as _state_mod
 from ._state import _LinearPlanBox, _ParamsCache, _exact_fp32_enabled, _lin_opt_bias, _lin_tensors, _pkg
 from .kernels import _choose_c1_geometry, _get_kernels, _get_lut_f16
-from .layout import _get_lm_kernels, _prepare_module_trellis
+from .layout import _get_lm_kernels, _prepare_module_trellis, _valid_mlx_bpw_codebook
 from .siblings import _FusedSiblingGroup, _SharedRotGroup
 
 _UTQ_MLX_LINEAR_CLS: type | None = None
@@ -50,7 +49,7 @@ def _get_utq_mlx_linear_cls() -> type:
                 raise ValueError(f"Invalid trellis word width {nwords}")
             rate_x2 = nwords // 4
             cid = int(codebook_id)
-            if not valid_bpw_codebook(rate_x2, cid):
+            if not _valid_mlx_bpw_codebook(rate_x2, cid):
                 raise ValueError(f"Invalid (bpw_x2={rate_x2}, codebook_id={cid}) pair")
 
             pad_n = n_rt * 32
@@ -251,7 +250,7 @@ def _get_utq_mlx_linear_cls() -> type:
                     f"inconsistent with module geometry "
                     f"(padded=({self.padded_out}, {self.padded_in}), bpw_x2={self.rate_x2})"
                 )
-            if not valid_bpw_codebook(live_rate, int(self.codebook_id)):
+            if not _valid_mlx_bpw_codebook(live_rate, int(self.codebook_id)):
                 raise ValueError(f"Invalid (bpw_x2={live_rate}, codebook_id={self.codebook_id}) pair")
             if not (1 <= int(self.out_features) <= live_pad_n) or not (1 <= int(self.in_features) <= live_pad_k):
                 raise ValueError(

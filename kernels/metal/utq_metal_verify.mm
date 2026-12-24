@@ -2,7 +2,7 @@
 // Live Apple Silicon Metal 4 Verifier & Zero-Copy mmap Benchmark for `utq.v1`
 // Tests:
 //   1. Exact FP64 CPU parity across ALL 3 codebooks (gauss128_i8, gauss512_i8, gauss1024_i8)
-//      and rates 1.5..6.0 bpw:
+//      and rates 1.0..6.0 bpw:
 //        * Single-pass decode (BF16 X_rot, LSB-ring, 0x6B859E4Du)
 //        * Deterministic 2-pass Split-K decode (SK=4) + 0-ULP repeat determinism
 //        * Grouped Metal 4 NAX INT8 Prefill GEMM
@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
             {2, 11, "cb2_wrl1024 5.5b", 0x69b90214ebb86be6ull},
             {2, 12, "cb2_wrl1024 6.0b", 0x2f604dced4f003baull},
             {0, 3,  "cb0_wrl128  1.5b", 0x117a4c844490320aull},
+            {0, 2,  "cb0_wrl128  1.0b", 0x2bc750e308c66693ull},
         };
         const uint32_t N = 256, K = 512, M_pre = 32, SK = 4;
         uint32_t rng = 0x55545131u; // "UTQ1" fixed cross-backend conformance seed!
@@ -368,7 +369,9 @@ int main(int argc, char** argv) {
             }
             const uint64_t dec_bf16_hash = fnv1a_bf16_digest(ydec, N);
             const uint64_t sk_bf16_hash  = fnv1a_bf16_digest(ysk1, N);
-            bool golden_ok = (dec_bf16_hash == c.expected_golden && sk_bf16_hash == c.expected_golden);
+            bool golden_ok = (c.expected_golden == 0ull)
+                ? (dec_bf16_hash == sk_bf16_hash)
+                : (dec_bf16_hash == c.expected_golden && sk_bf16_hash == c.expected_golden);
             // BF16 X_rot has ~0.002-0.003 rel RMS error (vs 0.0005 for FP16), zero overflow!
             bool ok = (rel_dec < 5e-3 && rel_sk < 5e-3 && pre_ok && det_ok && golden_ok && lm_ok);
             if (pso_pre != nil) {

@@ -22,7 +22,7 @@ except ImportError:
 
 UTQ_MUL_CONST = 0x6B859E4D
 UTQ_MAX_READER_VERSION = 1
-UTQ_KNOWN_FEATURES = frozenset({"lsb_ring", "packed_1bit_u32_signs", "embedding", "tied_weights"})
+UTQ_KNOWN_FEATURES = frozenset({"lsb_ring", "packed_1bit_u32_signs", "embedding", "tied_weights", "rate_1p0"})
 UTQ_VALID_KINDS = frozenset({"dense", "moe", "embedding"})
 HAD128_INV = 1.0 / math.sqrt(128.0)
 
@@ -40,7 +40,7 @@ DTYPE_BYTES = {
 
 
 def valid_rate_cb(rate_x2: int, cb_id: int) -> bool:
-    if rate_x2 < 3 or rate_x2 > 12:
+    if rate_x2 < 2 or rate_x2 > 12:
         return False
     return (cb_id == 0) if rate_x2 <= 7 else (cb_id in (1, 2))
 
@@ -193,8 +193,8 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
     meta_rate: int | None = None
     if "bpw_x2" in meta:
         meta_rate = _strict_int(meta["bpw_x2"], f"{p}:bpw_x2")
-        if meta_rate < 3 or meta_rate > 12:
-            raise ValueError(f"{p}: bpw_x2={meta_rate} out of range 3..12")
+        if meta_rate < 2 or meta_rate > 12:
+            raise ValueError(f"{p}: bpw_x2={meta_rate} out of range 2..12")
 
     rate_map: dict[str, int] | None = None
     if "bpw_x2_map_json" in meta:
@@ -204,8 +204,8 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
         rate_map = {}
         for rk, rv in parsed_rm.items():
             ir = _strict_int(rv, f"{p}:bpw_x2_map_json[{rk!r}]")
-            if ir < 3 or ir > 12:
-                raise ValueError(f"{p}: bpw_x2_map_json[{rk!r}]={ir} out of range 3..12")
+            if ir < 2 or ir > 12:
+                raise ValueError(f"{p}: bpw_x2_map_json[{rk!r}]={ir} out of range 2..12")
             if meta_rate is not None and ir != meta_rate:
                 raise ValueError(f"{p}: bpw_x2={meta_rate} conflicts with bpw_x2_map_json[{rk!r}]={ir}")
             rate_map[str(rk)] = ir
@@ -238,7 +238,7 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
         n_rt, n_cb, nw = int(tsh[-3]), int(tsh[-2]), int(tsh[-1])
         if n_rt <= 0 or n_cb <= 0 or (len(tsh) == 4 and int(tsh[0]) <= 0):
             raise ValueError(f"{p}:{k}: non-positive trellis dimension in {tsh}")
-        if nw % 4 != 0 or not (12 <= nw <= 48) or (n_cb * 8) % 128 != 0:
+        if nw % 4 != 0 or not (8 <= nw <= 48) or (n_cb * 8) % 128 != 0:
             raise ValueError(f"{p}:{k}: invalid trellis rate/K geometry {tsh}")
         rx2 = nw // 4
 

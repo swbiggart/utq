@@ -400,8 +400,9 @@ def resolve_cuda_runtime(
         except FileNotFoundError:
             nvcc_tag = "unknown"
 
+    hdr_fp8 = src.parent / "utq_fp8_prefill.cuh"
     h = hashlib.sha256()
-    for dep in (src, hdr_v1, hdr_k, hdr_rt):
+    for dep in (src, hdr_v1, hdr_k, hdr_rt, hdr_fp8):
         if dep.is_file():
             h.update(dep.read_bytes())
     h.update(f"{sm}:arch={platform.machine()}:nvcc={nvcc_tag}:cudart=static".encode("utf-8"))

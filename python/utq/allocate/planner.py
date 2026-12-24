@@ -19,6 +19,12 @@ from .discovery import (
 from .sensitivity import _match_proj_pin, load_sensitivity, parse_pins, resolve_distortion_curve
 from .solver import _solve_units
 from .types import GIB, AllocUnit, _tensor_nbytes, bpw_to_bpw_x2
+from .vram_budget import (
+    DEFAULT_GPU_MEMORY_UTILIZATION,
+    DEFAULT_MAX_MODEL_LEN,
+    compute_vram_budget,
+    finalize_memory_budget,
+)
 
 _AUX_EMBED_CANDIDATES: tuple[str, ...] = (
     "model.embed_tokens.weight",
@@ -136,6 +142,12 @@ def plan_allocation_from_headers(
     *,
     target_gib: float | None = None,
     target_bpw: float | None = None,
+    device_memory_gib: float | None = None,
+    max_model_len: int | None = None,
+    tensor_parallel_size: int = 1,
+    kv_cache_dtype: str = "fp8",
+    gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION,
+    reserve_gib: float | None = None,
     kv_gib: float = 0.0,
     fixed_overhead_gib: float = 0.0,
     scope: str = "auto",
@@ -155,23 +167,20 @@ def plan_allocation_from_headers(
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute optimal `utq.plan.v1` allocation from safetensors headers."""
-    from .._core.model_specs import config_has_ple_layers
-
-    if embed_bpw is not None and (
-        config_has_ple_layers(config) or any(".ple_embedding.ngram_embedding." in k for k in headers)
-    ):
-        raise ValueError(
-            "Refusing --embed-bpw on a model with PLE N-gram layers: "
-            "PLE reverse_embedding indexes embed_tokens directly and requires exact BF16 embed_tokens."
-        )
-    if (target_gib is None) == (target_bpw is None):
-        raise ValueError("Specify exactly one of --target-gib or --target-bpw")
+    n_modes = sum(x is not None for x in (target_gib, target_bpw, device_memory_gib))
+    if n_modes != 1:
+        raise ValueError("Specify exactly one of --target-gib, --target-bpw, or --device-memory-gib")
     if target_gib is not None and (not math.isfinite(float(target_gib)) or float(target_gib) <= 0.0):
         raise ValueError(f"--target-gib must be a finite positive number, got {target_gib!r}")
     if target_bpw is not None and (not math.isfinite(float(target_bpw)) or float(target_bpw) <= 0.0):
         raise ValueError(f"--target-bpw must be a finite positive number, got {target_bpw!r}")
     if not math.isfinite(float(kv_gib)) or float(kv_gib) < 0.0:
         raise ValueError(f"--kv-gib must be a finite non-negative number, got {kv_gib!r}")
+    if device_memory_gib is not None and (float(kv_gib) > 0.0 or float(fixed_overhead_gib) > 0.0):
+        raise ValueError(
+            "Cannot combine --device-memory-gib with non-zero --kv-gib or --fixed-overhead-gib; "
+            "use --max-model-len, --kv-cache-dtype, and --reserve-gib instead"
+        )
     if not math.isfinite(float(min_predicted_gain_pct)) or float(min_predicted_gain_pct) < 0.0:
         raise ValueError(
             f"--min-predicted-gain must be a finite non-negative number, got {min_predicted_gain_pct!r}"
@@ -195,7 +204,7 @@ def plan_allocation_from_headers(
     if not (0.0 < eff_gamma < 1.0):
         raise ValueError(f"decay gamma must lie in (0, 1), got {eff_gamma}")
     curve_map = (
-        resolve_distortion_curve(distortion_curve, gamma=eff_gamma)
+        resolve_distortion_curve(distortion_curve, gamma=eff_gamma, min_rx2=min_rx2)
         if distortion_curve != "power"
         else None
     )
@@ -285,8 +294,24 @@ def plan_allocation_from_headers(
     if unmatched_pins:
         raise ValueError(f"Unmatched --pin pattern(s) matched 0 projections: {unmatched_pins}")
 
-    kv_bytes = int(round(kv_gib * GIB))
-    extra_fixed_bytes = int(round(fixed_overhead_gib * GIB))
+    mem_budget: dict[str, Any] | None = None
+    if device_memory_gib is not None:
+        mem_budget = compute_vram_budget(
+            float(device_memory_gib),
+            config=config,
+            max_model_len=DEFAULT_MAX_MODEL_LEN if max_model_len is None else int(max_model_len),
+            tensor_parallel_size=int(tensor_parallel_size),
+            kv_cache_dtype=str(kv_cache_dtype),
+            gpu_memory_utilization=float(gpu_memory_utilization),
+            reserve_gib=reserve_gib,
+        )
+        kv_bytes = int(mem_budget["kv_cache_bytes"])
+        extra_fixed_bytes = int(mem_budget["runtime_overhead_bytes"])
+        kv_gib = kv_bytes / GIB
+        fixed_overhead_gib = extra_fixed_bytes / GIB
+    else:
+        kv_bytes = int(round(kv_gib * GIB))
+        extra_fixed_bytes = int(round(fixed_overhead_gib * GIB))
     aux_delta_bytes, aux_details = _compute_aux_quant_adjustment(
         headers, geom.offloaded_names, embed_bpw=embed_bpw, lm_head_bpw=lm_head_bpw
     )
@@ -294,7 +319,19 @@ def plan_allocation_from_headers(
     base_non_trellis_quant = sum(u.base_overhead_bytes for u in units)
     total_quant_params = sum(u.n_params for u in units)
 
-    if target_gib is not None:
+    if mem_budget is not None:
+        budget_mode = "device_memory_gib"
+        safe_w_bytes = int(mem_budget["safe_weight_budget_bytes"])
+        max_res_bytes = safe_w_bytes + kv_bytes + extra_fixed_bytes
+        budget_quant_bytes = safe_w_bytes - (geom.fixed_resident_bytes + aux_delta_bytes)
+        if budget_quant_bytes <= 0:
+            raise ValueError(
+                f"Infeasible --device-memory-gib={float(device_memory_gib):.3f}: unquantized fixed weights "
+                f"({(geom.fixed_resident_bytes + aux_delta_bytes) / GIB:.3f} GiB) already exceed safe weight budget "
+                f"({safe_w_bytes / GIB:.3f} GiB after KV {kv_bytes / GIB:.3f} GiB "
+                f"+ runtime {extra_fixed_bytes / GIB:.3f} GiB)"
+            )
+    elif target_gib is not None:
         budget_mode = "target_gib"
         max_res_bytes = int(round(target_gib * GIB))
         budget_quant_bytes = max_res_bytes - fixed_res_total - kv_bytes
@@ -407,6 +444,12 @@ def plan_allocation_from_headers(
 
     weights_bytes = fixed_res_total - extra_fixed_bytes + quant_bytes
     checkpoint_bytes = weights_bytes + geom.offloaded_bytes
+    final_mem_budget = finalize_memory_budget(mem_budget, weights_bytes) if mem_budget is not None else None
+    eff_target_gib = (
+        round(max_res_bytes / GIB, 4)
+        if final_mem_budget is not None
+        else (round(target_gib, 4) if target_gib is not None else None)
+    )
     out_plan: dict[str, Any] = {
         "schema_version": "utq.plan.v1",
         "model_dir_name": geom.model_dir_name,
@@ -415,7 +458,7 @@ def plan_allocation_from_headers(
         "granularity": granularity,
         "requires_per_proj_runtime": requires_per_proj,
         "budget_mode": budget_mode,
-        "target_gib": round(target_gib, 4) if target_gib is not None else None,
+        "target_gib": eff_target_gib,
         "target_bpw": round(target_bpw, 4) if target_bpw is not None else None,
         "kv_reserve_gib": round(kv_gib, 4),
         "fixed_overhead_gib": round(fixed_overhead_gib, 4),
@@ -448,6 +491,8 @@ def plan_allocation_from_headers(
         out_plan["distortion_curve"] = distortion_curve
     if aux_details:
         out_plan["aux_quant_adjustments"] = aux_details
+    if final_mem_budget is not None:
+        out_plan["memory_budget"] = final_mem_budget
     return out_plan
 
 

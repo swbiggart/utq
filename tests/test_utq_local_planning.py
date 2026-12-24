@@ -12,10 +12,12 @@ import unittest
 
 UTQ_ROOT = pathlib.Path(__file__).resolve().parents[1]
 UTQ_PY = str(UTQ_ROOT / "python")
-if UTQ_PY not in sys.path:
-    sys.path.insert(0, UTQ_PY)
+UTQ_TESTS = str(UTQ_ROOT / "tests")
+for _p in (UTQ_PY, UTQ_TESTS):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from tests._local_ckpt_fixture import ROLES, UNIT_BYTES, build_synthetic_ecosystem  # noqa: E402
+from _local_ckpt_fixture import ROLES, UNIT_BYTES, build_synthetic_ecosystem  # noqa: E402
 from utq._core.paths import write_json_atomic  # noqa: E402
 from utq.cli import main as cli_main  # noqa: E402
 from utq.index import mix_from_recipe, plan_exact_per_expert_mix  # noqa: E402

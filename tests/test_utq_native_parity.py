@@ -20,44 +20,28 @@ if str(UTQ_PY) not in sys.path:
 
 # Byte-frozen native/wire contract (ZERO unintended drift allowed across the 0.1.0 release).
 FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
-    "kernels/cuda/kernels_utq.cuh": "420d21473c00923b6d8a185e34fcd19ba15cc0052dd5ca4ea63c54032e8477c9",
-    "kernels/cuda/utq_cuda_runtime.cu": "c45f3871cf8cb037a0290e7f9d636d05b23f254e68419b7d26f80702088f3e01",
-    "kernels/cuda/utq_cuda_runtime.h": "dfb27ebb464371ce6929a11cc8fa07404022b553d1018eb0d6fadcf8aa22ea0c",
-    "kernels/cuda/utq_cuda_verify.cu": "1adf0980d74e401954cd89da4bb883d227373b351c6cb63b2602fee254b3c3da",
-    "kernels/metal/utq_kernels.metal": "596e2bc77d70c79f8b0bec57166da12adca881bab71c5337c2a5819ebcc77995",
-    "kernels/metal/utq_metal_runtime.h": "0fb4ca92ea6a95cef62abf38dc2389367bdaf6334a92bbd3097dacefc53f66b1",
-    "kernels/metal/utq_metal_runtime.mm": "1648605a78318b72ec7352d92fa33f674c3c03067d7fa589d4cd33a4edb25001",
-    "kernels/metal/utq_metal_verify.mm": "1e2cf9ef678da40577b9bf2e55d93de99bd083ed838a5b50296e43f12ed4b698",
-    "quantizer/utq_metal_enc.mm": "077c55a5dac6f968bbf0cc0aa70c673c985423d72b7093d56893bee3f3f795ec",
-    "quantizer/utq_trellis_enc.cu": "e7fb7e5e2d1d2a7a613bbc29a4e7e4f6cf9bff745319cb4d782aa83d112a6585",
-    "quantizer/utq_trellis_enc.metal": "6197e95fdec3af71ef471326cbddd2cc3668300504d2f87f26b0d629719a1de1",
-    "include/utq_v1.h": "f778d9b7e5b1976e0e3d2df9d331c1dd144f59f543253dd1a7912a2e944d9701",
-    "spec/VERSIONING.md": "d854ccca809eb7b1ae154e1342b0fd9bafed80a415ea9665436d08c3f00efdc3",
-    "spec/extensions.md": "0a988c37cb68df2a9f5f25a498d24175c904a8feb5a92d5d69c47c1eb0e1f314",
-    "spec/implementation-notes.md": "e2392fad85178ad08741d2fd51918dae67babbf7793e92012b86c198d0444f9b",
-    "spec/luts.bin": "b3250a49b3290b5904f3f77495dbe57601ca546e8bad47f712d7b704285efcbc",
-    "spec/luts.sha256": "f27bfd4c58a3bb0b147c6fcdd589d8d56ff1b2ac4656da816b0a84ded8388313",
-    "spec/utq_v1.md": "b4d0c1b4291323c190d73b694c15ea18914f12d59db34de71e9e8798f521a894",
-    "SPEC.md": "15351d7d65d7444538031f1e005cae7d4a37f73b938ae0810fe81c16e1b9b775",
     "NOTICE": "559cfbf276668e615a480790832a7784e4a3a760e5ed6a5d561c40ffe35b7173",
-    "THIRD_PARTY_NOTICES.md": "ef31ea56100807367b42a0509fc7d89459bd1254e3a329daa361f290098bd160",
-    "conformance/vectors/v1/manifest.json": "9f0f11f5bc424fc81037364b8e4fcec534378b65e1d90940af0e7513404c69d1",
+    "SPEC.md": "39ed0a759e66a0f19330cec161da9b7cb4800442aeb9d94c67d36c0a03536844",
+    "THIRD_PARTY_NOTICES.md": "c91a074cb413056d08c9e9fc1e228b1b48c183f0ed62cbdea07a3ada1f8c9385",
+    "conformance/vectors/v1/manifest.json": "37f50d237358c26734ce22dd7545c4e85139298da974f4291f9162afa6233df3",
+    "conformance/vectors/v1/negative/neg_bpw_x2_1.safetensors": "c658a968c4c14f85b1cd11e4e39dda18b3d8fa1811e22a23e523a4c5e9c2600d",
     "conformance/vectors/v1/negative/neg_bpw_x2_13.safetensors": "4702097dea5859437ce8ad834f9cc5f8763e69f2bdb99ce88ce5ab2ce8721d6e",
-    "conformance/vectors/v1/negative/neg_bpw_x2_2.safetensors": "8da596a62acfd8ac9fe40afdd1777ae42575cb760104c6bfc04d3e79c0488f52",
     "conformance/vectors/v1/negative/neg_bpw_x2_mismatch.safetensors": "ca26a05bfd92cf2569f456a368454b6095aa8a6c96d7b892a8a76df120bf08e4",
     "conformance/vectors/v1/negative/neg_broken_signs_alias.safetensors": "eb322ea497fa21403746dec2c0b707494eab90f3a2c4ccb64517265a82238ca7",
     "conformance/vectors/v1/negative/neg_codebook_map_conflict.safetensors": "30036c751089c0ba9d9e0d3955a53273066a1082627a0b95c59de45fbc119397",
     "conformance/vectors/v1/negative/neg_invalid_abi_flags/model-utq-L000.safetensors": "6a6685ce62969aeabbd7d103d1ba39614253bc8e2b8d7023c6df09b14441de02",
     "conformance/vectors/v1/negative/neg_invalid_abi_flags/model.safetensors.index.json": "e205cc2522d3eed0d23efa5a300ed881c4f23a9031f6ea004c6685ab2a62ab77",
-    "conformance/vectors/v1/negative/neg_invalid_abi_flags/utq_config.json": "59740cedcee4cb762fd624db9db31b1f5ea1f57d67d1fa3995c46e792b89da97",
+    "conformance/vectors/v1/negative/neg_invalid_abi_flags/utq_config.json": "395574ee2d5818485c3144d56340de4fe30f749707b182f8c8424853573227bc",
+    "conformance/vectors/v1/negative/neg_invalid_pair_r2_cb1.safetensors": "7c9f2290b542c08d9a276ce502ffa8788da9d8af31a02a76f917083f70152a48",
+    "conformance/vectors/v1/negative/neg_invalid_pair_r2_cb2.safetensors": "f326aff747b8acda6dc933e0b1a9635ff6de3cb5f38cf7d81d15dc5b4f906c46",
     "conformance/vectors/v1/negative/neg_invalid_pair_r5_cb2.safetensors": "3bdde06a2f9877a60a3e27eb192ad2d8afa2fa86483f6fc34e2b0453058862bc",
     "conformance/vectors/v1/negative/neg_min_reader_version_99/model-utq-L000.safetensors": "6a6685ce62969aeabbd7d103d1ba39614253bc8e2b8d7023c6df09b14441de02",
     "conformance/vectors/v1/negative/neg_min_reader_version_99/model.safetensors.index.json": "e205cc2522d3eed0d23efa5a300ed881c4f23a9031f6ea004c6685ab2a62ab77",
-    "conformance/vectors/v1/negative/neg_min_reader_version_99/utq_config.json": "2b99fd6b6f3c6d0f9492faeae5bd28cb74efdfc53cb33a1668c475ebe87c8404",
+    "conformance/vectors/v1/negative/neg_min_reader_version_99/utq_config.json": "d8018bd034cab6ecd54568bfe1514d562b7bf16905970874e85c8ab9332a6dbe",
     "conformance/vectors/v1/negative/neg_orig_shape_oob.safetensors": "a0605ab214d2309d490f4724cadf27e588b2c4d06a0692acd6df36361304746b",
     "conformance/vectors/v1/negative/neg_path_traversal/model-utq-L000.safetensors": "6a6685ce62969aeabbd7d103d1ba39614253bc8e2b8d7023c6df09b14441de02",
     "conformance/vectors/v1/negative/neg_path_traversal/model.safetensors.index.json": "e205cc2522d3eed0d23efa5a300ed881c4f23a9031f6ea004c6685ab2a62ab77",
-    "conformance/vectors/v1/negative/neg_path_traversal/utq_config.json": "8aaac34fd24cd768b724150a26535c4409609aba7ddec0985626e53d6c2ac3e1",
+    "conformance/vectors/v1/negative/neg_path_traversal/utq_config.json": "ef991adfa1b81f39d1b8d3a0e5d51da480da315e563aebbf287d62491e2bfc9c",
     "conformance/vectors/v1/negative/neg_shard_min_reader_version_99.safetensors": "90ce4a7d45ea683813711436f0b879e75f7152e930f9bfbe00cbaadbdba5c526",
     "conformance/vectors/v1/negative/neg_shard_unknown_required_feature.safetensors": "41e1169de0d575b9e0e059b5043c36481a9a5c7389496469d947304a1ae7c4cf",
     "conformance/vectors/v1/negative/neg_signs_alias_wrong_dtype.safetensors": "1f62cd637dc51b98eacbecbcf0452d1caa1856f421f1844bae25a51151436210",
@@ -65,7 +49,7 @@ FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "conformance/vectors/v1/negative/neg_unknown_cb_id.safetensors": "18f789d291b06de5550ade1c1d3d2fcc514ae1fca35a44b6e40f46551bf3553c",
     "conformance/vectors/v1/negative/neg_unknown_required_feature/model-utq-L000.safetensors": "6a6685ce62969aeabbd7d103d1ba39614253bc8e2b8d7023c6df09b14441de02",
     "conformance/vectors/v1/negative/neg_unknown_required_feature/model.safetensors.index.json": "e205cc2522d3eed0d23efa5a300ed881c4f23a9031f6ea004c6685ab2a62ab77",
-    "conformance/vectors/v1/negative/neg_unknown_required_feature/utq_config.json": "9bda3c6f8913a9a40959453776be1b581ffad09500cd00ac739c1492e85b550a",
+    "conformance/vectors/v1/negative/neg_unknown_required_feature/utq_config.json": "547efc9113c88d9f50a513c09fe62d460176490083190e628fc03a136f42dcbe",
     "conformance/vectors/v1/positive/edge_embedding_tied.json": "fcbd4d9ef01198b0a55cd2117f8527f898feaa33d4b5e10b3a3d0c27e59c2509",
     "conformance/vectors/v1/positive/edge_embedding_tied.safetensors": "9d743b46fb7cd630d654a09cf5da58657d9135794411482dba74cc7693c89222",
     "conformance/vectors/v1/positive/edge_moe_e4.json": "a8a3d5ce7c1da8ac2196cbd44a926d6b78941a7e4302ac1109acded1ed699c8f",
@@ -76,6 +60,8 @@ FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "conformance/vectors/v1/positive/edge_signs_alias_pair.safetensors": "aaece8286f575c6e96fa984b6b47ae882f3e291bc9aef5600e769d4e4f3ecbc6",
     "conformance/vectors/v1/positive/edge_unaligned_reader.json": "957bf8c103bef4a98b25b8c25b1656090d33c5d1c6580851e26f7ae9fb7a2ff1",
     "conformance/vectors/v1/positive/edge_unaligned_reader.safetensors": "56c3f941d419d63d6c896ee313f1c72df740b491fae69f4ae5b303ac09758dc0",
+    "conformance/vectors/v1/positive/pair_cb0_r02.json": "e528461fd56a2fffb0864934929261e9a12f628febf3fc476586f9b1cd87f148",
+    "conformance/vectors/v1/positive/pair_cb0_r02.safetensors": "dcb5b1aec7d75abdfac02402c7e2ddcb9c3b0049dba8ed1703aa805f9b6e21c8",
     "conformance/vectors/v1/positive/pair_cb0_r03.json": "1e25fc5aa23107bf6fc44eba0c5b1237ecebbdc9936923482a5393c1f290e97c",
     "conformance/vectors/v1/positive/pair_cb0_r03.safetensors": "e08ba2bccafb38a5aa4441622796c4b8bef4d922de2ba434cc116cad03bdd5df",
     "conformance/vectors/v1/positive/pair_cb0_r04.json": "e97344305bf9f5692496f742c8cbcf31a9f6d1e3d757565fdd6f46c00874faca",
@@ -106,6 +92,25 @@ FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "conformance/vectors/v1/positive/pair_cb2_r11.safetensors": "89c90c52ebbc73ae27301a093f03e1787894528930bf505043512c4d4b64f5ad",
     "conformance/vectors/v1/positive/pair_cb2_r12.json": "08e1c48332432cdaedfc82b0b66be3dbc497e3b1d62dac9d6024e3fb51110e2b",
     "conformance/vectors/v1/positive/pair_cb2_r12.safetensors": "142cc7bbdebea79c916c222805cd675f587134a22d1d9308f4ac072ef3f50331",
+    "include/utq_v1.h": "14655e483804e43dfafe46c1c99e36d4e8745b3ed6ffd0318afd70d46ab41ed3",
+    "kernels/cuda/kernels_utq.cuh": "72153f275adc7d72ffe75650c65420ad2cca0074fc376a9c20e128caf67e19ba",
+    "kernels/cuda/utq_cuda_runtime.cu": "203374fbac253f59dd4be93de1dffbb12c659713c609f06f3ec0d0d9549717f9",
+    "kernels/cuda/utq_cuda_runtime.h": "2394e518172a5cc0501c7553f85bfc3cc52c3fb189cd185a7e2bab82f8a4d90e",
+    "kernels/cuda/utq_cuda_verify.cu": "519ca263b73fc83f07732d14a9b29d9b098838180bfb61a85085922cd771eaa1",
+    "kernels/cuda/utq_fp8_prefill.cuh": "911ce480851c0a8532c4cd13c8b64e3ced255668d3053a079ab37db09e493a0b",
+    "kernels/metal/utq_kernels.metal": "a423974d14879ea33355e845ec087b9c0a7b37ebc36f8f316743870ef29949bf",
+    "kernels/metal/utq_metal_runtime.h": "0fb4ca92ea6a95cef62abf38dc2389367bdaf6334a92bbd3097dacefc53f66b1",
+    "kernels/metal/utq_metal_runtime.mm": "48ca3b755db3f95f1994fdf08bfc6171f0d18defa1ff110d4e6e2ece64369969",
+    "kernels/metal/utq_metal_verify.mm": "cc675ad157b81bf63a7e37173121d777143b076b8495513ae25e64fa16f9bfea",
+    "quantizer/utq_metal_enc.mm": "b3e0c75a258cb0810f7b4b301bd1f37d9fce273529367dbc887bb93c6a5c7c4b",
+    "quantizer/utq_trellis_enc.cu": "a29561220b116c087c5181512a2bfbdd0eea86e083e02d7dae4fb09d55706267",
+    "quantizer/utq_trellis_enc.metal": "5a34ee27e3d5e040542de676fec689e4773f67988992dd2b821975463baf38b2",
+    "spec/VERSIONING.md": "d854ccca809eb7b1ae154e1342b0fd9bafed80a415ea9665436d08c3f00efdc3",
+    "spec/extensions.md": "93b4f52dcb3f57d1d6158d4fbbbe2493ca4d081a4f068fe711f2de56110559e6",
+    "spec/implementation-notes.md": "e2392fad85178ad08741d2fd51918dae67babbf7793e92012b86c198d0444f9b",
+    "spec/luts.bin": "b3250a49b3290b5904f3f77495dbe57601ca546e8bad47f712d7b704285efcbc",
+    "spec/luts.sha256": "f27bfd4c58a3bb0b147c6fcdd589d8d56ff1b2ac4656da816b0a84ded8388313",
+    "spec/utq_v1.md": "20558316db55d26c50f2d8ea53dd3a789d25f2ccecf5cae867ca821ef075cfe7",
 }
 
 FROZEN_DIRS = (
@@ -120,29 +125,29 @@ FROZEN_DIRS = (
 # Cryptographic SHA-256 pins of every packaged MSL shader string loaded by `utq.mlx`
 # from `kernels/mlx/*.metal`.
 PINNED_MLX_SHADER_SHA256: dict[str, str] = {
-    "_UTQ_MLX_DEC_BATCH_SRC": "267be56a16c787a9b4557dbf260fe3514c829ac08253c15f86c792911aebb337",
+    "_UTQ_MLX_DEC_BATCH_SRC": "3caba8442940e63b570fc0a5c1faf636da7353994f189772cf18011dfda92cd5",
     "_UTQ_MLX_DEC_C1_1_SRC": "f3576baed5e39dc0057e41f58d3eb1e2094c6a793a99d6770387c7cb738d6267",
     "_UTQ_MLX_DEC_C1_2_SRC": "379dca32ef4b3e900f8f6da7179403e89cb49e6d9a822f3efca8eece85f56f5c",
     "_UTQ_MLX_DEC_C1_3_SRC": "7f0bcdc70fd01b6194f4911f41844ca93547d937e02cae8502200c7a9f113178",
-    "_UTQ_MLX_DEQUANT_Q_SRC": "170b6c4aa21b83238aa0e24e30f465d453cbba36d06c22f9f6cad322f3a15723",
-    "_UTQ_MLX_DEQUANT_SRC": "e6e9c2bb1cc3eb74f75038b86d9e7c4c4cfda538ac07d382cbb618a5dea8735f",
-    "_UTQ_MLX_EMBED_SRC": "a06501afa0ed33b941018134abef3c22da4bd9c4d6eaebe897abbbcc4ab93bae",
-    "_UTQ_MLX_METAL_HEADER": "dae510cca0c4631a0625abf125f58556d33c37f0e41441c239b200df80d28b9a",
+    "_UTQ_MLX_DEQUANT_Q_SRC": "6148646ca1e1b3e1908c902f8479d143f6358e634caf77e9056bae5c7b71b5f6",
+    "_UTQ_MLX_DEQUANT_SRC": "4e5abd817143a033051829bb0d570088a9e001db07e3737e5e7acee684b16f2d",
+    "_UTQ_MLX_EMBED_SRC": "031c3ed8eb50371bdc9a23a64f268e5d7990f4a869758cfa0650f46292c4adf4",
+    "_UTQ_MLX_METAL_HEADER": "c4c5b67157a57202888a5dcc6027684704cfc3dc85629f61e4060340b93dd6fd",
     "_UTQ_MLX_MOE_ACT_SRC": "709bd071260497882f7191d86031db3d7d89b4efa406cf16ad2fb4e7822eba27",
     "_UTQ_MLX_MOE_BUILD_TILES_SRC": "04bbd1a43d4a50aeecab77755a89eb040e2f8b97200b256ce50e25c57e788c77",
     "_UTQ_MLX_MOE_DEC_GU_ACT_SRC": "c704004eabb7c27059f3c14e414b2d7e1166e7d1b1b393f812c752945ec0cd3c",
     "_UTQ_MLX_MOE_DEC_PROJ_SRC": "3f77d67c87a415f1ed5d2e9d12db908a39f9b58aa458f6845daf7fdc4cab7c0c",
     "_UTQ_MLX_MOE_PREP_NORM_SRC": "3c59f63849b93abb184aad25b6cfbe482919bf2b4a2150a99ed60da30fa59eba",
-    "_UTQ_MLX_MOE_PRE_GU_ACT_SRC": "06b0d5004410357d7cb186980e55ae67eaae545cf65b40c36525dc5ed343a0c2",
-    "_UTQ_MLX_MOE_PRE_PROJ_SRC": "cce9273f74cc9c4791baa8e219e290a8de1f75e3eb72834ad9c2fb30e7fd62d3",
+    "_UTQ_MLX_MOE_PRE_GU_ACT_SRC": "f0a763d1f62a7c6ec2d18e3820bbe1d6fa8fbc4a9d3f4b254c751658dc165ead",
+    "_UTQ_MLX_MOE_PRE_PROJ_SRC": "12bdb90dcecfbfea521d442b67aa81d6ace027e16f0e78870e4c5205dd9147d1",
     "_UTQ_MLX_NAX_B128_GEMM_SRC": "9b639b9b20ae20b444a2c9fe3687125be9ff88f8f3557424fee94d115c8f3f6c",
-    "_UTQ_MLX_NAX_DEQUANT_I8_SRC": "8da5448518d80b712b2250e0b3902ee3de96215771c433d51160ff51cca4c46f",
-    "_UTQ_MLX_NAX_FUSED_I8_SRC": "f3ebb625768ef3e17d41ee6685eeeb7bb9cd19e2530d428a33fa610eddca1da1",
-    "_UTQ_MLX_NAX_HEADER": "7224dd171b25bd3a014818809f74211e213d681180f61b5178013bc2789cfc0b",
+    "_UTQ_MLX_NAX_DEQUANT_I8_SRC": "f2d991b37518690cbc1eb595d12e3e6b5801daf9285658e5cdeafaf4c49a65f5",
+    "_UTQ_MLX_NAX_FUSED_I8_SRC": "6c6720a493ccbd13f894f279575d22016717ec02ac985b7a4d6dec0b9888efd4",
+    "_UTQ_MLX_NAX_HEADER": "d7c68c748375d8d4d308b584628cbd036fbb92543e47d956ebe1231b2b89d07f",
     "_UTQ_MLX_NAX_PREP_I8_SRC": "7aee5ba5eec793330f2d31d6c62876d5bb8bae74b3ea4af68a7e4a97124f5715",
     "_UTQ_MLX_NAX_PROBE_HEADER": "15c27e4576c4bee93129bf58ba44cb24d56de870059fd116ba959e24dde059a5",
     "_UTQ_MLX_NAX_PROBE_SRC": "fafa9ba2f9d243c5d212891c6e998ef545aeee7097441bfc5dddaaec30c6ef52",
-    "_UTQ_MLX_NAX_W8A16_SK_SRC": "17974c11cdd5285ab9cbca80dda4004197ed42c8008a8c4740000403c9f40657",
+    "_UTQ_MLX_NAX_W8A16_SK_SRC": "ddfe0f8c442b8111914a378e73f1b499eff453fbe79c23989fa7b4ef39cb939a",
     "_UTQ_MLX_PREP_SRC": "afd4cb8956bf3ef4f5118a4a5118fb6edbe5463100d975815199e1e3b7520089",
     "_UTQ_MLX_RED_SRC": "b49e0a6b66425dc3b0f48a98476ef824944418c07c984d679cb07db1f9bd8fb0",
 }
@@ -422,12 +427,12 @@ def _ast_exported_names(path: pathlib.Path) -> set[str]:
 
 
 class TestUtqRefactorParity(unittest.TestCase):
-    def test_version_pinned_to_0_1_1(self) -> None:
+    def test_version_pinned_to_0_2_0(self) -> None:
         import utq
 
-        self.assertEqual(utq.__version__, "0.1.1")
+        self.assertEqual(utq.__version__, "0.2.0")
         pyproject_text = (UTQ_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.1.1"', pyproject_text)
+        self.assertIn('version = "0.2.0"', pyproject_text)
 
     def test_frozen_native_and_wire_files_sha256(self) -> None:
         # 1. Exact SHA-256 of every frozen native/wire/spec/notice file

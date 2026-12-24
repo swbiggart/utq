@@ -14,9 +14,11 @@ from ..pack import (
     TensorWriteSpec,
     decode_u8_b64,
     validate_safe_shard_filename,
-    verify_utq_safetensors,
-    verify_utq_safetensors_header,
     write_aligned_safetensors_streaming,
+)
+from ._rate_compat import (
+    verify_shard_compat as verify_utq_safetensors,
+    verify_shard_header_compat as verify_utq_safetensors_header,
 )
 from ._carrier import _append_dense_carrier_layer
 from ._helpers import (
@@ -37,7 +39,6 @@ from ._local_reuse import (
     source_declares_full_provenance,
     verify_local_layer_declared_sources,
     verify_local_layer_provenance,
-    verify_participating_sources_provenance,
 )
 from .range_io import _RangeShardSource, _coalesce_spans, _open_source_shard
 
@@ -54,14 +55,13 @@ def _open_and_verify_sources(
     repo_info_cache: dict[tuple[str, str], dict[str, tuple[int, str | None]] | None] | None,
     strict_partial: bool,
     allow_inline_full_download: bool,
-    readers_out: dict[str, _RangeShardSource] | None = None,
 ) -> tuple[
     dict[str, _RangeShardSource],
     dict[str, tuple[dict[str, Any], int]],
     dict[str, str],
     dict[str, str],
 ]:
-    readers: dict[str, _RangeShardSource] = readers_out if readers_out is not None else {}
+    readers: dict[str, _RangeShardSource] = {}
     headers: dict[str, tuple[dict[str, Any], int]] = {}
     local_source_shas: dict[str, str] = {}
     for dk in needed_dks:
@@ -70,7 +70,6 @@ def _open_and_verify_sources(
         src = _open_source_shard(
             sources[dk], fn, hf_token=hf_token, url_resolver=url_resolver, strict_partial=strict_partial
         )
-        readers[dk] = src
         if src.local_path is not None:
             actual_sz = src.local_path.stat().st_size
             if actual_sz != int(sinfo["size_bytes"]):
@@ -224,7 +223,7 @@ def _mix_combined_shard(
     local_info: LocalCheckpointInfo | None = None,
     local_plan: LayerReadPlan | None = None,
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None = None,
-    transfer_stats: dict[str, int] | None = None,
+    expected_carrier_sha: str | None = None,
 ) -> dict[str, Any]:
     """Mix one `per_projection` or `per_expert` shard via coalesced Range reads + optional local delta reuse."""
     mode = str(layer_spec["mode"])
@@ -232,67 +231,31 @@ def _mix_combined_shard(
     pair_to_dk: dict[tuple[int, int], str] = {
         (int(d["bpw_x2"]), int(d["codebook_id"])): dk for dk, d in sources.items()
     }
-    all_dks = _needed_sources_for_layer(layer_spec, sources, lkey)
     use_local = local_info is not None
     eff_plan = local_plan
-    if use_local and eff_plan is not None:
-        remote_dks = {dk for pp in eff_plan.projections.values() for dk in pp.remote_by_dk}
-        unpinned_dks = {dk for dk in all_dks if not source_declares_full_provenance(sources, [dk], lkey)}
-        needed_dks = sorted(remote_dks | unpinned_dks)
-    else:
-        needed_dks = list(all_dks)
-
-    readers: dict[str, _RangeShardSource] = {}
-    try:
-        headers: dict[str, tuple[dict[str, Any], int]] = {}
-        local_source_shas: dict[str, str] = {}
-        shared_prov: dict[str, str] = {}
-        if needed_dks:
-            readers, headers, local_source_shas, shared_prov = _open_and_verify_sources(
-                needed_dks, lkey, sources, expected_compat_fp=expected_compat_fp,
-                hf_token=hf_token, url_resolver=url_resolver, api=api, repo_info_cache=repo_info_cache,
-                strict_partial=use_local, allow_inline_full_download=not use_local, readers_out=readers,
-            )
-        agreed_prov = verify_participating_sources_provenance(lkey, all_dks, sources, headers or None)
-        return _finish_mix_combined_shard(
-            layer_spec, lkey, sources, out_path, mode=mode, pmap=pmap, pair_to_dk=pair_to_dk,
-            needed_dks=needed_dks, readers=readers, headers=headers,
-            local_source_shas=local_source_shas, shared_prov=shared_prov, agreed_prov=agreed_prov,
-            expected_compat_fp=expected_compat_fp, recipe_sha=recipe_sha,
-            dense_carrier_dir=dense_carrier_dir, local_info=local_info,
-            eff_plan=eff_plan, expert_hashes=expert_hashes, use_local=use_local,
-        )
-    finally:
-        if transfer_stats is not None:
-            transfer_stats["bytes_fetched"] = sum(s.bytes_fetched for s in readers.values())
-            transfer_stats["http_requests"] = sum(s.http_requests for s in readers.values())
-
-
-def _finish_mix_combined_shard(
-    layer_spec: dict[str, Any],
-    lkey: str,
-    sources: dict[str, dict[str, Any]],
-    out_path: pathlib.Path,
-    *,
-    mode: str,
-    pmap: dict[str, Any],
-    pair_to_dk: dict[tuple[int, int], str],
-    needed_dks: list[str],
-    readers: dict[str, _RangeShardSource],
-    headers: dict[str, tuple[dict[str, Any], int]],
-    local_source_shas: dict[str, str],
-    shared_prov: dict[str, str],
-    agreed_prov: dict[str, str],
-    expected_compat_fp: str,
-    recipe_sha: str,
-    dense_carrier_dir: pathlib.Path | None,
-    local_info: LocalCheckpointInfo | None,
-    eff_plan: LayerReadPlan | None,
-    expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None,
-    use_local: bool,
-) -> dict[str, Any]:
     local_hdr: dict[str, Any] | None = None
     local_layouts: dict[str, Any] = {}
+    if use_local and eff_plan is not None:
+        remote_dks = {dk for pp in eff_plan.projections.values() for dk in pp.remote_by_dk}
+        unpinned_dks = {
+            dk
+            for dk in _needed_sources_for_layer(layer_spec, sources, lkey)
+            if not source_declares_full_provenance(sources, [dk], lkey)
+        }
+        needed_dks = sorted(remote_dks | unpinned_dks)
+    else:
+        needed_dks = _needed_sources_for_layer(layer_spec, sources, lkey)
+
+    readers: dict[str, _RangeShardSource] = {}
+    headers: dict[str, tuple[dict[str, Any], int]] = {}
+    local_source_shas: dict[str, str] = {}
+    shared_prov: dict[str, str] = {}
+    if needed_dks:
+        readers, headers, local_source_shas, shared_prov = _open_and_verify_sources(
+            needed_dks, lkey, sources, expected_compat_fp=expected_compat_fp,
+            hf_token=hf_token, url_resolver=url_resolver, api=api, repo_info_cache=repo_info_cache,
+            strict_partial=use_local, allow_inline_full_download=not use_local,
+        )
 
     allow_dense = (dense_carrier_dir is not None) or use_local
     if needed_dks:
@@ -319,9 +282,6 @@ def _finish_mix_combined_shard(
             val = ref_meta.get(pk)
             if val is not None and str(val).strip():
                 shared_prov[pk] = str(val).strip()
-    for pk in ("encoder_tag", "hessian_fingerprint"):
-        if pk not in shared_prov and pk in agreed_prov:
-            shared_prov[pk] = agreed_prov[pk]
 
     if set(pmap.keys()) != set(role_to_pfx.keys()):
         raise ValueError(
@@ -493,6 +453,7 @@ def _finish_mix_combined_shard(
             specs=specs, rate_map_out=rate_map_out, cb_map_out=cb_map_out,
             su_alias_out=su_alias_out, orig_shapes_extra=orig_shapes_extra,
             written_su_keys=written_su_keys, local_source_shas=local_source_shas, ref_hdr=ref_hdr,
+            expected_carrier_sha=expected_carrier_sha,
         )
     if eff_plan is not None:
         live_local_sha = _sha256_file(eff_plan.local_shard_path)
@@ -510,6 +471,14 @@ def _finish_mix_combined_shard(
     feats = ["lsb_ring", "packed_1bit_u32_signs"]
     if any_ragged:
         feats.append(UTQ_FEATURE_PER_EXPERT)
+    has_rate_1p0 = any(int(v) == 2 for v in rate_map_out.values()) or any(
+        s.name.endswith(".expert_bpw_x2") and (2 in bytes(s.source))
+        for s in u8_specs
+    )
+    if has_rate_1p0:
+        from ..pack.constants import UTQ_FEATURE_RATE_1P0
+
+        feats.append(UTQ_FEATURE_RATE_1P0)
     out_meta: dict[str, str] = {
         "schema_version": "utq.v1",
         "format": "utq.v1", "format_version": "1",

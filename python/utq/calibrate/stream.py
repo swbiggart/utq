@@ -394,6 +394,7 @@ def stream_calibrate_layers(
         ],
         None,
     ],
+    progress: Any | None = None,
 ) -> None:
     """Capture exact backbone inputs via Catcher, stream decoder waves on GPU, and evict after each wave."""
     import torch
@@ -419,6 +420,8 @@ def stream_calibrate_layers(
         for w0 in range(0, len(all_stream_lids), layers_per_wave):
             wave_all = all_stream_lids[w0 : w0 + layers_per_wave]
             wave_capture = [lid for lid in wave_all if lid in capture_set]
+            if progress is not None and wave_capture:
+                progress.mark_layers(wave_capture, "active")
             t_w = time.time()
             hooks: list[Any] = []
             try:
@@ -468,12 +471,18 @@ def stream_calibrate_layers(
                 finalize_moe_wave_hessians(moe_H_gu, moe_H_dn, moe_hits)
                 _maybe_empty_cuda_cache(device)
                 dt_w = time.time() - t_w
-                print(
+                wave_msg = (
                     f"utq: stream wave {wave_capture}: captured {len(H_cpu)} dense + "
-                    f"{len(moe_H_gu)} MoE FP64 Hessians in {dt_w:.1f}s (layers evicted to CPU)",
-                    file=sys.stderr,
-                    flush=True,
+                    f"{len(moe_H_gu)} MoE FP64 Hessians in {dt_w:.1f}s (layers evicted to CPU)"
                 )
+                if progress is not None:
+                    if getattr(progress, "live", False):
+                        stg_k = "capture" if "capture" in getattr(progress, "_stages", {}) else "calibrate"
+                        progress.update_stage(stg_k, detail=f"stream {wave_capture[0]}..{wave_capture[-1]} ({dt_w:.1f}s)")
+                    else:
+                        progress.log(wave_msg)
+                else:
+                    print(wave_msg, file=sys.stderr, flush=True)
                 on_wave_captured(wave_capture, H_cpu, moe_H_gu, moe_H_dn, moe_hits, wave_linears)
                 H_cpu.clear()
                 moe_H_gu.clear()

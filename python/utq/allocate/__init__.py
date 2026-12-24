@@ -46,19 +46,35 @@ from .types import (  # noqa: F401
     _tensor_nbytes,
     bpw_to_bpw_x2,
 )
+from .vram_budget import (  # noqa: F401
+    DEFAULT_GPU_MEMORY_UTILIZATION,
+    DEFAULT_MAX_MODEL_LEN,
+    VALID_KV_CACHE_DTYPES,
+    compute_vram_budget,
+    finalize_memory_budget,
+    kv_cache_bytes,
+    resolve_vram_budget_from_args,
+    runtime_overhead_bytes,
+)
 
 __all__ = [
     "AllocUnit",
     "CheckpointGeometry",
+    "DEFAULT_GPU_MEMORY_UTILIZATION",
+    "DEFAULT_MAX_MODEL_LEN",
     "EMPIRICAL_DISTORTION_CURVE",
     "GIB",
     "ProjectionSpec",
+    "VALID_KV_CACHE_DTYPES",
     "analyze_checkpoint_geometry",
     "bpw_to_bpw_x2",
     "build_component_variants",
+    "compute_vram_budget",
     "evaluate_kl_gate",
     "extract_plan_assignments",
     "extract_plan_aux_bpw",
+    "finalize_memory_budget",
+    "kv_cache_bytes",
     "load_sensitivity",
     "load_utq_plan",
     "parse_domain_blend",
@@ -70,5 +86,7 @@ __all__ = [
     "plan_source_mix",
     "read_checkpoint_tensor_headers",
     "resolve_distortion_curve",
+    "resolve_vram_budget_from_args",
+    "runtime_overhead_bytes",
     "shard_pool_key",
 ]

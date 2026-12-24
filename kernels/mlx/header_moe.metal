@@ -120,7 +120,7 @@ struct UtqMoeGuLoop<CB_ID, RATE_X2, SK_TG, true> {
         constexpr uint nvec4       = 4u * RATE_X2;
         constexpr uint k_even      = RATE_X2 >> 1;
         constexpr uint k_odd       = (RATE_X2 + 1u) >> 1;
-        constexpr bool TWO_WORD    = (RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+        constexpr bool TWO_WORD    = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
         constexpr bool NONZERO_OFF = (RATE_X2 != 9u);
 
         const uint n_blk128 = pad_K >> 7;
@@ -249,7 +249,7 @@ struct UtqMoeGuLoop<CB_ID, RATE_X2, SK_TG, false> {
         constexpr uint nvec4       = 4u * RATE_X2;
         constexpr uint k_even      = RATE_X2 >> 1;
         constexpr uint k_odd       = (RATE_X2 + 1u) >> 1;
-        constexpr bool TWO_WORD    = (RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+        constexpr bool TWO_WORD    = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
         constexpr bool NONZERO_OFF = (RATE_X2 != 9u);
 
         const uint n_blk128 = pad_K >> 7;

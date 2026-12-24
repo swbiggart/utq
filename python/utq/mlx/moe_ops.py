@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ..pack import valid_bpw_codebook
 from ._state import (
     DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT,
     DEFAULT_PREFILL_THRESHOLD,
@@ -15,7 +14,7 @@ from ._state import (
     _pkg,
 )
 from .kernels import _choose_moe_dec_sk_tg, _get_dummy_f32, _get_kernels, _get_lut_f16
-from .layout import _get_lm_kernels, _resolve_trellis_layout
+from .layout import _get_lm_kernels, _resolve_trellis_layout, _valid_mlx_bpw_codebook
 from .nax_moe import _can_use_nax_switch_glu_prefill, _run_nax_switch_glu_prefill
 
 
@@ -38,7 +37,7 @@ def _validate_moe_proj(
         raise ValueError(f"{label}: invalid trellis last dim {nwords} (must be 4 * bpw_x2)")
     rate_x2 = nwords // 4
     cid = int(codebook_id)
-    if not valid_bpw_codebook(rate_x2, cid):
+    if not _valid_mlx_bpw_codebook(rate_x2, cid):
         raise ValueError(f"{label}: invalid (bpw_x2={rate_x2}, codebook_id={cid}) pair")
 
     pad_n = n_rt * 32
@@ -139,24 +138,17 @@ def utq_mlx_switch_glu(
     prefill_threshold: int | None = None,
     min_slots_per_expert: float = DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT,
     exact_fp32: bool | None = None,
+    exact_rows: bool = False,
     strict_bounds: bool = False,
     layout: str | None = None,
     _params_cache: _ParamsCache | None = None,
     _validated_geom: tuple[Any, ...] | None = None,
 ) -> Any:
-    """Execute a 4D `utq.v1` MoE SwitchGLU (`gate`, `up`, `act`, `down`) natively on Metal GPU.
-
-    Supports all four `utq_v1.h` activations (`act_mode` 0=SwiGLU, 1=clamped SwiGLU, 2=GPT-OSS,
-    3=SiTU) plus custom `activation` fallback, dispatching fused Split-K decode vs grouped
-    prefill without BF16 weight materialization or inactive-expert reads.
-    """
+    """Execute a 4D `utq.v1` MoE SwitchGLU (`gate`, `up`, `act`, `down`) natively on Metal GPU."""
     mx, _ = _pkg()._require_mlx()
     if _validated_geom is not None:
         (
-            num_experts,
-            orig_h_in,
-            orig_i,
-            orig_h_out,
+            num_experts, orig_h_in, orig_i, orig_h_out,
             gn_rt, gr, gcid, gpad_n, gpad_k, gsu_pe,
             un_rt, ur, ucid, upad_n, upad_k, usu_pe,
             dn_rt, dr, dcid, dpad_n, dpad_k, dsu_pe,
@@ -259,6 +251,7 @@ def utq_mlx_switch_glu(
     )
     use_prefill = (
         (not eff_exact)
+        and (not exact_rows)
         and (out_dtype != mx.float32)
         and (m_tot >= eff_prefill_thr)
         and (slots >= max(1.0, float(min_slots_per_expert)) * num_experts)
@@ -318,89 +311,73 @@ def utq_mlx_switch_glu(
             output_dtypes=[mid_dtype],
         )[0]
 
-    # Path 1: Fast Fused MoE Decode (or Exact FP32 for any M)
+    # Path 1: Fast Fused MoE Decode (or Exact FP32 / exact-rows singleton Split-K for any M)
     if not use_prefill:
+        sk_slots = top_k if exact_rows else slots
         if can_fuse_gu:
             sk_gu = _choose_moe_dec_sk_tg(
-                mx, gn_rt, slots, gpad_k // 128, gr, fused_gu=True, exact_fp32=(acc_half == 0)
+                mx, gn_rt, sk_slots, gpad_k // 128, gr, fused_gu=True, exact_fp32=(acc_half == 0)
             )
-            p_gu = pcache.get_or_make(
-                mx,
-                ("mgu", gn_rt, orig_i, gpad_n, gpad_k, orig_h_in, top_k, slots, gsu_pe, num_experts, mode, lim_u32, lbeta_u32),
-                [gn_rt, orig_i, gpad_n, gpad_k, orig_h_in, top_k, slots, gsu_pe, num_experts, mode, lim_u32, lbeta_u32],
-            )
+            gu_vals = [
+                gn_rt, orig_i, gpad_n, gpad_k, orig_h_in, top_k, slots, gsu_pe, num_experts, mode, lim_u32, lbeta_u32,
+            ]
+            p_gu = pcache.get_or_make(mx, ("mgu", *gu_vals), gu_vals)
             h_act = gk["moe_dec_gu_act"](
-                inputs=[x2d, eids_u32, gate_s_u, gate_trellis, gate_s_row, up_trellis, up_s_row, bg_f32, bu_f32, lut_g, p_gu],
-                template=[
-                    ("CB_ID", gcid),
-                    ("RATE_X2", gr),
-                    ("SK_TG", sk_gu),
-                    ("ACC_HALF", acc_half),
-                    ("HAS_BIAS", has_gu_bias),
-                    ("InT", out_dtype),
-                    ("OutT", mid_dtype),
+                inputs=[
+                    x2d, eids_u32, gate_s_u, gate_trellis, gate_s_row,
+                    up_trellis, up_s_row, bg_f32, bu_f32, lut_g, p_gu,
                 ],
-                grid=(gn_rt * sk_gu * 32, slots, 1),
-                threadgroup=(sk_gu * 32, 1, 1),
-                output_shapes=[(slots, orig_i)],
-                output_dtypes=[mid_dtype],
+                template=[
+                    ("CB_ID", gcid), ("RATE_X2", gr), ("SK_TG", sk_gu), ("ACC_HALF", acc_half),
+                    ("HAS_BIAS", has_gu_bias), ("InT", out_dtype), ("OutT", mid_dtype),
+                ],
+                grid=(gn_rt * sk_gu * 32, slots, 1), threadgroup=(sk_gu * 32, 1, 1),
+                output_shapes=[(slots, orig_i)], output_dtypes=[mid_dtype],
             )[0]
         else:
             sk_g = _choose_moe_dec_sk_tg(
-                mx, gn_rt, slots, gpad_k // 128, gr, fused_gu=False, exact_fp32=(acc_half == 0)
+                mx, gn_rt, sk_slots, gpad_k // 128, gr, fused_gu=False, exact_fp32=(acc_half == 0)
             )
             p_g = pcache.get_or_make(
                 mx,
                 ("mdp_g", gn_rt, orig_i, gpad_n, gpad_k, orig_h_in, top_k, slots, gsu_pe, num_experts),
                 [gn_rt, orig_i, gpad_n, gpad_k, orig_h_in, top_k, slots, gsu_pe, num_experts],
             )
+            gb_in = bg_f32 if gate_bias is not None else dummy_f32
             g_out = gk["moe_dec_proj"](
-                inputs=[x2d, eids_u32, gate_s_u, gate_trellis, gate_s_row, bg_f32 if gate_bias is not None else dummy_f32, lut_g, p_g],
+                inputs=[x2d, eids_u32, gate_s_u, gate_trellis, gate_s_row, gb_in, lut_g, p_g],
                 template=[
-                    ("CB_ID", gcid),
-                    ("RATE_X2", gr),
-                    ("SK_TG", sk_g),
-                    ("ACC_HALF", acc_half),
-                    ("X_PER_SLOT", 0),
-                    ("HAS_BIAS", int(gate_bias is not None)),
-                    ("InT", out_dtype),
-                    ("OutT", mid_dtype),
+                    ("CB_ID", gcid), ("RATE_X2", gr), ("SK_TG", sk_g), ("ACC_HALF", acc_half),
+                    ("X_PER_SLOT", 0), ("HAS_BIAS", int(gate_bias is not None)),
+                    ("InT", out_dtype), ("OutT", mid_dtype),
                 ],
-                grid=(gn_rt * sk_g * 32, slots, 1),
-                threadgroup=(sk_g * 32, 1, 1),
-                output_shapes=[(slots, orig_i)],
-                output_dtypes=[mid_dtype],
+                grid=(gn_rt * sk_g * 32, slots, 1), threadgroup=(sk_g * 32, 1, 1),
+                output_shapes=[(slots, orig_i)], output_dtypes=[mid_dtype],
             )[0]
 
             sk_u = _choose_moe_dec_sk_tg(
-                mx, un_rt, slots, upad_k // 128, ur, fused_gu=False, exact_fp32=(acc_half == 0)
+                mx, un_rt, sk_slots, upad_k // 128, ur, fused_gu=False, exact_fp32=(acc_half == 0)
             )
             p_u = pcache.get_or_make(
                 mx,
                 ("mdp_u", un_rt, orig_i, upad_n, upad_k, orig_h_in, top_k, slots, usu_pe, num_experts),
                 [un_rt, orig_i, upad_n, upad_k, orig_h_in, top_k, slots, usu_pe, num_experts],
             )
+            ub_in = bu_f32 if up_bias is not None else dummy_f32
             u_out = uk["moe_dec_proj"](
-                inputs=[x2d, eids_u32, up_s_u, up_trellis, up_s_row, bu_f32 if up_bias is not None else dummy_f32, lut_u, p_u],
+                inputs=[x2d, eids_u32, up_s_u, up_trellis, up_s_row, ub_in, lut_u, p_u],
                 template=[
-                    ("CB_ID", ucid),
-                    ("RATE_X2", ur),
-                    ("SK_TG", sk_u),
-                    ("ACC_HALF", acc_half),
-                    ("X_PER_SLOT", 0),
-                    ("HAS_BIAS", int(up_bias is not None)),
-                    ("InT", out_dtype),
-                    ("OutT", mid_dtype),
+                    ("CB_ID", ucid), ("RATE_X2", ur), ("SK_TG", sk_u), ("ACC_HALF", acc_half),
+                    ("X_PER_SLOT", 0), ("HAS_BIAS", int(up_bias is not None)),
+                    ("InT", out_dtype), ("OutT", mid_dtype),
                 ],
-                grid=(un_rt * sk_u * 32, slots, 1),
-                threadgroup=(sk_u * 32, 1, 1),
-                output_shapes=[(slots, orig_i)],
-                output_dtypes=[mid_dtype],
+                grid=(un_rt * sk_u * 32, slots, 1), threadgroup=(sk_u * 32, 1, 1),
+                output_shapes=[(slots, orig_i)], output_dtypes=[mid_dtype],
             )[0]
             h_act = _run_act(g_out, u_out)
 
         sk_d = _choose_moe_dec_sk_tg(
-            mx, dn_rt, slots, dpad_k // 128, dr, fused_gu=False, exact_fp32=(acc_half == 0)
+            mx, dn_rt, sk_slots, dpad_k // 128, dr, fused_gu=False, exact_fp32=(acc_half == 0)
         )
         p_d = pcache.get_or_make(
             mx,

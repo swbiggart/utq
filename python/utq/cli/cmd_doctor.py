@@ -588,4 +588,6 @@ def register_doctor_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--mac-ram-gib", type=float, default=None, help="Shortcut for --platform macos --ram-gib N")
     p.add_argument("--lm-only", action="store_true", help="Size for --language-model-only (skips vision encoder)")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    from .._cli_util import add_global_flags
+    add_global_flags(p)
     p.set_defaults(func=_cmd_doctor)

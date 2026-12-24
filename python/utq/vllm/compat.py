@@ -8,9 +8,90 @@ import pathlib
 from dataclasses import dataclass, field
 from typing import Any
 
-from .._core.model_specs import is_visual_key
+from .._core.model_specs import config_has_ple_layers, is_visual_key
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR
 from .._core.paths import assert_contained_file
+
+
+def _vllm_config_has_ple_layers(hf_config: Any, cfg_dir: pathlib.Path | None) -> bool:
+    """Return True when `config.json` or a vLLM `hf_config` declares PLE N-gram layers."""
+    if cfg_dir is not None:
+        cfg_p = cfg_dir / "config.json"
+        if cfg_p.is_file():
+            try:
+                if config_has_ple_layers(json.loads(cfg_p.read_text(encoding="utf-8"))):
+                    return True
+            except Exception:
+                pass
+    if hf_config is not None:
+        if hasattr(hf_config, "to_dict"):
+            try:
+                if config_has_ple_layers(hf_config.to_dict()):
+                    return True
+            except Exception:
+                pass
+        for sub in (hf_config, getattr(hf_config, "text_config", None)):
+            if sub is None:
+                continue
+            ple_ids = getattr(sub, "ple_layer_ids", None)
+            if isinstance(ple_ids, (list, tuple)) and len(ple_ids) > 0:
+                return True
+            if getattr(sub, "ple_storage", None):
+                return True
+    return False
+
+
+def _resolve_target_embed_dtype_impl() -> Any:
+    """Return target vLLM model dtype for materialized embeddings (defaults to `torch.bfloat16`)."""
+    import torch
+
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vcfg = get_current_vllm_config_or_none()
+        if vcfg is not None and getattr(vcfg.model_config, "dtype", None) is not None:
+            return vcfg.model_config.dtype
+    except Exception:
+        pass
+    return torch.bfloat16
+
+
+def _record_utq_layer_loaded_impl(qcfg: Any, sub_specs: list[tuple[str, dict[str, Any]]]) -> None:
+    """Record loaded UTQ layer specs and verify checkpoint completeness once all expected layers load."""
+    state = qcfg._state()
+    newly_loaded = False
+    for ckpt_pfx, _ in sub_specs:
+        if ckpt_pfx not in state.loaded_utq_prefixes:
+            state.loaded_utq_prefixes.add(ckpt_pfx)
+            newly_loaded = True
+    if newly_loaded:
+        state.loaded_utq_layers += 1
+    if state.loaded_utq_layers >= state.expected_utq_layers and not state.completeness_verified:
+        expected_utq = {
+            pfx
+            for pfx, info in qcfg.tensors.items()
+            if str(info.get("kind")) in ("dense", "moe") and not is_visual_key(pfx)
+        } | state.native_embeddings
+        missing_utq = sorted(expected_utq - state.loaded_utq_prefixes)
+        if missing_utq:
+            raise ValueError(
+                f"UTQ completeness check failed: {len(missing_utq)} UTQ tensor(s) in utq_config.json "
+                f"were never loaded into vLLM (first 8: {missing_utq[:8]})"
+            )
+        is_dummy_load = False
+        try:
+            from vllm.config import get_current_vllm_config_or_none
+
+            vcfg = get_current_vllm_config_or_none()
+            is_dummy_load = vcfg is not None and getattr(vcfg.load_config, "load_format", None) == "dummy"
+        except Exception:
+            pass
+        if not state.stream_completed and not is_dummy_load:
+            raise ValueError(
+                "UTQ completeness check failed: checkpoint weight stream did not run before "
+                "process_weights_after_loading(); passthrough weights may be uninitialized."
+            )
+        state.completeness_verified = True
 
 
 def _select_experts_compat(

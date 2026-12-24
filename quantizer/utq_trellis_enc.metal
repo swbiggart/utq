@@ -8,12 +8,13 @@
 // See utq/NOTICE.
 //
 // utq.v1 — Native Apple Silicon Metal 3.2+ L=16 Right-Shift WVA + Block-8 LDLQ Encoder
-//   - All 15 valid (cb_id, rate_x2) pairs:
-//       * cb=0 (gauss128_i8,  HALF=64,  SHIFT=25): rate_x2 in {3, 4, 5, 6, 7} (1.5..3.5 bpw)
+//   - All 16 valid (cb_id, rate_x2) pairs:
+//       * cb=0 (gauss128_i8,  HALF=64,  SHIFT=25): rate_x2 in {2, 3, 4, 5, 6, 7} (1.0..3.5 bpw)
 //       * cb=1 (gauss512_i8,  HALF=256, SHIFT=23): rate_x2 in {8, 9, 10, 11, 12} (4.0..6.0 bpw)
 //       * cb=2 (gauss1024_i8, HALF=512, SHIFT=22): rate_x2 in {8, 9, 10, 11, 12} (4.0..6.0 bpw)
-//   - Bit-exact fused 2-step Viterbi across ALL 15 modes:
-//       * Register-fused 2-step (`uchar` bp) for rate_x2 in {3, 4, 5, 6, 7} (1.5..3.5 bpw)
+//   - Bit-exact fused 2-step Viterbi across ALL 16 modes:
+//       * Register-fused 2-step (`uchar` bp) for rate_x2 in {2, 3, 4, 5, 6, 7} (1.0..3.5 bpw)
+//         (rate_x2 == 2 packs two 2-bit drop_pairs per byte at index hi -> <= 2 MiB/slot)
 //       * Bank-conflict-free XOR-swizzled threadgroup-fused 2-step (`ushort` bp) for
 //         rate_x2 in {8, 9, 10, 11, 12} (4.0..6.0 bpw) — halves device cost traffic and
 //         device barriers while preserving 100% bit-identical fma + strict `<` tie-breaking.
@@ -123,7 +124,7 @@ template <uint RATE_X2>
 inline void lane_states_ring(threadgroup const uint* tw_ring, uint lane, thread uint (&s)[8]) {
     constexpr uint k_even   = RATE_X2 >> 1;
     constexpr uint k_odd    = (RATE_X2 + 1u) >> 1;
-    constexpr bool TWO_WORD = (RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+    constexpr bool TWO_WORD = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
     const uint b0   = 16u + 4u * lane * RATE_X2 + k_even;
     const uint widx = b0 >> 5;
     const uint off  = b0 & 31u;
@@ -211,10 +212,11 @@ struct ViterbiStepNoBpImpl<CB_ID, K_BITS, false> {
 };
 
 // ============================================================================
-// Register-Fused 2-Step Right-Shift Viterbi (RATE_X2 in {3, 4, 5, 6, 7})
-//   K0 = k_even in {1..3}, K1 = k_odd in {2..4}, K_PAIR = K0 + K1 in {3..7}
+// Register-Fused 2-Step Right-Shift Viterbi (RATE_X2 in {2, 3, 4, 5, 6, 7})
+//   K0 = k_even in {1..3}, K1 = k_odd in {1..4}, K_PAIR = K0 + K1 in {2..7}
 //   M_PAIR = 65536 >> K_PAIR >= 512 (100% thread utilization up to tg_size=512)
-//   drop_pair = (best_do << K0) | best_de fits in 1 uchar (3..7 bits)
+//   drop_pair = (best_do << K0) | best_de fits in 1 uchar (2..7 bits; K_PAIR==2
+//   packs both b_e in {0, 1} 2-bit drop_pairs into 1 byte at bp_pair_row[hi])
 // ============================================================================
 template <uint K0, uint B1, bool WRITE_BP>
 struct ViterbiPairLoadMid;
@@ -314,6 +316,7 @@ inline void viterbi_pair_reg_dev(
         float c_mid[B1];
         const ulong de_packed = ViterbiPairLoadMid<K0, B1, WRITE_BP>::run(cur4, vbase, c_mid);
 
+        uchar packed_dp = 0u;
         #pragma unroll 2
         for (uint b_e = 0u; b_e < B0; ++b_e) {
             const uint s1_base = (b_e << (16u - K0)) | (hi << K1);
@@ -331,7 +334,16 @@ inline void viterbi_pair_reg_dev(
             const uint lo1 = (b_e << (16u - K_PAIR)) | hi;
             if (WRITE_BP) {
                 const uint best_de = uint((de_packed >> (best_do * K0)) & ulong(B0 - 1u));
-                bp_pair_row[lo1] = uchar((best_do << K0) | best_de);
+                const uchar dp = uchar((best_do << K0) | best_de);
+                if (K_PAIR == 2u) {
+                    if (b_e == 0u) {
+                        packed_dp = dp;
+                    } else {
+                        bp_pair_row[hi] = uchar(packed_dp | (dp << 2u));
+                    }
+                } else {
+                    bp_pair_row[lo1] = dp;
+                }
             }
             #pragma unroll 4
             for (uint b_o = 0u; b_o < B1; ++b_o) {
@@ -439,7 +451,7 @@ inline void viterbi_pair_tg_dev(
 
 // ============================================================================
 // Viterbi Sweep & Backtrack Dispatch
-//   - RATE_X2 in {3..7}: register-fused 2-step (`uchar` bp)
+//   - RATE_X2 in {2..7}: register-fused 2-step (`uchar` bp)
 //   - RATE_X2 in {8..12}: threadgroup-fused 2-step (`ushort` bp)
 // ============================================================================
 template <uint CB_ID, uint RATE_X2, bool WRITE_BP, bool REG_FUSED = (RATE_X2 <= 7u)>
@@ -463,7 +475,7 @@ struct ViterbiSweepImpl<CB_ID, RATE_X2, WRITE_BP, true> {
     ) {
         constexpr uint  k_even      = RATE_X2 >> 1;
         constexpr uint  k_odd       = (RATE_X2 + 1u) >> 1;
-        constexpr ulong PAIR_STRIDE = ulong(UTQ_TRELLIS_S >> k_odd);
+        constexpr ulong PAIR_STRIDE = (RATE_X2 == 2u) ? ulong(UTQ_TRELLIS_S >> 2u) : ulong(UTQ_TRELLIS_S >> k_odd);
 
         device float* cur  = cost_a;
         device float* next = cost_b;
@@ -559,7 +571,7 @@ struct BacktrackImpl<RATE_X2, true> {
         constexpr uint  lo1_mask    = (1u << lo1_shift) - 1u;
         constexpr uint  hi_shift    = 16u - RATE_X2;
         constexpr uint  hi_mask     = (1u << hi_shift) - 1u;
-        constexpr ulong pair_stride = ulong(UTQ_TRELLIS_S >> k_odd);
+        constexpr ulong pair_stride = (RATE_X2 == 2u) ? ulong(UTQ_TRELLIS_S >> 2u) : ulong(UTQ_TRELLIS_S >> k_odd);
 
         uint s = uint(end_state);
         for (int p = int(UTQ_TILE_ELEMS / 2u) - 1; p >= 0; --p) {
@@ -567,7 +579,9 @@ struct BacktrackImpl<RATE_X2, true> {
             const uint lo1       = s & lo1_mask;
             const uint b_e       = lo1 >> hi_shift;
             const uint hi        = lo1 & hi_mask;
-            const uint drop_pair = uint(bp_slot[ulong(p) * pair_stride + ulong(lo1)]);
+            const uint drop_pair = (RATE_X2 == 2u)
+                ? ((uint(bp_slot[ulong(p) * pair_stride + ulong(hi)]) >> (b_e << 1u)) & 3u)
+                : uint(bp_slot[ulong(p) * pair_stride + ulong(lo1)]);
             s_branches[2 * p + 1] = uchar(b_o);
             s_branches[2 * p]     = uchar(b_e);
             s = (hi << RATE_X2) | drop_pair;
@@ -790,6 +804,7 @@ inline void utq_viterbi_colblock_impl(
         if (tid == 0u) {
             s_tw_ring[0]          = s_tw_ring[nwords];
             s_tw_ring[nwords + 1u] = 0u;
+            s_tw_ring[nwords + 2u] = 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -925,7 +940,7 @@ kernel void utq_enc_pack_su_f32(
 }
 
 // ============================================================================
-// Concrete Kernel Entrypoints for ALL 15 Valid (codebook_id, rate_x2) Pairs
+// Concrete Kernel Entrypoints for ALL 16 Valid (codebook_id, rate_x2) Pairs
 // ============================================================================
 #define UTQ_ENC_VITERBI_KERNEL_REG(CB_ID, RATE_X2, HALF_SZ)                                       \
 kernel void utq_enc_viterbi_cb##CB_ID##_r##RATE_X2(                                               \
@@ -997,7 +1012,8 @@ kernel void utq_enc_viterbi_cb##CB_ID##_r##RATE_X2(                             
         slot, tid, tg_size, simd_lane, simd_id, n_simds);                                         \
 }
 
-// cb=0 (gauss128_i8): 1.5..3.5 bpw (5 modes — register-fused 2-step)
+// cb=0 (gauss128_i8): 1.0..3.5 bpw (6 modes — register-fused 2-step)
+UTQ_ENC_VITERBI_KERNEL_REG(0, 2, 64)
 UTQ_ENC_VITERBI_KERNEL_REG(0, 3, 64)
 UTQ_ENC_VITERBI_KERNEL_REG(0, 4, 64)
 UTQ_ENC_VITERBI_KERNEL_REG(0, 5, 64)

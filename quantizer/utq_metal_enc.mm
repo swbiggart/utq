@@ -23,7 +23,7 @@
 namespace {
 
 static constexpr size_t UTQ_TRELLIS_S     = 65536u;
-static constexpr size_t UTQ_BP_SLOT_BYTES = 2u * 1024u * 1024u; // 2 MiB max per slot across all 15 modes
+static constexpr size_t UTQ_BP_SLOT_BYTES = 2u * 1024u * 1024u; // 2 MiB max per slot across all 16 modes
 
 struct UtqEncViterbiParams {
     uint32_t E;
@@ -113,7 +113,7 @@ static bool has_suffix(const char* str, const char* suffix) {
 }
 
 static bool valid_rate_cb_pair(int cb_id, int rate_x2) {
-    if (rate_x2 < 3 || rate_x2 > 12 || cb_id < 0 || cb_id > 2) return false;
+    if (rate_x2 < 2 || rate_x2 > 12 || cb_id < 0 || cb_id > 2) return false;
     return (rate_x2 <= 7) ? (cb_id == 0) : (cb_id == 1 || cb_id == 2);
 }
 

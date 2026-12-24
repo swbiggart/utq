@@ -8,32 +8,39 @@ tokenizer pipelines while delegating overlay verification and containment to
 from __future__ import annotations
 
 import gc
-import importlib.util
 import json
 import pathlib
 from typing import Any
 
-from .._core.model_specs import is_mtp_key, is_visual_key
-from .._core.overlay import OVERLAY_BUNDLED_SUBDIR, POLICY_MLX, OverlayBase, open_overlay_base
+from .._core.model_specs import config_has_ple_layers, is_visual_key
+from .._core.overlay import POLICY_MLX, OverlayBase, open_overlay_base
 from .._core.paths import read_safetensors_header, require_safe_rel_path
 from ..pack import verify_utq_dir
+from ._loader_helpers import (
+    _bind_tied_lm_head,
+    _load_model_skeleton,
+    _load_sanitized_passthrough,
+    _load_tokenizer_or_processor,
+    _validate_and_load_passthrough,
+)
 from ._state import _pkg
+from .deepseek_v41 import (
+    _get_utq_mlx_f32_head_cls,
+    bind_ds41_grouped_woa,
+    is_ds41_mtp_prefix,
+    parse_woa_group_prefix,
+)
 from .embedding import _get_utq_mlx_embedding_cls
 from .kernels import _configure_ultra_mlx_cmd_batch, _install_ultra_qwen4_decode_stride
 from .layout import _get_default_mlx_layout, transcode_to_lane_major
 from .linear import _get_utq_mlx_linear_cls
 from .moe import _get_utq_mlx_switch_glu_cls
 from .per_expert import _bind_completed_moe_triplet, _bind_per_expert_moe_triplet
-from .aux_bind import bind_mlx_aux_passthrough
-from .ple_fp8 import prepare_mlx_ple_offload
 from .siblings import _wire_sibling_groups
 from .skeleton import (
-    _apply_mlx_base_quantization,
     _get_mlx_submodule,
     _group_moe_triplets,
     _infer_model_dtype,
-    _is_sanitized_key_superseded,
-    _load_overlay_base_tensors,
     _resolve_mlx_moe_module_path,
     _resolve_mlx_module_path,
     _resolve_model_dir,
@@ -41,56 +48,17 @@ from .skeleton import (
 )
 from .vlm import (
     finalize_mlx_vlm_after_eval,
-    load_mlx_vlm_processor,
     load_mlx_vlm_skeleton,
     read_mlx_raw_config,
-    sanitize_mlx_vlm_weights,
     should_use_mlx_vlm,
 )
-
-_OVERLAY_SUBDIRS = (OVERLAY_BUNDLED_SUBDIR,)
-
-
-def _load_model_skeleton(
-    mdir: pathlib.Path,
-    base_path: pathlib.Path | None,
-    model_config: dict[str, Any] | None,
-    trust_remote_code: bool,
-    *,
-    config: dict[str, Any] | None = None,
-) -> tuple[Any, dict[str, Any]]:
-    from mlx_lm.utils import _get_classes
-
-    cfg = dict(config) if config is not None else read_mlx_raw_config(mdir, base_path, model_config)
-    if (model_file := cfg.get("model_file")) is not None:
-        if not trust_remote_code:
-            raise ValueError(
-                f"The model at {mdir} requires executing custom module {model_file!r}; "
-                "pass trust_remote_code=True to allow."
-            )
-        if base_path is not None and (base_path / str(model_file)).is_file():
-            mf_path = require_safe_rel_path(
-                base_path, str(model_file), "base model_file", allowed_snapshot_subdirs=_OVERLAY_SUBDIRS
-            )
-        else:
-            mf_path = require_safe_rel_path(mdir, str(model_file), "utq model_file")
-        spec = importlib.util.spec_from_file_location("custom_model", mf_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load custom model_file {mf_path}")
-        arch = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(arch)
-        model_class, model_args_class = arch.Model, arch.ModelArgs
-    else:
-        model_class, model_args_class = _get_classes(cfg)
-
-    model_args = model_args_class.from_dict(cfg)
-    return model_class(model_args), cfg
 
 
 def load_mlx_model(
     repo_or_dir: str | pathlib.Path,
     *,
     base_dir: str | pathlib.Path | None = None,
+    engram_dir: str | pathlib.Path | None = None,
     allow_unverified_base: bool = False,
     revision: str | None = None,
     tokenizer_config: dict[str, Any] | None = None,
@@ -107,7 +75,6 @@ def load_mlx_model(
     _configure_ultra_mlx_cmd_batch()
     pkg = _pkg()
     mx, nn = pkg._require_mlx()
-    from mlx.utils import tree_flatten
 
     mdir = _resolve_model_dir(repo_or_dir, revision=revision)
     ver = verify_utq_dir(mdir, strict_utq=True, strict_align=False)
@@ -161,9 +128,15 @@ def load_mlx_model(
     object.__setattr__(model, "_utq_mlx_backend", "mlx_vlm" if use_vlm else "mlx_lm")
     out_dtype = dtype if dtype is not None else _infer_model_dtype(config, mx)
 
+    lm_obj = getattr(model, "language_model", None)
+    is_ds41 = str(config.get("model_type") or "") in ("deepseek_v41", "deepseek_v4")
+    ds41_n_layers = len(getattr(lm_obj, "layers", ())) or int(config.get("num_hidden_layers") or 40)
+    has_mtp = hasattr(lm_obj, "mtp") if lm_obj is not None else False
     moe_parent_to_modpath: dict[str, str] = {}
     for parent_pfx in sorted(moe_groups):
-        if is_visual_key(parent_pfx):
+        if is_visual_key(parent_pfx) or (
+            is_ds41 and not has_mtp and is_ds41_mtp_prefix(parent_pfx, n_layers=ds41_n_layers)
+        ):
             continue
         mod_path = _resolve_mlx_moe_module_path(model, parent_pfx)
         if mod_path is None:
@@ -175,119 +148,38 @@ def load_mlx_model(
 
     utq_owned_modpaths: set[str] = set()
     for mp in moe_parent_to_modpath.values():
-        utq_owned_modpaths.add(mp)
-        utq_owned_modpaths.add(f"{mp}.gate_proj")
-        utq_owned_modpaths.add(f"{mp}.up_proj")
-        utq_owned_modpaths.add(f"{mp}.down_proj")
+        utq_owned_modpaths.update((mp, f"{mp}.gate_proj", f"{mp}.up_proj", f"{mp}.down_proj"))
     for pfx, tinfo in tensors_cfg.items():
         if str(tinfo.get("kind")) == "moe" or is_visual_key(pfx):
             continue
-        mp = _resolve_mlx_module_path(model, pfx)
+        if is_ds41 and not has_mtp and is_ds41_mtp_prefix(pfx, n_layers=ds41_n_layers):
+            continue
+        woa_g = parse_woa_group_prefix(pfx, n_layers=ds41_n_layers) if is_ds41 else None
+        mp = _resolve_mlx_module_path(model, woa_g[0] if woa_g is not None else pfx)
         if mp is not None:
             utq_owned_modpaths.add(mp)
 
-    # 1. Load & sanitize all non-UTQ / passthrough tensors (binding FP8 / NF4 PLE before mx.load/sanitize)
-    passthrough_shards: list[str] = list(utq_cfg.get("passthrough_shards") or [])
-    if not passthrough_shards and base_path is None:
-        utq_shard_set = {str(t["shard"]) for t in tensors_cfg.values()}
-        passthrough_shards = sorted({str(s) for s in weight_map.values() if str(s) not in utq_shard_set})
-
-    pt_shard_paths = [require_safe_rel_path(mdir, ps, "utq passthrough shard") for ps in passthrough_shards]
-    for ps_path in pt_shard_paths:
-        if not ps_path.is_file():
-            raise FileNotFoundError(f"Missing passthrough shard: {ps_path}")
-
-    fp8_ple_skip_files: set[pathlib.Path] = set()
-    fp8_ple_skip_keys: set[str] = set()
-    utq_req_feats = set(utq_cfg.get("required_features") or ())
-    has_aux_feats = bool(utq_req_feats & {"int8_gs64", "nf4_ple_gs64", "nf4_mtp_gs64"})
-    if overlay is not None and has_aux_feats:
-        raise ValueError("Auxiliary passthrough features (int8_gs64/nf4_ple_gs64/nf4_mtp_gs64) require packaging_mode='complete'")
-    cand_ple_paths = (list(overlay.shards) if overlay is not None else []) + pt_shard_paths
-    if cand_ple_paths:
-        from ..pack.ple_fp8 import is_ple_ngram_tensor_key
-
-        utq_shards_sz = sum(
-            (mdir / str(sn)).stat().st_size for sn in {str(t["shard"]) for t in tensors_cfg.values()}
-            if (mdir / str(sn)).is_file()
-        )
-        mtp_set = set(utq_cfg.get("nf4_mtp_gs64_tensors") or ())
-        non_ple_pt_sz = 0
-        mtp_expand_sz = 0
-        for sp in pt_shard_paths:
-            if not sp.is_file():
-                continue
-            hdr, _, _ = read_safetensors_header(sp)
-            for k, tinfo in hdr.items():
-                if k == "__metadata__" or not isinstance(tinfo, dict) or is_ple_ngram_tensor_key(k):
-                    continue
-                offs = tinfo.get("data_offsets") or [0, 0]
-                span = max(0, int(offs[1]) - int(offs[0]))
-                non_ple_pt_sz += span
-                if k in mtp_set:
-                    # Packed NF4 (0.5 B/elem) expands to 2 B/elem (BF16/F16) or 4 B/elem (F32)
-                    mtp_expand_sz += span * (8 if out_dtype == mx.float32 else 4)
-        rem_budget_bytes = utq_shards_sz + non_ple_pt_sz + mtp_expand_sz
-        fp8_ple_skip_files, fp8_ple_skip_keys = prepare_mlx_ple_offload(
-            model, cand_ple_paths, out_dtype=out_dtype,
-            extra_required_bytes=rem_budget_bytes, allow_nf4=(overlay is None),
-        )
-
-    raw_passthrough: dict[str, Any] = {}
-    if overlay is not None:
-        raw_passthrough.update(
-            _load_overlay_base_tensors(
-                mx,
-                overlay,
-                set(tensors_cfg.keys()),
-                set(moe_groups.keys()),
-                utq_owned_modpaths,
-                skip_files=fp8_ple_skip_files,
-                skip_keys=fp8_ple_skip_keys,
-            )
-        )
-
-    for ps_path in pt_shard_paths:
-        if ps_path in fp8_ple_skip_files:
-            continue
-        loaded_pt = mx.load(str(ps_path))
-        if fp8_ple_skip_keys:
-            for k, v in loaded_pt.items():
-                if k not in fp8_ple_skip_keys:
-                    raw_passthrough[k] = v
-        else:
-            raw_passthrough.update(loaded_pt)
-
-    # Additive `int8_gs64` linears bind directly; `nf4_mtp_gs64` dequantizes only for MTP-owning skeletons.
-    aux_param_keys = bind_mlx_aux_passthrough(model, raw_passthrough, utq_cfg, out_dtype) if overlay is None else set()
-    i8_dt, u8_dt = getattr(mx, "int8", None), getattr(mx, "uint8", None)
-    for k, v in raw_passthrough.items():
-        if i8_dt is not None and v.dtype == i8_dt:
-            raise ValueError(f"Undeclared int8 passthrough tensor {k!r} not listed in int8_gs64_tensors")
-        if u8_dt is not None and v.dtype == u8_dt and (".ple.ple_embedding.ngram_embedding." in k or k.startswith("mtp.")):
-            raise ValueError(f"Undeclared uint8 auxiliary passthrough tensor {k!r}")
-    if use_vlm:
-        sanitized_passthrough = sanitize_mlx_vlm_weights(model, vlm_model_class, vlm_model_config, raw_passthrough)
-    else:
-        if (
-            str(config.get("model_type") or "") == "qwen3_vl_moe"
-            and any(mp == "lm_head" or mp.endswith(".lm_head") for mp in utq_owned_modpaths)
-            and "lm_head.weight" not in raw_passthrough
-        ):
-            raw_passthrough["lm_head.weight"] = mx.zeros((1,), dtype=out_dtype)
-        sanitized_passthrough = (
-            dict(model.sanitize(raw_passthrough)) if hasattr(model, "sanitize") else dict(raw_passthrough)
-        )
-    raw_passthrough.clear()
-
-    # Run superseded-key filtering defensively in BOTH complete and overlay modes
-    sanitized_passthrough = {
-        k: v for k, v in sanitized_passthrough.items() if not _is_sanitized_key_superseded(k, utq_owned_modpaths)
-    }
-    if base_path is not None:
-        model, sanitized_passthrough = _apply_mlx_base_quantization(
-            model, config, sanitized_passthrough, utq_owned_modpaths
-        )
+    # 1. Load & sanitize all non-UTQ / passthrough tensors (binding FP8 / NF4 PLE & Engram before mx.load/sanitize)
+    model, sanitized_passthrough, aux_param_keys = _load_sanitized_passthrough(
+        mx,
+        model,
+        mdir=mdir,
+        utq_cfg=utq_cfg,
+        weight_map=weight_map,
+        tensors_cfg=tensors_cfg,
+        moe_groups=moe_groups,
+        utq_owned_modpaths=utq_owned_modpaths,
+        overlay=overlay,
+        base_path=base_path,
+        config=config,
+        raw_cfg=raw_cfg,
+        use_vlm=use_vlm,
+        vlm_model_class=vlm_model_class,
+        vlm_model_config=vlm_model_config,
+        out_dtype=out_dtype,
+        is_ds41=is_ds41,
+        engram_dir=engram_dir,
+    )
 
     # 2. Group UTQ tensors by shard so each shard is opened once and freed promptly
     by_shard: dict[str, list[tuple[str, dict[str, Any]]]] = {}
@@ -300,6 +192,7 @@ def load_mlx_model(
     loaded_param_keys: set[str] = set(aux_param_keys)
     tied_embed_state: dict[str, Any] | None = None
     pending_moe: dict[str, dict[str, dict[str, Any]]] = {}
+    pending_woa: dict[str, dict[int, Any]] = {}
 
     for shard_name, entries in by_shard.items():
         shard_path = require_safe_rel_path(mdir, shard_name, "utq shard")
@@ -318,6 +211,7 @@ def load_mlx_model(
             cid = -1 if is_pe else int(tinfo["codebook_id"])
             orig_sh = tinfo.get("orig_shape") or shard_orig_shapes.get(pfx)
 
+            woa_g: tuple[str, int] | None = None
             if kind == "moe":
                 parent_pfx, role = moe_pfx_to_group[pfx]
                 if parent_pfx not in moe_parent_to_modpath:
@@ -325,7 +219,10 @@ def load_mlx_model(
             else:
                 if is_pe:
                     raise ValueError(f"{pfx}: per_expert_bpw is only supported for kind='moe'")
-                mod_path = _resolve_mlx_module_path(model, pfx)
+                if is_ds41 and not has_mtp and is_ds41_mtp_prefix(pfx, n_layers=ds41_n_layers):
+                    continue
+                woa_g = parse_woa_group_prefix(pfx, n_layers=ds41_n_layers) if (is_ds41 and kind == "dense") else None
+                mod_path = _resolve_mlx_module_path(model, woa_g[0] if woa_g is not None else pfx)
                 if mod_path is None:
                     if is_visual_key(pfx):
                         continue
@@ -400,6 +297,11 @@ def load_mlx_model(
 
             target_mod = _get_mlx_submodule(model, mod_path)
             if kind == "dense":
+                if woa_g is not None:
+                    lin = utq_linear_cls(tw, sr, su, codebook_id=cid, orig_shape=orig_sh, chunk_m=chunk_m)
+                    del tw
+                    pending_woa.setdefault(mod_path, {})[woa_g[1]] = lin
+                    continue
                 if not hasattr(target_mod, "weight"):
                     raise TypeError(f"Target module {mod_path!r} for UTQ dense tensor {pfx!r} has no .weight")
                 exp_shape = tuple(int(d) for d in target_mod.weight.shape)
@@ -409,9 +311,15 @@ def load_mlx_model(
                 got_shape = (lin.out_features, lin.in_features)
                 if got_shape != exp_shape:
                     raise ValueError(f"UTQ linear {pfx!r} ({mod_path}) shape {got_shape} != model skeleton {exp_shape}")
-                _set_mlx_submodule(model, mod_path, lin)
-                shard_linears.append((mod_path, lin))
-                loaded_param_keys.update((f"{mod_path}.trellis", f"{mod_path}.s_row", f"{mod_path}.s_u"))
+                if type(target_mod).__name__ == "ParallelHead":
+                    _set_mlx_submodule(model, mod_path, _get_utq_mlx_f32_head_cls()(lin))
+                    loaded_param_keys.update(
+                        (f"{mod_path}.proj.trellis", f"{mod_path}.proj.s_row", f"{mod_path}.proj.s_u")
+                    )
+                else:
+                    _set_mlx_submodule(model, mod_path, lin)
+                    shard_linears.append((mod_path, lin))
+                    loaded_param_keys.update((f"{mod_path}.trellis", f"{mod_path}.s_row", f"{mod_path}.s_u"))
                 mx.eval(lin.trellis, lin.s_row, lin.s_u)
                 if bias_t is not None:
                     loaded_param_keys.add(f"{mod_path}.bias")
@@ -423,14 +331,13 @@ def load_mlx_model(
                         "expected mlx.nn.Embedding"
                     )
                 exp_shape = tuple(int(d) for d in target_mod.weight.shape)
-                if materialize_embedding:
+                eff_mat_emb = bool(materialize_embedding) or config_has_ple_layers(raw_cfg)
+                if eff_mat_emb:
                     emb_w = pkg.dequantize_utq_mlx(
                         tw, sr, su, codebook_id=cid, orig_shape=orig_sh, out_dtype=out_dtype
                     )
                     if tuple(int(d) for d in emb_w.shape) != exp_shape:
-                        raise ValueError(
-                            f"UTQ embedding {pfx!r} ({mod_path}) shape {tuple(emb_w.shape)} != model skeleton {exp_shape}"
-                        )
+                        raise ValueError(f"UTQ embedding {pfx!r} ({mod_path}) shape {emb_w.shape} != {exp_shape}")
                     mx.eval(emb_w)
                     target_mod.weight = emb_w
                     loaded_param_keys.add(f"{mod_path}.weight")
@@ -441,26 +348,21 @@ def load_mlx_model(
                         out_dtype=out_dtype, chunk_m=chunk_m, strict_bounds="prefill",
                     )
                     del tw
-                    got_shape = (emb.num_embeddings, emb.dims)
-                    if got_shape != exp_shape:
-                        raise ValueError(
-                            f"UTQ embedding {pfx!r} ({mod_path}) shape {got_shape} != model skeleton {exp_shape}"
-                        )
+                    if (emb.num_embeddings, emb.dims) != exp_shape:
+                        raise ValueError(f"UTQ embedding {pfx!r} ({mod_path}) shape != {exp_shape}")
                     _set_mlx_submodule(model, mod_path, emb)
                     loaded_param_keys.update((f"{mod_path}.trellis", f"{mod_path}.s_row", f"{mod_path}.s_u"))
                     mx.eval(emb.trellis, emb.s_row, emb.s_u)
                 if tinfo.get("tied_weights") is True:
                     tied_embed_state = {
-                        "trellis": tw if materialize_embedding else emb.trellis,
-                        "s_row": sr if materialize_embedding else emb.s_row,
-                        "s_u": su if materialize_embedding else emb.s_u,
+                        "trellis": tw if eff_mat_emb else emb.trellis,
+                        "s_row": sr if eff_mat_emb else emb.s_row,
+                        "s_u": su if eff_mat_emb else emb.s_u,
                         "cb_id": cid,
                         "orig_shape": orig_sh,
                     }
             else:
-                raise NotImplementedError(
-                    f"UTQ tensor {pfx!r} has kind={kind!r}; the MLX UTQ plugin supports 'dense', 'moe', and 'embedding'."
-                )
+                raise NotImplementedError(f"UTQ tensor {pfx!r} has unsupported kind={kind!r} for MLX")
 
         _wire_sibling_groups(shard_linears, model=model)
         del shard_linears, shard_tensors, shared_su_cache
@@ -472,64 +374,13 @@ def load_mlx_model(
 
     if pending_moe:
         raise ValueError(f"Incomplete UTQ MoE triplet(s) after loading shards: {sorted(pending_moe.keys())}")
-
-    if tied_embed_state is not None:
-        lm_head_path = _resolve_mlx_module_path(model, "lm_head")
-        if (
-            lm_head_path is not None
-            and f"{lm_head_path}.trellis" not in loaded_param_keys
-            and f"{lm_head_path}.weight" not in sanitized_passthrough
-        ):
-            lm_mod = _get_mlx_submodule(model, lm_head_path)
-            if isinstance(lm_mod, nn.Linear):
-                head_lin = utq_linear_cls(
-                    tied_embed_state["trellis"],
-                    tied_embed_state["s_row"],
-                    tied_embed_state["s_u"],
-                    codebook_id=tied_embed_state["cb_id"],
-                    orig_shape=tied_embed_state["orig_shape"],
-                    chunk_m=chunk_m,
-                )
-                if (head_lin.out_features, head_lin.in_features) != tuple(int(d) for d in lm_mod.weight.shape):
-                    raise ValueError(
-                        f"Tied lm_head shape {(head_lin.out_features, head_lin.in_features)} != "
-                        f"model skeleton {tuple(int(d) for d in lm_mod.weight.shape)}"
-                    )
-                _set_mlx_submodule(model, lm_head_path, head_lin)
-                loaded_param_keys.update((f"{lm_head_path}.trellis", f"{lm_head_path}.s_row", f"{lm_head_path}.s_u"))
-                mx.eval(head_lin.trellis, head_lin.s_row, head_lin.s_u)
+    bind_ds41_grouped_woa(mx, model, pending_woa, loaded_param_keys)
+    _bind_tied_lm_head(
+        mx, nn, model, tied_embed_state, utq_linear_cls, sanitized_passthrough, loaded_param_keys, chunk_m=chunk_m
+    )
 
     # 3. Strict completeness & shape validation for all remaining passthrough parameters
-    expected_params = {k: v for k, v in tree_flatten(model.parameters()) if k not in loaded_param_keys}
-    skel_has_visual = any(is_visual_key(k) for k in expected_params)
-    skel_has_mtp = any(is_mtp_key(k) for k in expected_params)
-    if not skel_has_visual or not skel_has_mtp:
-        sanitized_passthrough = {
-            k: v
-            for k, v in sanitized_passthrough.items()
-            if (skel_has_visual or not is_visual_key(k)) and (skel_has_mtp or not is_mtp_key(k))
-        }
-    missing = sorted(set(expected_params) - set(sanitized_passthrough))
-    if missing:
-        raise ValueError(
-            f"Incomplete UTQ MLX checkpoint {mdir}: {len(missing)} missing passthrough tensor(s), "
-            f"first 5: {missing[:5]}"
-        )
-    unexpected = sorted(set(sanitized_passthrough) - set(expected_params))
-    if unexpected:
-        raise ValueError(
-            f"Unexpected passthrough tensor(s) in {mdir}: {len(unexpected)} extra key(s), "
-            f"first 5: {unexpected[:5]}"
-        )
-    for k, exp_arr in expected_params.items():
-        got_arr = sanitized_passthrough[k]
-        if tuple(int(d) for d in got_arr.shape) != tuple(int(d) for d in exp_arr.shape):
-            raise ValueError(
-                f"Passthrough tensor {k!r} shape mismatch: "
-                f"checkpoint {tuple(int(d) for d in got_arr.shape)} != model {tuple(int(d) for d in exp_arr.shape)}"
-            )
-
-    model.load_weights(list(sanitized_passthrough.items()), strict=False)
+    _validate_and_load_passthrough(model, mdir, sanitized_passthrough, loaded_param_keys)
     sanitized_passthrough.clear()
     model.eval()
     if distributed_group is not None and int(distributed_group.size()) > 1:
@@ -547,30 +398,16 @@ def load_mlx_model(
 
         _preserve_qwen4_prefill(model)
 
-    tok_dir = mdir
-    if base_path is not None and not any(
-        (mdir / fn).is_file() for fn in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model")
-    ):
-        tok_dir = base_path
-    if use_vlm:
-        tokenizer = load_mlx_vlm_processor(
-            tok_dir, model, config, tokenizer_config=tokenizer_config, trust_remote_code=trust_remote_code
-        )
-    else:
-        from mlx_lm.utils import load_tokenizer
-
-        tok_cfg = dict(tokenizer_config or {})
-        if trust_remote_code:
-            tok_cfg.setdefault("trust_remote_code", True)
-        tokenizer = load_tokenizer(
-            tok_dir,
-            tokenizer_config_extra=tok_cfg or None,
-            eos_token_ids=config.get("eos_token_id", None),
-        )
-
-    if return_config:
-        return model, tokenizer, config
-    return model, tokenizer
+    tokenizer = _load_tokenizer_or_processor(
+        model,
+        mdir=mdir,
+        base_path=base_path,
+        config=config,
+        use_vlm=use_vlm,
+        tokenizer_config=tokenizer_config,
+        trust_remote_code=trust_remote_code,
+    )
+    return (model, tokenizer, config) if return_config else (model, tokenizer)
 
 
 def load_mlx_vlm_model(repo_or_dir: str | pathlib.Path, **kwargs: Any) -> Any:

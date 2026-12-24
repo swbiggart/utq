@@ -61,16 +61,20 @@ _RISKY_ENV_PATTERNS = (
 _SAFETY_FLAG_RX = re.compile(r"^--(force|skip|unsafe|ignore|no-verify|non-strict)")
 _CLASSIFIED_SAFETY_FLAGS: dict[str, str] = {
     "--ignore-chat-template": "benign_prompt_format",
+    "--skip-stage1": "benign_ablation_flag",
 }
 _ALLOWED_STDOUT_MODULES: frozenset[str] = frozenset({
     "card/cli.py",
     "cli/__init__.py",
     "cli/cmd_bench.py",
+    "cli/cmd_completion.py",
     "cli/cmd_doctor.py",
     "cli/cmd_index.py",
+    "cli/cmd_index_ops.py",
     "cli/cmd_inspect.py",
     "cli/cmd_quant.py",
     "cli/cmd_serve.py",
+    "cli/cmd_tune.py",
     "cli/common.py",
     "eval/cli.py",
     "mlx/cli.py",
@@ -536,6 +540,9 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
             "search": ["search", "--unknown-flag", "--json"],
             "serve": ["serve", "./m", "--port", "0", "--json"],
             "trace-router": ["trace-router", "--json"],
+            "tune build-corpus": ["tune", "build-corpus", "--json"],
+            "tune gate": ["tune", "gate", "--json"],
+            "tune run": ["tune", "run", "--json"],
             "verify": ["verify", "--json"],
         }
         self.assertEqual(sorted(bad_argvs.keys()), json_cmds, "G7 test map must cover every --json subcommand")

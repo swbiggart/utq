@@ -57,6 +57,7 @@ def _cmd_mlx_generate(args: argparse.Namespace) -> int:
     mx, _ = pkg._require_mlx()
     validate_explicit_local_path(model_ref, "model path")
     validate_explicit_local_path(getattr(args, "base_dir", None), "--base-dir path")
+    validate_explicit_local_path(getattr(args, "engram_dir", None), "--engram-dir path")
 
     try:
         from mlx_lm.utils import maybe_set_recommended_wired_limit
@@ -78,6 +79,7 @@ def _cmd_mlx_generate(args: argparse.Namespace) -> int:
     loaded = pkg.load_mlx_model(
         model_ref,
         base_dir=getattr(args, "base_dir", None),
+        engram_dir=getattr(args, "engram_dir", None),
         allow_unverified_base=bool(getattr(args, "allow_unverified_base", False)),
         revision=args.revision,
         return_config=True,
@@ -196,6 +198,7 @@ def register_cli(subparsers: Any) -> None:
             "  utq mlx serve ./model-utq --port 8080"
         ),
     )
+    add_debug_flag(s_mlx)
     msub = s_mlx.add_subparsers(
         dest="mlx_cmd",
         required=True,
@@ -278,6 +281,11 @@ def register_cli(subparsers: Any) -> None:
         "--base-dir",
         default=None,
         help="Base checkpoint directory for packaging_mode='overlay' (defaults to <model>/base_weights)",
+    )
+    s_gen.add_argument(
+        "--engram-dir",
+        default=None,
+        help="External directory holding shared external Engram safetensors shards (or set UTQ_ENGRAM_DIR)",
     )
     s_gen.add_argument(
         "--allow-unverified-base",
@@ -370,6 +378,11 @@ def register_cli(subparsers: Any) -> None:
         "--base-dir",
         default=None,
         help="Base checkpoint directory for packaging_mode='overlay' (defaults to <model>/base_weights)",
+    )
+    s_srv.add_argument(
+        "--engram-dir",
+        default=None,
+        help="External directory holding shared external Engram safetensors shards (or set UTQ_ENGRAM_DIR)",
     )
     s_srv.add_argument(
         "--allow-unverified-base",

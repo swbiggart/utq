@@ -61,9 +61,9 @@ _NON_TEXT_PREFIX_TOKENS: tuple[str, ...] = (
 
 
 def parse_embed_head_bpw(bpw: str | float, flag_name: str = "--bpw") -> int:
-    """Parse an exact half-bit bpw (`1.5..6.0` in `0.5` steps) into `bpw_x2` (`3..12`)."""
+    """Parse an exact half-bit bpw (`1.0..6.0` in `0.5` steps) into `bpw_x2` (`2..12`)."""
     if isinstance(bpw, bool):
-        raise ValueError(f"invalid {flag_name} {bpw!r}: expected exact half-bit bpw in 1.5..6.0")
+        raise ValueError(f"invalid {flag_name} {bpw!r}: expected exact half-bit bpw in 1.0..6.0")
     if isinstance(bpw, str):
         raw = bpw.strip()
         if not raw:
@@ -71,7 +71,7 @@ def parse_embed_head_bpw(bpw: str | float, flag_name: str = "--bpw") -> int:
         try:
             fval = float(raw)
         except ValueError as exc:
-            raise ValueError(f"invalid {flag_name} {bpw!r}: expected exact half-bit bpw in 1.5..6.0") from exc
+            raise ValueError(f"invalid {flag_name} {bpw!r}: expected exact half-bit bpw in 1.0..6.0") from exc
         if not math.isfinite(fval):
             raise ValueError(f"invalid {flag_name} {bpw!r}: must be finite")
         return bpw_to_bpw_x2(raw)
@@ -89,7 +89,7 @@ def resolve_embed_head_codebook(bpw_x2: int, codebook_id: int | None = None) -> 
     if not valid_bpw_codebook(bpw_x2, cid):
         raise ValueError(
             f"incompatible codebook_id={cid} for bpw={0.5 * bpw_x2:.1f} (bpw_x2={bpw_x2}); "
-            "valid pairs are cb=0 for 1.5-3.5 bpw and cb in {1, 2} for 4.0-6.0 bpw"
+            "valid pairs are cb=0 for 1.0-3.5 bpw and cb in {1, 2} for 4.0-6.0 bpw"
         )
     return cid
 
@@ -496,19 +496,6 @@ def validate_embed_head_plan(
     e_shape: tuple[int, int] | None = None
     e_rx2 = e_cid = None
     if embed_rate is not None:
-        from .._core.model_specs import config_has_ple_layers
-
-        cfg_p = mdir / "config.json"
-        if cfg_p.is_file():
-            try:
-                mcfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-            except Exception:
-                mcfg = None
-            if config_has_ple_layers(mcfg):
-                raise ValueError(
-                    "Refusing --embed-bpw on a model with PLE N-gram layers (ple_layer_ids): "
-                    "PLE reverse_embedding indexes embed_tokens directly and requires exact BF16 embed_tokens."
-                )
         e_rx2 = parse_embed_head_bpw(embed_rate, "--embed-bpw")
         e_cid = resolve_embed_head_codebook(e_rx2, cb_id)
         e_key, e_pfx = discover_embed_weight_key(keys)

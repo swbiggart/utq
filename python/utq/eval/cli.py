@@ -11,10 +11,13 @@ from typing import Any
 from .._cli_util import (
     CliUsageError,
     add_debug_flag,
+    add_tui_flags,
     normalize_torch_device,
+    resolve_progress_jsonl,
     resolve_single_value,
     validate_explicit_local_path,
 )
+from .._core.encode_tui import EncodeProgressTUI, StageSpec
 from .._core.paths import write_json_atomic
 from .constants import (
     DEFAULT_BOOTSTRAP,
@@ -74,30 +77,43 @@ def _cmd_eval(args: argparse.Namespace) -> int:
 
     validate_explicit_local_path(model_spec, "model path")
     validate_explicit_local_path(args.teacher, "--teacher path")
+    progress_jsonl = resolve_progress_jsonl(args, "utq eval(--progress-jsonl)")
+    no_tui = bool(getattr(args, "no_tui", False)) or bool(args.json)
 
-    report = evaluate_utq_checkpoint(
-        model_spec=model_spec,
-        teacher_spec=args.teacher,
-        teacher_revision=args.teacher_revision,
-        teacher_cache_dir=pathlib.Path(args.teacher_cache) if args.teacher_cache else None,
-        wikitext_path=pathlib.Path(args.wikitext) if args.wikitext else None,
-        panel_path=pathlib.Path(args.panel) if args.panel else None,
-        arm_name=label,
-        device=device,
-        teacher_device=teacher_device,
-        max_len=args.max_sequence_length,
-        wikitext_n_ctx=args.wikitext_len,
-        max_docs=args.max_docs,
-        enable_thinking=enable_thinking,
-        add_bos=args.add_bos,
-        allow_fallback_chat_template=args.allow_fallback_chat_template,
-        confident_threshold=args.confident_threshold,
-        n_bootstrap=args.bootstrap,
-        seed=args.seed,
-        fp32_lm_head=not args.no_fp32_lm_head,
-        allow_materialized=args.allow_materialized,
-        trust_remote_code=args.trust_remote_code,
-    )
+    with EncodeProgressTUI(
+        title=f"utq eval · {pathlib.Path(model_spec).name}",
+        subtitle=label or "",
+        backend=device,
+        stages=[StageSpec("eval", "Evaluate", total=0, unit="")],
+        no_tui=no_tui,
+        quiet=bool(args.json),
+        progress_jsonl=progress_jsonl,
+    ) as tui:
+        tui.start_stage("eval", detail=model_spec)
+        report = evaluate_utq_checkpoint(
+            model_spec=model_spec,
+            teacher_spec=args.teacher,
+            teacher_revision=args.teacher_revision,
+            teacher_cache_dir=pathlib.Path(args.teacher_cache) if args.teacher_cache else None,
+            wikitext_path=pathlib.Path(args.wikitext) if args.wikitext else None,
+            panel_path=pathlib.Path(args.panel) if args.panel else None,
+            arm_name=label,
+            device=device,
+            teacher_device=teacher_device,
+            max_len=args.max_sequence_length,
+            wikitext_n_ctx=args.wikitext_len,
+            max_docs=args.max_docs,
+            enable_thinking=enable_thinking,
+            add_bos=args.add_bos,
+            allow_fallback_chat_template=args.allow_fallback_chat_template,
+            confident_threshold=args.confident_threshold,
+            n_bootstrap=args.bootstrap,
+            seed=args.seed,
+            fp32_lm_head=not args.no_fp32_lm_head,
+            allow_materialized=args.allow_materialized,
+            trust_remote_code=args.trust_remote_code,
+        )
+        tui.finish_stage("eval", ok=True)
 
     saved: list[str] = []
     if out_json:
@@ -144,20 +160,33 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         raise CliUsageError(f"report file does not exist: {path_a}")
     if not path_b.is_file():
         raise CliUsageError(f"report file does not exist: {path_b}")
+    progress_jsonl = resolve_progress_jsonl(args, "utq compare(--progress-jsonl)")
+    no_tui = bool(getattr(args, "no_tui", False)) or bool(args.json)
     rep_a = json.loads(path_a.read_text(encoding="utf-8"))
     rep_b = json.loads(path_b.read_text(encoding="utf-8"))
-    cmp_res = compare_reports(
-        rep_a,
-        rep_b,
-        metric=args.metric,
-        track=args.track,
-        by_domain=not args.no_by_domain,
-        n_bootstrap=args.bootstrap,
-        seed=args.seed,
-        min_docs=args.min_docs,
-        allow_panel_mismatch=args.allow_panel_mismatch,
-        allow_teacher_mismatch=getattr(args, "allow_teacher_mismatch", False),
-    )
+    with EncodeProgressTUI(
+        title="utq compare",
+        subtitle=f"{path_a.name} vs {path_b.name}",
+        backend="cpu",
+        stages=[StageSpec("compare", "Bootstrap CI", total=0, unit="")],
+        no_tui=no_tui,
+        quiet=bool(args.json),
+        progress_jsonl=progress_jsonl,
+    ) as tui:
+        tui.start_stage("compare", detail=str(args.metric))
+        cmp_res = compare_reports(
+            rep_a,
+            rep_b,
+            metric=args.metric,
+            track=args.track,
+            by_domain=not args.no_by_domain,
+            n_bootstrap=args.bootstrap,
+            seed=args.seed,
+            min_docs=args.min_docs,
+            allow_panel_mismatch=args.allow_panel_mismatch,
+            allow_teacher_mismatch=getattr(args, "allow_teacher_mismatch", False),
+        )
+        tui.finish_stage("compare", ok=True)
     saved: list[str] = []
     if out_json:
         write_json_atomic(pathlib.Path(out_json), cmp_res)
@@ -337,6 +366,7 @@ def register_cli(subparsers: Any) -> tuple[argparse.ArgumentParser, argparse.Arg
         action="store_true",
         help="Allow executing custom modeling/tokenizer Python modules from the checkpoint",
     )
+    add_tui_flags(s_eval)
     add_debug_flag(s_eval)
     s_eval.set_defaults(func=_cmd_eval)
 
@@ -431,6 +461,7 @@ def register_cli(subparsers: Any) -> tuple[argparse.ArgumentParser, argparse.Arg
         action="store_true",
         help="Print comparison JSON to stdout",
     )
+    add_tui_flags(s_cmp)
     add_debug_flag(s_cmp)
     s_cmp.set_defaults(func=_cmd_compare)
     return s_eval, s_cmp

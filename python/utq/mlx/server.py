@@ -67,6 +67,7 @@ def _cmd_mlx_serve(args: argparse.Namespace) -> int:
     mx, _ = pkg._require_mlx()
     validate_explicit_local_path(model_ref, "model path")
     validate_explicit_local_path(getattr(args, "base_dir", None), "--base-dir path")
+    validate_explicit_local_path(getattr(args, "engram_dir", None), "--engram-dir path")
 
     req_backend = str(getattr(args, "backend", None) or "auto")
     if req_backend not in ("auto", "mlx_lm", "mlx_vlm"):
@@ -149,6 +150,7 @@ def _cmd_mlx_serve(args: argparse.Namespace) -> int:
             model, tokenizer, config = pkg.load(
                 mdir,
                 base_dir=getattr(self.cli_args, "base_dir", None),
+                engram_dir=getattr(self.cli_args, "engram_dir", None),
                 allow_unverified_base=bool(getattr(self.cli_args, "allow_unverified_base", False)),
                 tokenizer_config=self._tokenizer_config,
                 return_config=True,
@@ -179,6 +181,7 @@ def _cmd_mlx_serve(args: argparse.Namespace) -> int:
     server_ns = argparse.Namespace(
         model=model_ref,
         base_dir=getattr(args, "base_dir", None),
+        engram_dir=getattr(args, "engram_dir", None),
         allow_unverified_base=bool(getattr(args, "allow_unverified_base", False)),
         revision=args.revision,
         backend="mlx_lm",

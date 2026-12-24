@@ -59,14 +59,74 @@ class CalibrationConfig:
     dense_hessian_dir: pathlib.Path | None = None
     exclude_proj: tuple[str, ...] = ()
     lm_head_rate: str | float | None = None
+    embed_rate: str | float | None = None
     lm_head_hessian: pathlib.Path | None = None
     lm_head_fisher: pathlib.Path | None = None
     no_lm_head_fisher: bool = False
     device: str | None = None
+    no_tui: bool = False
+    progress_jsonl: pathlib.Path | None = None
 
     def __post_init__(self) -> None:
         if self.chat_template is None:
             self.chat_template = "auto" if self.dataset == "mix" else "off"
+
+
+def _validate_calibrate_config(cfg: CalibrationConfig) -> tuple[str, int]:
+    """Validate `CalibrationConfig` flags and normalize `(device_kind, primary_gpu_id)`."""
+    if cfg.chat_template not in ("off", "auto"):
+        raise ValueError(f"Unsupported chat_template={cfg.chat_template!r} (expected 'off' or 'auto')")
+    if cfg.dataset == "mix" and cfg.chat_template == "off":
+        raise ValueError(
+            "dataset='mix' includes chat 'messages' rows (OASST1) and cannot be combined with chat_template='off'"
+        )
+    has_lm_target = (cfg.lm_head_rate is not None) or any(":lm_head=" in r for r in cfg.out_dirs)
+    if cfg.capture_lm_head_fisher and cfg.save_hessians_dir is None and not has_lm_target:
+        raise ValueError("capture_lm_head_fisher=True requires save_hessians_dir (or --lm-head-bpw) to be specified")
+    if cfg.lm_head_fisher is not None and cfg.no_lm_head_fisher:
+        raise ValueError("Cannot combine lm_head_fisher and no_lm_head_fisher")
+    if cfg.hessians_only:
+        if cfg.save_hessians_dir is None:
+            raise ValueError("hessians_only=True requires save_hessians_dir to be specified")
+        if cfg.out_dirs:
+            raise ValueError("hessians_only=True cannot be combined with out_dirs quantization targets")
+        if cfg.embed_rate is not None:
+            raise ValueError("embed_rate cannot be combined with hessians_only=True")
+    elif not cfg.out_dirs:
+        raise ValueError("At least one out_dirs target is required when hessians_only=False")
+    if cfg.gpus is not None:
+        if not cfg.gpus:
+            raise ValueError("gpus must not be empty when specified")
+        if len(set(cfg.gpus)) != len(cfg.gpus):
+            raise ValueError(f"Duplicate GPU indices in gpus={cfg.gpus!r}")
+        if any(int(g) < 0 for g in cfg.gpus):
+            raise ValueError(f"GPU indices must be non-negative, got gpus={cfg.gpus!r}")
+        if cfg.stream_layers and len(cfg.gpus) > 1:
+            raise ValueError("stream_layers=True streams onto a single GPU and cannot be combined with multi-GPU gpus")
+        if cfg.device is not None and str(cfg.device).strip().lower() not in ("", "auto"):
+            raise ValueError("Cannot combine device and gpus; specify either device or gpus")
+        return "cuda", int(cfg.gpus[0])
+    raw_dev = None if cfg.device is None else str(cfg.device).strip().lower()
+    if not raw_dev or raw_dev == "auto":
+        return "auto", int(cfg.device_id)
+    if raw_dev in ("mps", "mps:0", "metal"):
+        if not cfg.hessians_only:
+            raise ValueError("device='mps'/'metal' requires hessians_only=True (use utq quantize --device metal next)")
+        return "mps", 0
+    if raw_dev == "cpu":
+        if not cfg.hessians_only:
+            raise ValueError("device='cpu' requires hessians_only=True")
+        return "cpu", 0
+    if raw_dev == "cuda":
+        return "cuda", int(cfg.device_id)
+    if raw_dev.startswith("cuda:") or raw_dev.isdigit():
+        idx_s = raw_dev[5:].strip() if raw_dev.startswith("cuda:") else raw_dev
+        if not idx_s or not idx_s.isdigit():
+            raise ValueError(
+                f"Invalid device={cfg.device!r}: expected 'auto', 'cuda[:N]', 'N', 'mps', 'metal', or 'cpu'"
+            )
+        return "cuda", int(idx_s)
+    raise ValueError(f"Invalid device={cfg.device!r}: expected 'auto', 'cuda[:N]', 'N', 'mps', 'metal', or 'cpu'")
 
 
 def _render_chat_messages(messages: list[Any], tokenizer: Any, warned: list[bool] | None = None) -> str:

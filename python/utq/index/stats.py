@@ -14,8 +14,10 @@ from .._core.paths import read_safetensors_header, write_json_atomic
 from ..pack import (
     UTQ_STATS_SCHEMA,
     encode_f16_b64,
-    validate_stats_doc,
-    verify_utq_safetensors,
+)
+from ._rate_compat import (
+    validate_stats_doc_compat as validate_stats_doc,
+    verify_shard_compat as verify_utq_safetensors,
 )
 
 _LAYER_SHARD_RX = re.compile(r"L(\d+)\.safetensors$", re.IGNORECASE)
@@ -53,17 +55,63 @@ def _read_srow_energy_per_expert(shard_path: pathlib.Path, pfx: str, hdr: dict[s
     return out
 
 
+def _resolve_stats_device(device: str) -> str:
+    """Resolve `auto`/`cuda`/`cuda:N`/`mps`/`cpu` for `index stats` dequant-diff computation."""
+    raw = str(device or "auto").strip().lower()
+    if raw == "metal":
+        raw = "mps"
+    if raw != "auto":
+        return "cuda:0" if raw == "cuda" else raw
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda:0"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except ImportError:
+        pass
+    return "cpu"
+
+
+def _dequant_pair_on_device(
+    tw_d: Any,
+    sr_d: Any,
+    su_ed: Any,
+    cb_d: int,
+    tw_r: Any,
+    sr_r: Any,
+    su_er: Any,
+    cb_r: int,
+    *,
+    device: str,
+) -> tuple[Any, Any, str]:
+    """Dequantize source and ref tensors on `device` with automatic CPU fallback on MPS op failure."""
+    from ..decode import dequantize_utq_tensor
+
+    try:
+        w_d = dequantize_utq_tensor(tw_d, sr_d, su_ed, cb_id=cb_d, device=device).float()
+        w_r = dequantize_utq_tensor(tw_r, sr_r, su_er, cb_id=cb_r, device=device).float()
+        return w_d, w_r, device
+    except (RuntimeError, NotImplementedError):
+        if device.startswith("mps"):
+            w_d = dequantize_utq_tensor(tw_d, sr_d, su_ed, cb_id=cb_d, device="cpu").float()
+            w_r = dequantize_utq_tensor(tw_r, sr_r, su_er, cb_id=cb_r, device="cpu").float()
+            return w_d, w_r, "cpu"
+        raise
+
+
 def _compute_diff_metrics_torch(
     source_shard: pathlib.Path,
     ref_shard: pathlib.Path,
     pfx: str,
     *,
     hessian_tensor: Any | None = None,
+    device: str = "cpu",
+    device_used_out: list[str] | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """Compute per-expert `(h_err, snr_db, norm2)` by dequantizing source vs higher-bpw ref shard."""
     from safetensors import safe_open
-
-    from ..decode import dequantize_utq_tensor
 
     hdr_d, _, _ = read_safetensors_header(source_shard)
     hdr_r, _, _ = read_safetensors_header(ref_shard)
@@ -92,6 +140,7 @@ def _compute_diff_metrics_torch(
         sr_r = fr.get_tensor(f"{pfx}.scales")
         su_r = fr.get_tensor(su_key_r)
 
+    eff_dev = _resolve_stats_device(device)
     e_dim = int(tw_d.shape[0])
     h_errs: list[float] = []
     snrs: list[float] = []
@@ -99,15 +148,16 @@ def _compute_diff_metrics_torch(
     for e in range(e_dim):
         su_ed = su_d[e] if su_d.ndim == 2 else su_d
         su_er = su_r[e] if su_r.ndim == 2 else su_r
-        w_d = dequantize_utq_tensor(tw_d[e], sr_d[e], su_ed, cb_id=cb_d).float()
-        w_r = dequantize_utq_tensor(tw_r[e], sr_r[e], su_er, cb_id=cb_r).float()
+        w_d, w_r, eff_dev = _dequant_pair_on_device(
+            tw_d[e], sr_d[e], su_ed, cb_d, tw_r[e], sr_r[e], su_er, cb_r, device=eff_dev
+        )
         diff = w_d - w_r
         w_sq = float((w_r * w_r).sum().item())
         d_sq = float((diff * diff).sum().item())
         norm2s.append(w_sq / max(1, w_r.numel()))
         if hessian_tensor is not None:
             h_mat = hessian_tensor[e] if hessian_tensor.ndim == 3 else hessian_tensor
-            h_f32 = h_mat.float()
+            h_f32 = h_mat.to(device=w_r.device, dtype=w_r.dtype)
             num = float(((diff @ h_f32) * diff).sum().item())
             den = float(((w_r @ h_f32) * w_r).sum().item())
             herr = num / max(den, 1e-12)
@@ -116,6 +166,8 @@ def _compute_diff_metrics_torch(
         h_errs.append(max(0.0, herr))
         snr = 10.0 * math.log10(max(w_sq, 1e-12) / max(d_sq, 1e-12))
         snrs.append(max(-20.0, min(80.0, snr)))
+    if device_used_out is not None:
+        device_used_out.append(eff_dev)
     return h_errs, snrs, norm2s
 
 
@@ -128,6 +180,7 @@ def emit_shard_stats(
     rate_x2: int | None = None,
     codebook_id: int | None = None,
     metric_source: str = "encoder_measurement",
+    device: str | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write a `utq.stats.v1` sidecar (`utq_stats.json`)."""
     doc: dict[str, Any] = {
@@ -141,6 +194,8 @@ def emit_shard_stats(
         doc["bpw_x2"] = int(rate_x2)
     if codebook_id is not None:
         doc["codebook_id"] = int(codebook_id)
+    if device:
+        doc["device"] = str(device)
     validate_stats_doc(doc)
     write_json_atomic(pathlib.Path(out_path), doc)
     return doc
@@ -153,6 +208,8 @@ def compute_source_stats(
     hessian_dir: str | pathlib.Path | None = None,
     out_path: str | pathlib.Path | None = None,
     base_model: str | None = None,
+    device: str = "cpu",
+    on_progress: Any | None = None,
 ) -> dict[str, Any]:
     """Compute and emit `utq_stats.json` (`utq.stats.v1`) for an already-encoded source checkpoint directory.
 
@@ -176,6 +233,7 @@ def compute_source_stats(
         raise FileNotFoundError(f"No .safetensors shards found in {ddir}")
 
     compat_fps: set[str] = set()
+    used_devices: set[str] = set()
     layers_out: dict[str, dict[str, Any]] = {}
     uniform_rates: set[int] = set()
     uniform_cbs: set[int] = set()
@@ -185,7 +243,7 @@ def compute_source_stats(
         else ("hessian_weighted_error" if h_dir is not None else "weight_error")
     )
 
-    for sp in shards:
+    for sp_idx, sp in enumerate(shards, 1):
         verify_utq_safetensors(sp, strict_utq=True, strict_align=False)
         hdr, data_start, _ = read_safetensors_header(sp)
         meta = hdr.get("__metadata__", {})
@@ -259,7 +317,11 @@ def compute_source_stats(
                         raise KeyError(
                             f"Layer {lidx} Hessian file lacks key for {pfx!r} (tried {pfx!r}, {role!r}, {h_key!r})"
                         )
-                h_errs, snrs, norm2s = _compute_diff_metrics_torch(sp, ref_sp, pfx, hessian_tensor=h_t)
+                run_devs: list[str] = []
+                h_errs, snrs, norm2s = _compute_diff_metrics_torch(
+                    sp, ref_sp, pfx, hessian_tensor=h_t, device=device, device_used_out=run_devs
+                )
+                used_devices.update(run_devs)
             else:
                 norm2s = _read_srow_energy_per_expert(sp, pfx, hdr, data_start)
                 # Analytic rate-distortion proxy scaled by per-expert row energy
@@ -284,6 +346,8 @@ def compute_source_stats(
             "shard_bytes": sp.stat().st_size,
             "projections": proj_entries,
         }
+        if callable(on_progress):
+            on_progress(sp_idx, len(shards), f"L{lidx:03d}")
 
     if not layers_out:
         raise ValueError(f"No MoE layer shards found in {ddir}")
@@ -298,6 +362,12 @@ def compute_source_stats(
             eff_base = cfg.get("base_model") or cfg.get("base_model_id")
     eff_base = str(eff_base or ddir.name)
     dst = pathlib.Path(out_path) if out_path is not None else (ddir / "utq_stats.json")
+    if ref_dir is None or not used_devices or "cpu" in used_devices:
+        eff_device = "cpu"
+    elif len(used_devices) == 1:
+        eff_device = next(iter(used_devices))
+    else:
+        eff_device = _resolve_stats_device(device)
     return emit_shard_stats(
         dst,
         base_model=eff_base,
@@ -306,4 +376,5 @@ def compute_source_stats(
         rate_x2=next(iter(uniform_rates)) if len(uniform_rates) == 1 else None,
         codebook_id=next(iter(uniform_cbs)) if len(uniform_cbs) == 1 else None,
         metric_source=metric_source,
+        device=eff_device,
     )

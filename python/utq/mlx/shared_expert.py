@@ -6,10 +6,9 @@ import functools
 from typing import Any
 
 from .._native_mlx import load_mlx_shader
-from ..pack import valid_bpw_codebook
 from ._state import _exact_fp32_enabled, _pkg
 from .kernels import _get_lut_f16, _is_ultra_apple_gpu
-from .layout import _is_lm_trellis
+from .layout import _is_lm_trellis, _valid_mlx_bpw_codebook
 
 
 @functools.lru_cache(maxsize=2)
@@ -50,7 +49,7 @@ def _linear_sig(lin: Any, in_f: int, out_f: int, mx: Any) -> tuple[int, int, int
         return None
     cb_id = int(getattr(lin, "codebook_id", -1))
     rate_x2 = int(getattr(lin, "rate_x2", -1))
-    if not valid_bpw_codebook(rate_x2, cb_id):
+    if not _valid_mlx_bpw_codebook(rate_x2, cb_id):
         return None
     tr = getattr(lin, "trellis", None)
     sr = getattr(lin, "s_row", None)

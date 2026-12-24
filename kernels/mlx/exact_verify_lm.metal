@@ -69,7 +69,8 @@ struct UtqLmStreamGrpBatch<CB_ID, RATE_X2, B_TOK, false> {
     static inline void run(
         const device uint* gp, uint lane, const threadgroup half* s_lut,
         const thread VecT (&vx)[B_TOK], uint gbase, thread VecT (&acc)[B_TOK]) {
-        uint wa = gp[0u * 32u + lane], wb = gp[1u * 32u + lane], wc = gp[2u * 32u + lane];
+        uint wa = gp[0u * 32u + lane], wb = gp[1u * 32u + lane];
+        uint wc = (RATE_X2 > 2u) ? gp[2u * 32u + lane] : 0u;
         tile<0u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
         tile<1u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
         tile<2u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);

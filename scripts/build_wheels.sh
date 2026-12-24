@@ -331,7 +331,6 @@ required = (
     "/spec/luts.bin",
     "/tools/build_public_panel_v1.py",
     "/tools/repack_wire_names.py",
-    "/tools/build_reuse_hashes.py",
     "/kernels/mlx/header_core.metal",
     "/kernels/mlx/dual_rate.metal",
     "/kernels/mlx/dual_prefill.metal",
@@ -339,10 +338,12 @@ required = (
     "/kernels/mlx/exact_verify_can.metal",
     "/kernels/mlx/nax_w8a16.metal",
     "/kernels/mlx/nax_int8.metal",
+    "/kernels/mlx/multi_rate.metal",
     "/python/utq/_native.py",
     "/python/utq/_native_mlx.py",
     "/python/utq/_core/__init__.py",
     "/python/utq/pack/__init__.py",
+    "/python/utq/pack/equivalent_encoder_tags.json",
     "/python/utq/pack/ple_fp8.py",
     "/python/utq/allocate/__init__.py",
     "/python/utq/calibrate/__init__.py",
@@ -361,6 +362,8 @@ required = (
     "/python/utq/mlx/per_expert.py",
     "/python/utq/mlx/ple_fp8.py",
     "/python/utq/pipeline/__init__.py",
+    "/python/utq/pv_tuning/__init__.py",
+    "/python/utq/sequential/__init__.py",
     "/python/utq/vllm/__init__.py",
     "/python/utq/vllm/replay.py",
     "/python/utq/vllm/fixed_batch.py",
@@ -744,6 +747,35 @@ build_macos_arm64() {
     done
   fi
 
+  echo "[utq-build] Registering and verifying macOS bundled Metal encoder_tag..."
+  UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
+    UTQ_SCALE_REFIT=1 PYTHONPATH="${stage}/python" "${PYTHON_BIN}" - "${stage}" <<'PY'
+import json, pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+pkg = stage / "python" / "utq"
+reg_p = pkg / "pack" / "equivalent_encoder_tags.json"
+from utq._core.enc_common import metal_encoder_source_tag
+mtag = metal_encoder_source_tag(pkg, stage)
+assert mtag.startswith("metal_") and len(mtag) == len("metal_") + 12, f"Unexpected non-bundled Metal tag: {mtag}"
+data = json.loads(reg_p.read_text(encoding="utf-8"))
+grp = data["groups"][0]
+changed = False
+if mtag not in grp:
+    grp.append(mtag)
+    changed = True
+ranks = data.get("ranks")
+if isinstance(ranks, dict) and mtag not in ranks:
+    ranks[mtag] = max(int(v) for v in ranks.values()) if ranks else 0
+    changed = True
+if changed:
+    reg_p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+mtag2 = metal_encoder_source_tag(pkg, stage)
+assert mtag2 == mtag, f"Circular encoder_tag change: {mtag} -> {mtag2}"
+reg_after = json.loads(reg_p.read_text(encoding="utf-8"))["groups"][0]
+assert mtag2 in reg_after, f"Built Metal encoder_tag {mtag2} missing from registry"
+print(f"[utq-build] PASS Metal encoder_tag registered (non-circular): {mtag2}")
+PY
+
   echo "[utq-build] Verifying MTLB deployment targets (m32/enc_m32 <= 15.0, m4 <= 26.0)..."
   "${PYTHON_BIN}" - \
     "${stage}/python/utq/_libs/utq_metal32.metallib" \
@@ -807,7 +839,7 @@ PY
   "${smoke_venv}/bin/pip" -q install --no-deps --no-index "${final_whl}"
   (
     cd /tmp
-    UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
+    UTQ_SCALE_REFIT=1 UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
       "${smoke_venv}/bin/python" - <<'PY'
 import importlib.resources
 import pathlib
@@ -841,6 +873,8 @@ assert enc_dylib.parent.name == "_libs" and enc_dylib.name == "libutq_metal_enc.
 assert enc_mtlb.parent.name == "_libs" and enc_mtlb.name == "utq_trellis_enc_m32.metallib", enc_mtlb
 enc_tag = metal_enc.get_metal_encoder_source_tag()
 assert enc_tag.startswith("metal_") and len(enc_tag) == len("metal_") + 12, enc_tag
+from utq.pack.constants import UTQ_EQUIVALENT_ENCODER_TAG_GROUPS
+assert enc_tag in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0], f"{enc_tag} missing from installed equivalent_encoder_tags.json"
 assert len(utq.verify_lut_hashes()) == 3
 print(
     f"  PASS: Fresh venv resolved {m4.path.name}, {m32.path.name}, {rt.path.name}, "

@@ -13,6 +13,7 @@ import pathlib
 from typing import Any
 
 from .._core import enc_common as _enc_common
+from ._determinism import deterministic_encode_context, validate_encoder_rate_cb
 
 _CUDA_PROVENANCE_ANCHORS: tuple[str, ...] = ("encode/cuda.py", "embed_head")
 
@@ -166,10 +167,12 @@ class UtqCudaEncoder:
         warm_steps: int = 256,
         collect_stats: bool = True,
         row_swt: Any | None = None,
+        deterministic: bool = False,
     ) -> tuple[Any, Any, int, int]:
         """Quantize contiguous CUDA FP32 tensor `d_W [E, N, K]` in-VRAM -> `(d_Wq, d_words_u32, closed, fb)`."""
         import torch
 
+        validate_encoder_rate_cb(int(cb_id), int(rate_x2))
         if not d_W.is_cuda or d_W.dtype != torch.float32 or not d_W.is_contiguous():
             raise ValueError("d_W must be a contiguous CUDA float32 tensor [E, N, K]")
         exp_dev = torch.device("cuda", self.device_id)
@@ -180,7 +183,7 @@ class UtqCudaEncoder:
                 raise ValueError("d_L must be a contiguous CUDA float32 tensor")
             if d_L.device != d_W.device:
                 raise ValueError(f"d_L device {d_L.device} != d_W device {d_W.device}")
-        E, N, K = _enc_common.validate_quantize_shapes(
+        _ = _enc_common.validate_quantize_shapes(
             tuple(d_W.shape),
             tuple(d_L.shape) if d_L is not None else None,
             shared_L,
@@ -194,6 +197,29 @@ class UtqCudaEncoder:
             raise ValueError("d_lut_pos must be a contiguous CUDA float32 tensor")
         if d_lut_pos.device != d_W.device:
             raise ValueError(f"d_lut_pos device {d_lut_pos.device} != d_W device {d_W.device}")
+        if int(rate_x2) == 2:
+            validate_encoder_rate_cb(int(cb_id), int(rate_x2), tuple(int(d) for d in d_lut_pos.shape))
+
+        with deterministic_encode_context(deterministic):
+            return self._run_quantize_device_ldlq(
+                d_W, d_L, shared_L, d_lut_pos, cb_id, rate_x2, warm_steps, collect_stats, row_swt
+            )
+
+    def _run_quantize_device_ldlq(
+        self,
+        d_W: Any,
+        d_L: Any | None,
+        shared_L: bool,
+        d_lut_pos: Any,
+        cb_id: int,
+        rate_x2: int,
+        warm_steps: int,
+        collect_stats: bool,
+        row_swt: Any | None,
+    ) -> tuple[Any, Any, int, int]:
+        import torch
+
+        E, N, K = int(d_W.shape[0]), int(d_W.shape[1]), int(d_W.shape[2])
 
         d_swt = None
         if row_swt is not None:

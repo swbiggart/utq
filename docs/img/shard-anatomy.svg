@@ -90,7 +90,7 @@
   <!-- Reader 1 -->
   <rect x="654" y="89" width="302" height="52" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
   <text x="668" y="111" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">CPU conformance suite</text>
-  <text x="668" y="131" class="sans" font-size="12.5" fill="#475569">36/36 vectors · C++17 &amp; Python</text>
+  <text x="668" y="131" class="sans" font-size="12.5" fill="#475569">39/39 vectors · C++17 &amp; Python</text>
 
   <!-- Reader 2 -->
   <rect x="654" y="151" width="302" height="52" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>

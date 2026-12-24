@@ -589,7 +589,9 @@ class TestModelCardGenerator(unittest.TestCase):
                     "base_model_relation: quantized\n"
                     "tags:\n"
                     "  - utq\n"
+                    "  - utq-v1\n"
                     "  - quantization\n"
+                    "  - trellis-quantization\n"
                     "  - utq_source\n"
                     "  - utq_bpw:3.25\n"
                     "---"
@@ -655,15 +657,45 @@ class TestModelCardGenerator(unittest.TestCase):
             }
             eval_json = root / "eval_receipt.json"
             eval_json.write_text(json.dumps(eval_payload), encoding="utf-8")
+            ftab = root / "family.md"
+            ftab.write_text("| Tier | VRAM | Total |\n|---|---:|---:|\n| `16G-BF16` | 15.98 GiB | 54.13 GiB |\n", encoding="utf-8")
             md_with_receipt, _ = card.generate_model_card(
                 udir,
                 repo_id="org/Demo-UTQ-Mixed",
                 x_handle="woolsey",
+                collection_url="https://huggingface.co/collections/swbiggart/utq",
+                family_table_path=ftab,
                 eval_report_path=eval_json,
                 measured_vram_gib=16.31,
             )
             self.assertIn("Follow @woolsey on X", md_with_receipt)
             self.assertIn("https://x.com/woolsey", md_with_receipt)
+            self.assertIn("https://huggingface.co/collections/swbiggart/utq", md_with_receipt)
+            self.assertIn("## All UTQ Sizes for This Model", md_with_receipt)
+            self.assertIn("16G-BF16", md_with_receipt)
+            self.assertIn("utq-v1", md_with_receipt)
+            self.assertIn("trellis-quantization", md_with_receipt)
+            md_ple = card.render_model_card(
+                dict(summary, ple_bytes=10 * (1 << 30), non_ple_weight_bytes=14 * (1 << 30), total_bytes=24 * (1 << 30)),
+                repo_id="org/Demo-UTQ-PLE",
+            )
+            self.assertIn("14.000 GiB non-PLE weights", md_ple)
+            self.assertIn("10.000 GiB PLE table", md_ple)
+            self.assertIn("Offloaded PLE Table (stored)", md_ple)
+            self.assertLess(
+                md_with_receipt.index("### 4. Local Verification"),
+                md_with_receipt.index("## All UTQ Sizes for This Model"),
+            )
+            self.assertIn(
+                "Follow-%40demo__user",
+                card.render_model_card(summary, repo_id="org/Demo", x_handle="demo_user"),
+            )
+            with self.assertRaises(ValueError):
+                card.render_model_card(
+                    summary,
+                    repo_id="org/Demo",
+                    collection_url="http://evil.example/x](bad)",
+                )
             self.assertIn("## Evaluation results", md_with_receipt)
             self.assertNotIn("## Quality Evaluation Receipt", md_with_receipt)
             self.assertIn("0.00788 [0.00750, 0.00831]", md_with_receipt)

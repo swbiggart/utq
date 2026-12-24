@@ -75,7 +75,7 @@ struct UtqExactCanLoop<CB_ID, RATE_X2, SK_TG, B_TOK, true> {
         constexpr uint k_even      = RATE_X2 >> 1;
         constexpr uint k_odd       = (RATE_X2 + 1u) >> 1;
         constexpr bool TWO_WORD = (
-            RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+            RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
         constexpr bool NONZERO_OFF = (RATE_X2 != 9u);
 
         const uint n_cb     = pad_K >> 3;
@@ -190,7 +190,7 @@ struct UtqExactCanLoop<CB_ID, RATE_X2, SK_TG, B_TOK, false> {
         constexpr uint k_even      = RATE_X2 >> 1;
         constexpr uint k_odd       = (RATE_X2 + 1u) >> 1;
         constexpr bool TWO_WORD = (
-            RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+            RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
         constexpr bool NONZERO_OFF = (RATE_X2 != 9u);
 
         const uint n_cb     = pad_K >> 3;

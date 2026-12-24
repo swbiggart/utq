@@ -94,6 +94,9 @@ BANNED_LEGACY_STRINGS: tuple[str, ...] = (
 
 ALLOWED_SUPPRESSED_OPTIONS: frozenset[str] = frozenset({
     "--debug",
+    "-q",
+    "--quiet",
+    "--color",
     "--allow-empty-passthrough",
     "--spec-repo-url",
     "--x-handle",

@@ -111,6 +111,22 @@ def env_copy() -> dict[str, str]:
     return dict(os.environ)
 
 
+def env_ci_active() -> bool:
+    """Return True when running inside a CI environment (`CI` truthy or `GITHUB_ACTIONS` set)."""
+    if env_bool("CI", default=False):
+        return True
+    return env_str("GITHUB_ACTIONS") is not None
+
+
+def env_force_color() -> bool:
+    """Return True when `FORCE_COLOR` or `CLICOLOR_FORCE` is non-empty and not `'0'`."""
+    for var in ("FORCE_COLOR", "CLICOLOR_FORCE"):
+        raw = env_str(var)
+        if raw is not None and raw != "0":
+            return True
+    return False
+
+
 def parse_quantize_device_spec(
     raw: str | None,
     gpus: list[int] | None = None,
@@ -163,7 +179,9 @@ __all__ = [
     "env_base_model_dir",
     "env_bool",
     "env_cache_dir",
+    "env_ci_active",
     "env_copy",
+    "env_force_color",
     "env_int",
     "env_path",
     "env_src_dir",

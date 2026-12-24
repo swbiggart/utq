@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import sys
@@ -42,6 +43,12 @@ _INSTALL_HINTS: dict[str, str] = {
         'Install evaluation extras with: pip install "utq[hf]" '
         "(note: 'utq compare' runs in pure Python stdlib without PyTorch)."
     ),
+    "tune": 'Install tuning extras with: pip install "utq[hf]" (and CUDA Toolkit / nvcc for discrete PV updates).',
+    "tune run": 'Install tuning extras with: pip install "utq[hf]" (and CUDA Toolkit / nvcc for discrete PV updates).',
+    "tune build-corpus": 'Install corpus extras with: pip install "utq[hf]" (datasets / huggingface_hub).',
+    "index stats": 'Install PyTorch/safetensors extras with: pip install "utq[hf]" for --ref-dir dequant-diff stats.',
+    "trace-router": 'Install calibration extras with: pip install "utq[hf]".',
+    "bench": "utq bench runs in pure Python stdlib; verify network reachability to --url.",
     "mlx": (
         'Install Apple Silicon MLX extras with: pip install "utq[mlx]" '
         '(or pip install "utq[mlx,vlm]" for vision/VLM models; requires Python 3.11+ on Apple Silicon).'
@@ -74,6 +81,7 @@ Create:
   plan             Compute mixed-precision half-bit allocation from safetensors headers or a UTQ Index
   quantize         Quantize a model layer-by-layer into 16 KiB-aligned utq.v1 shards
   calibrate        Calibrate FP64 Hessians and quantize dense or MoE models in waves
+  tune             Run Hybrid PV-Tuning, build eval-disjoint corpora, or evaluate promotion gates
   finalize         Verify shards and write utq_config.json or assemble a complete checkpoint
 
 Index & Mix:
@@ -103,6 +111,7 @@ Apple Silicon:
 Developer:
   codebooks        Verify and print canonical codebook LUT SHA-256 hashes
   build-encoder    Build and cache libutq_enc.so for the local CUDA GPU
+  completion       Generate shell completion scripts for bash, zsh, or fish
 
 Run 'utq COMMAND --help' for command-specific options and examples.
 Automation / coding agents: run `utq --agent-guide`."""
@@ -282,13 +291,41 @@ def _format_missing_dep_error(cmd_name: str, exc: BaseException) -> str:
     return f"{raw}. {hint}" if raw else f"missing required optional dependency. {hint}"
 
 
-def _emit_cli_error(cmd_name: str, message: str, *, use_json: bool) -> None:
+def _emit_cli_error(
+    cmd_name: str,
+    message: str,
+    *,
+    use_json: bool,
+    code: str | None = None,
+    hint: str | None = None,
+) -> None:
     if use_json:
-        print(json.dumps({"ok": False, "error": message}, indent=2))
+        payload: dict[str, object] = {"ok": False, "error": message}
+        if code:
+            payload["code"] = code
+        if cmd_name:
+            payload["cmd"] = cmd_name
+        if hint:
+            payload["hint"] = hint
+        try:
+            print(json.dumps(payload, indent=2), flush=True)
+        except BrokenPipeError:
+            try:
+                fd = sys.stdout.fileno()
+                dn = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(dn, fd)
+                finally:
+                    os.close(dn)
+            except (AttributeError, OSError):
+                pass
         return
     prefix = f"utq {cmd_name}" if cmd_name else "utq"
     err_tok = style_fail("error:", sys.stderr)
-    print(f"{prefix}: {err_tok} {message}", file=sys.stderr)
+    try:
+        print(f"{prefix}: {err_tok} {message}", file=sys.stderr, flush=True)
+    except BrokenPipeError:
+        pass
 
 
 __all__ = [

@@ -106,7 +106,7 @@ jobs:
           bash scripts/build_wheels.sh --sdist --out-dir dist
           ls -lh dist/
 
-      - name: Smoke-test sdist in fresh zero-dep venv (36/36 conformance)
+      - name: Smoke-test sdist in fresh zero-dep venv (39/39 conformance)
         run: |
           python3 - <<'PY'
           import pathlib, subprocess, tarfile, tempfile
@@ -126,7 +126,7 @@ jobs:
                   tf.extractall(td_p / "src", filter="data")
               src_dir = next((td_p / "src").glob("utq-*"))
               conf_out = subprocess.check_output([py, str(src_dir / "conformance" / "run.py")], text=True)
-              assert "positive=20/20" in conf_out and "negative=16/16" in conf_out
+              assert "positive=21/21" in conf_out and "negative=18/18" in conf_out
               print(f"PASS sdist smoke: {ver} | {conf_out.strip().splitlines()[-1]}")
           PY
 

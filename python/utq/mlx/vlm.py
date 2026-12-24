@@ -506,7 +506,7 @@ def run_mlx_vlm_server(
         vlm_utils = _require_mlx_vlm()
         load_targets.append((vlm_utils, vlm_utils.load))
     orig_load = load_targets[0][1]
-    base_dir_arg = getattr(args, "base_dir", None)
+    base_dir_arg, engram_dir_arg = getattr(args, "base_dir", None), getattr(args, "engram_dir", None)
     allow_unverified = bool(getattr(args, "allow_unverified_base", False))
     revision_arg = getattr(args, "revision", None)
     materialize_emb = bool(getattr(args, "materialize_embedding", False))
@@ -528,6 +528,7 @@ def run_mlx_vlm_server(
         return pkg.load(
             mdir,
             base_dir=base_dir_arg,
+            engram_dir=engram_dir_arg,
             allow_unverified_base=allow_unverified,
             revision=rev,
             trust_remote_code=trc,

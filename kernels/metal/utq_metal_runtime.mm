@@ -51,17 +51,27 @@ struct ProjOffsets {
 static constexpr uint32_t MAX_READER_VERSION = 1u;
 
 static inline bool valid_cb_rate(uint32_t cb, uint32_t r) {
-    if (r < 3u || r > 12u) return false;
+    if (r < 2u || r > 12u) return false;
     return (r <= 7u) ? (cb == 0u) : (cb == 1u || cb == 2u);
 }
 
 static inline uint32_t pair_bit(uint32_t cb, uint32_t r) {
-    return cb * 10u + (r - 3u);
+    if (cb == 0u) return r - 2u;
+    if (cb == 1u) return 6u + (r - 8u);
+    return 11u + (r - 8u);
 }
 
 static inline void decode_pair_bit(uint32_t bit, uint32_t* out_cb, uint32_t* out_r) {
-    *out_cb = bit / 10u;
-    *out_r  = (bit % 10u) + 3u;
+    if (bit < 6u) {
+        *out_cb = 0u;
+        *out_r  = bit + 2u;
+    } else if (bit < 11u) {
+        *out_cb = 1u;
+        *out_r  = (bit - 6u) + 8u;
+    } else {
+        *out_cb = 2u;
+        *out_r  = (bit - 11u) + 8u;
+    }
 }
 
 struct LoadedMoeLayer {
@@ -86,6 +96,8 @@ struct UtqMetalCtx {
     std::string dev_name;
     id<MTLBuffer> lut_f16[3] = {nil, nil, nil};
     id<MTLBuffer> lut_i8[3]  = {nil, nil, nil};
+    id<MTLBuffer> lut_f16_packed = nil;
+    id<MTLBuffer> lut_i8_packed  = nil;
     id<MTLComputePipelineState> pso_prep_bf16 = nil;
     id<MTLComputePipelineState> pso_prep_i8   = nil;
     id<MTLComputePipelineState> pso_sk_red    = nil;
@@ -251,13 +263,20 @@ static UtqMetalCtx* init_metal_ctx_for_path(
     ctx->lib = lib;
     ctx->dev_name = [[dev name] UTF8String];
 
+    int8_t packed_i8[1664];
+    uint16_t packed_f16[1664];
+    const uint32_t packed_offs[3] = {0u, 128u, 640u};
     for (uint32_t cid = 0; cid <= 2; ++cid) {
         int8_t li8[1024]; uint16_t lf16[1024];
         build_signed_luts(cid, li8, lf16);
         uint32_t full = codebook_full_size(cid);
         ctx->lut_i8[cid]  = [dev newBufferWithBytes:li8  length:full     options:MTLResourceStorageModeShared];
         ctx->lut_f16[cid] = [dev newBufferWithBytes:lf16 length:full * 2 options:MTLResourceStorageModeShared];
+        memcpy(packed_i8  + packed_offs[cid], li8,  full);
+        memcpy(packed_f16 + packed_offs[cid], lf16, full * 2u);
     }
+    ctx->lut_i8_packed  = [dev newBufferWithBytes:packed_i8  length:sizeof(packed_i8)  options:MTLResourceStorageModeShared];
+    ctx->lut_f16_packed = [dev newBufferWithBytes:packed_f16 length:sizeof(packed_f16) options:MTLResourceStorageModeShared];
     ctx->pso_prep_bf16 = get_pso(ctx, "utq_prep_bf16_su", err_buf, err_cap);
     ctx->pso_prep_i8   = get_pso(ctx, "utq_prep_i8_su", err_buf, err_cap);
     ctx->pso_sk_red    = get_pso(ctx, "utq_splitk_reduce_f32", err_buf, err_cap);
@@ -449,7 +468,8 @@ extern "C" int utq_metal_load_moe_shard(
                     } else if (![fs isEqualToString:@"lsb_ring"] &&
                                ![fs isEqualToString:@"packed_1bit_u32_signs"] &&
                                ![fs isEqualToString:@"embedding"] &&
-                               ![fs isEqualToString:@"tied_weights"]) {
+                               ![fs isEqualToString:@"tied_weights"] &&
+                               ![fs isEqualToString:@"rate_1p0"]) {
                         munmap(map, fsize); close(fd);
                         set_err(err_buf, err_cap, "Unsupported mandatory feature in required_features_json");
                         return -5;
@@ -542,7 +562,7 @@ extern "C" int utq_metal_load_moe_shard(
                 return -5;
             }
             if (meta[@"bpw_x2"] != nil) {
-                if (!parse_u32_str(meta[@"bpw_x2"], &meta_rate) || meta_rate < 3u || meta_rate > 12u) {
+                if (!parse_u32_str(meta[@"bpw_x2"], &meta_rate) || meta_rate < 2u || meta_rate > 12u) {
                     munmap(map, fsize); close(fd);
                     set_err(err_buf, err_cap, "Invalid bpw_x2 in shard metadata");
                     return -5;
@@ -604,7 +624,7 @@ extern "C" int utq_metal_load_moe_shard(
             rate_map = (NSDictionary*)parsed;
             for (id rk in rate_map) {
                 uint32_t rv_u32 = 0u;
-                if (!parse_u32_str(rate_map[rk], &rv_u32) || rv_u32 < 3u || rv_u32 > 12u) {
+                if (!parse_u32_str(rate_map[rk], &rv_u32) || rv_u32 < 2u || rv_u32 > 12u) {
                     munmap(map, fsize); close(fd);
                     set_err(err_buf, err_cap, "Invalid entry in bpw_x2_map_json");
                     return -5;
@@ -646,7 +666,7 @@ extern "C" int utq_metal_load_moe_shard(
             set_err(err_buf, err_cap, "CLI cb_id conflicts with shard metadata");
             return -5;
         }
-        if ((rate_x2 != 0u && (rate_x2 < 3u || rate_x2 > 12u)) ||
+        if ((rate_x2 != 0u && (rate_x2 < 2u || rate_x2 > 12u)) ||
             (cb_id != 0xFFFFFFFFu && cb_id > 2u)) {
             munmap(map, fsize); close(fd);
             set_err(err_buf, err_cap, "Invalid rate_x2 / cb_id");
@@ -991,7 +1011,7 @@ extern "C" int utq_metal_load_moe_shard(
                 return false;
             }
             uint32_t p_rate = nw / 4u;
-            if (p_rate < 3u || p_rate > 12u) return false;
+            if (p_rate < 2u || p_rate > 12u) return false;
             if (req_rate_x2 != 0u && p_rate != req_rate_x2) {
                 load_err = "CLI rate_x2 conflicts with per-projection trellis width (" + pfx + ")";
                 return false;
@@ -1157,11 +1177,12 @@ extern "C" int utq_metal_load_moe_shard(
                         want_lm = false;
                     }
                 } else {
+                    const bool has_lm_multi = (try_get_pso(ctx, "utq_dec_lm_rag_multi_sk_b1") != nil);
                     for (uint32_t m = pr->pair_mask; m != 0u; m &= (m - 1u)) {
                         uint32_t cb_i = 0u, r_i = 0u;
                         decode_pair_bit(static_cast<uint32_t>(__builtin_ctz(m)), &cb_i, &r_i);
                         if (!try_get_pso(ctx, "utq_transcode_v1_to_lm_r" + std::to_string(r_i)) ||
-                            !try_get_pso(ctx, "utq_dec_lm_rag_sk_cb" + std::to_string(cb_i) + "_r" + std::to_string(r_i) + "_b1")) {
+                            (!has_lm_multi && !try_get_pso(ctx, "utq_dec_lm_rag_sk_cb" + std::to_string(cb_i) + "_r" + std::to_string(r_i) + "_b1"))) {
                             want_lm = false;
                             break;
                         }
@@ -1310,10 +1331,17 @@ extern "C" int utq_metal_load_moe_shard(
                 (void)try_get_pso(ctx, std::string(pre_pfx) + std::to_string(pr->cb_id) + "_r" + std::to_string(pr->rate_x2));
                 (void)try_get_pso(ctx, std::string(pre64_pfx) + std::to_string(pr->cb_id) + "_r" + std::to_string(pr->rate_x2));
             } else {
+                const std::string dec_multi_name = lay.use_lane_major
+                    ? "utq_dec_lm_rag_multi_sk_b1" : "utq_dec_rag_multi_sk_b1";
+                const std::string pre_multi_name = lay.use_lane_major
+                    ? "utq_pre_i8_lm_rag_multi" : "utq_pre_i8_rag_multi";
+                const bool has_dec_multi = (try_get_pso(ctx, dec_multi_name) != nil);
+                (void)try_get_pso(ctx, pre_multi_name);
                 for (uint32_t m = pr->pair_mask; m != 0u; m &= (m - 1u)) {
                     uint32_t cb_i = 0u, r_i = 0u;
                     decode_pair_bit(static_cast<uint32_t>(__builtin_ctz(m)), &cb_i, &r_i);
-                    if (!get_pso(ctx, std::string(dec_rag_pfx) + std::to_string(cb_i) + "_r" + std::to_string(r_i) + "_b1", err_buf, err_cap)) {
+                    if (!has_dec_multi &&
+                        !get_pso(ctx, std::string(dec_rag_pfx) + std::to_string(cb_i) + "_r" + std::to_string(r_i) + "_b1", err_buf, err_cap)) {
                         if (lay.mlocked && lay.map_base) munlock((uint8_t*)lay.map_base + lay.wired_off, lay.wired_len);
                         if (lay.map_base) munmap(lay.map_base, lay.map_len);
                         if (lay.fd >= 0) close(lay.fd);
@@ -1380,6 +1408,15 @@ static int run_moe_decode_chunk(
         }
         [enc setBuffer:pr.e_rate_cb_buf offset:0 atIndex:7];
         [enc setBuffer:pr.e_word_off_buf offset:0 atIndex:8];
+        const std::string dec_multi_name = lay.use_lane_major
+            ? "utq_dec_lm_rag_multi_sk_b1" : "utq_dec_rag_multi_sk_b1";
+        id<MTLComputePipelineState> multi_pso = try_get_pso(ctx, dec_multi_name);
+        if (multi_pso && ctx->lut_f16_packed) {
+            [enc setComputePipelineState:multi_pso];
+            [enc setBuffer:ctx->lut_f16_packed offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 32u, slots, DECODE_SK) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return true;
+        }
         for (uint32_t m = pr.pair_mask; m != 0u; m &= (m - 1u)) {
             uint32_t cb_i = 0u, r_i = 0u;
             decode_pair_bit(static_cast<uint32_t>(__builtin_ctz(m)), &cb_i, &r_i);
@@ -1515,13 +1552,15 @@ extern "C" int utq_metal_moe_forward_f32_ex(
 
         // Check if Metal 4 NAX INT8 prefill PSOs are present in the loaded metallib;
         // on MSL 3.2 (Apple Silicon Metal 3), gracefully fall back to chunked Split-K decode.
-        const std::string pre_pfx     = lay.use_lane_major ? "utq_pre_i8_lm_cb"     : "utq_pre_i8_cb";
-        const std::string pre_rag_pfx = lay.use_lane_major ? "utq_pre_i8_lm_rag_cb" : "utq_pre_i8_rag_cb";
+        const std::string pre_pfx        = lay.use_lane_major ? "utq_pre_i8_lm_cb"        : "utq_pre_i8_cb";
+        const std::string pre_rag_pfx    = lay.use_lane_major ? "utq_pre_i8_lm_rag_cb"    : "utq_pre_i8_rag_cb";
+        const std::string pre_multi_name = lay.use_lane_major ? "utq_pre_i8_lm_rag_multi" : "utq_pre_i8_rag_multi";
         const bool any_ragged = (lay.gate.is_ragged || lay.up.is_ragged || lay.down.is_ragged);
         auto has_prefill_for = [&](const ProjOffsets& pr) -> bool {
             if (!pr.is_ragged) {
                 return try_get_pso(ctx, pre_pfx + std::to_string(pr.cb_id) + "_r" + std::to_string(pr.rate_x2)) != nil;
             }
+            if (ctx->lut_i8_packed && try_get_pso(ctx, pre_multi_name) != nil) return true;
             for (uint32_t m = pr.pair_mask; m != 0u; m &= (m - 1u)) {
                 uint32_t cb_i = 0u, r_i = 0u;
                 decode_pair_bit(static_cast<uint32_t>(__builtin_ctz(m)), &cb_i, &r_i);
@@ -1639,6 +1678,13 @@ extern "C" int utq_metal_moe_forward_f32_ex(
             }
             [enc setBuffer:pr.e_rate_cb_buf offset:0 atIndex:8];
             [enc setBuffer:pr.e_word_off_buf offset:0 atIndex:9];
+            id<MTLComputePipelineState> multi_pso = try_get_pso(ctx, pre_multi_name);
+            if (multi_pso && ctx->lut_i8_packed) {
+                [enc setComputePipelineState:multi_pso];
+                [enc setBuffer:ctx->lut_i8_packed offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(grid_n, n_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             for (uint32_t m = pr.pair_mask; m != 0u; m &= (m - 1u)) {
                 uint32_t cb_i = 0u, r_i = 0u;
                 decode_pair_bit(static_cast<uint32_t>(__builtin_ctz(m)), &cb_i, &r_i);

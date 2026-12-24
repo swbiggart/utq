@@ -22,6 +22,7 @@ sys.path.insert(0, str(UTQ_ROOT / "reference"))
 from utq.pack import (  # noqa: E402
     UTQ_ALIGN,
     UTQ_BIT_ORDER,
+    UTQ_FEATURE_RATE_1P0,
     UTQ_MIN_READER_VERSION,
     UTQ_MUL_CONST,
     TensorWriteSpec,
@@ -141,9 +142,9 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
     negative_index: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
-    # 1..15: All 15 canonical (cb_id, bpw_x2) pairs (dense 32x128)
+    # 1..16: All 16 canonical (cb_id, bpw_x2) pairs (dense 32x128, incl. additive 1.0 bpw)
     # ------------------------------------------------------------------
-    valid_pairs = [(0, r) for r in range(3, 8)] + [(1, r) for r in range(8, 13)] + [(2, r) for r in range(8, 13)]
+    valid_pairs = [(0, r) for r in range(2, 8)] + [(1, r) for r in range(8, 13)] + [(2, r) for r in range(8, 13)]
     for idx, (cid, rx2) in enumerate(valid_pairs):
         rng = _Lcg(0x10000 + cid * 100 + rx2)
         name = f"pair_cb{cid}_r{rx2:02d}"
@@ -156,6 +157,7 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
         x_in = [rng.f32_signed() for _ in range(K)]
 
         shard_name = f"{name}.safetensors"
+        pair_feats = ["lsb_ring", "packed_1bit_u32_signs", UTQ_FEATURE_RATE_1P0] if rx2 == 2 else None
         write_aligned_safetensors_streaming(
             pos_dir / shard_name,
             [
@@ -163,7 +165,7 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
                 TensorWriteSpec(f"{pfx}.scales", "F32", [N], sr_b),
                 TensorWriteSpec(f"{pfx}.signs", "U32", [K // 32], su_b),
             ],
-            metadata=_base_meta({pfx: cid}, {pfx: rx2}),
+            metadata=_base_meta({pfx: cid}, {pfx: rx2}, req_feats=pair_feats),
         )
         q_b, wrot_b = decode_codes_and_wrot_bytes(tw_b, tshape, sr_b, cid, luts=luts, use_numpy=False)
         y_ref = ref_matvec_f64(tw_b, tshape, sr_b, su_b, [K // 32], cid, x_in, luts=luts, use_numpy=False)
@@ -496,12 +498,12 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
     )
     negative_index.append({"id": "neg_unknown_cb_id", "path": f"negative/{n1}", "kind": "shard", "reason": "unknown cb_id=3"})
 
-    # N2: invalid bpw_x2 = 2
-    n2 = "neg_bpw_x2_2.safetensors"
+    # N2: invalid bpw_x2 = 1
+    n2 = "neg_bpw_x2_1.safetensors"
     write_aligned_safetensors_streaming(
-        neg_dir / n2, _small_specs(2), metadata=_base_meta({"proj": 0}, {"proj": 2})
+        neg_dir / n2, _small_specs(1), metadata=_base_meta({"proj": 0}, {"proj": 1})
     )
-    negative_index.append({"id": "neg_bpw_x2_2", "path": f"negative/{n2}", "kind": "shard", "reason": "bpw_x2=2 < 3"})
+    negative_index.append({"id": "neg_bpw_x2_1", "path": f"negative/{n2}", "kind": "shard", "reason": "bpw_x2=1 < 2"})
 
     # N3: invalid bpw_x2 = 13
     n3 = "neg_bpw_x2_13.safetensors"
@@ -660,6 +662,30 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
         "kind": "dir",
         "shard_valid": True,
         "reason": "unsupported rot_out=true in utq_config.json",
+    })
+
+    # N17: invalid (bpw_x2=2, cb_id=1) pairing
+    n17 = "neg_invalid_pair_r2_cb1.safetensors"
+    write_aligned_safetensors_streaming(
+        neg_dir / n17, _small_specs(2), metadata=_base_meta({"proj": 1}, {"proj": 2})
+    )
+    negative_index.append({
+        "id": "neg_invalid_pair_r2_cb1",
+        "path": f"negative/{n17}",
+        "kind": "shard",
+        "reason": "invalid (bpw_x2=2, cb=1)",
+    })
+
+    # N18: invalid (bpw_x2=2, cb_id=2) pairing
+    n18 = "neg_invalid_pair_r2_cb2.safetensors"
+    write_aligned_safetensors_streaming(
+        neg_dir / n18, _small_specs(2), metadata=_base_meta({"proj": 2}, {"proj": 2})
+    )
+    negative_index.append({
+        "id": "neg_invalid_pair_r2_cb2",
+        "path": f"negative/{n18}",
+        "kind": "shard",
+        "reason": "invalid (bpw_x2=2, cb=2)",
     })
 
     manifest = {

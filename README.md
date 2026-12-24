@@ -1,23 +1,23 @@
 # utq
 
 [![PyPI](https://img.shields.io/pypi/v/utq.svg)](https://pypi.org/project/utq/)
-[![Conformance](https://img.shields.io/badge/conformance-36%2F36%20vectors-0f766e.svg)](conformance/run.py)
+[![Conformance](https://img.shields.io/badge/conformance-39%2F39%20vectors-0f766e.svg)](conformance/run.py)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-475569.svg)](LICENSE)
 [![Follow @woolsey on X](https://img.shields.io/badge/Follow-%40woolsey-111827?logo=x&logoColor=white)](https://x.com/woolsey)
 
 **Encode a model once. Run the same files on NVIDIA and Apple Silicon.**
 
-Unified Trellis Quantization (`utq.v1`) is an open Apache-2.0 trellis quantizer and cross-platform runtime. It encodes dense and MoE Hugging Face checkpoints at 1.5–6.0 bpw in half-bit steps and stores the result in standard `.safetensors` files that run unmodified on NVIDIA CUDA (vLLM, Transformers, C ABI) and Apple Silicon (oMLX, MLX, Metal C ABI). The core CLI and verifier have zero required dependencies on Python 3.9+.
+Unified Trellis Quantization (`utq.v1`) is an open Apache-2.0 trellis quantizer and cross-platform runtime. It encodes dense and MoE Hugging Face checkpoints at 1.0–6.0 bpw in half-bit steps (with `1.0 bpw` using the additive `"rate_1p0"` feature flag on codebook 0) and stores the result in standard `.safetensors` files that run unmodified on NVIDIA CUDA (vLLM, Transformers, C ABI) and Apple Silicon (oMLX, MLX, Metal C ABI). The core CLI and verifier have zero required dependencies on Python 3.9+.
 
 [Encode a model](#encode-a-model) · [Custom mixes](#mix-budgets-and-domains-on-cpu) · [Run a checkpoint](#run-a-utq-checkpoint) · [Format](#how-utqv1-works) · [Reference results](#reference-results) · [CLI](docs/cli.md) · [FAQ](docs/faq.md)
 
 ## Install
 
 ```bash
-pip install utq==0.1.1               # core CLI, plan, doctor, serve, bench, verify (stdlib only)
-pip install "utq[hf]==0.1.1"         # calibrate, quantize, eval, Transformers loader
-pip install "utq[hub]==0.1.1"        # Hugging Face Hub repo IDs in mix, index, and search
-pip install "utq[mlx,vlm]==0.1.1"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
+pip install utq==0.2.0               # core CLI, plan, doctor, serve, bench, verify (stdlib only)
+pip install "utq[hf]==0.2.0"         # calibrate, quantize, eval, Transformers loader
+pip install "utq[hub]==0.2.0"        # Hugging Face Hub repo IDs in mix, index, and search
+pip install "utq[mlx,vlm]==0.2.0"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
 ```
 
 Wheels cover Linux and WSL2 x86_64 (CUDA sm_80–sm_120) and macOS 15+ arm64; other platforms build from sdist. Encoding on NVIDIA needs the full CUDA Toolkit (`nvcc` and `cuda_runtime.h`). Coding agents: run `utq --agent-guide` for the operator guide and approval rules.
@@ -125,7 +125,7 @@ More: [CLI reference](docs/cli.md) · [Reproducibility](docs/reproducibility.md)
 The example below uses [Qwen4-35B-A3B-UTQ-Sources](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-Sources) (7 uniform source checkpoints from 2.0 to 5.0 bpw, an index with 12 domain router profiles, and 3 published recipes):
 
 ```bash
-# Requires: pip install "utq[hub]==0.1.1" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.2.0" "numpy>=1.24"
 # Prerequisites for assembly/finalize:
 #   hf download swbiggart/Qwen4-35B-A3B-UTQ-Sources --revision 3.5bpw --local-dir ./qwen4-utq-3.5bpw
 #   hf download Qwen/Qwen4-35B-A3B --local-dir ./Qwen4-35B-A3B
@@ -166,17 +166,17 @@ Every example accepts a local directory or a Hugging Face repo ID. Run `utq doct
 **NVIDIA CUDA (vLLM).** Install vLLM separately (`vllm >= 0.8.0` for plugin auto-detection; Qwen4 runs in `vllm/vllm-openai:nightly-x86_64` or `vllm/vllm-openai:qwen4` with NVIDIA Container Toolkit).
 
 ```bash
-pip install utq==0.1.1
+pip install utq==0.2.0
 vllm serve ./model-utq-16g --trust-remote-code --max-model-len 16384
 ```
 
 **Apple Silicon (oMLX or MLX).** Requires an arm64 Mac, macOS 15+, and Python 3.11+. `--model-dir` takes the parent directory of downloaded checkpoints (set `UTQ_OMLX_TRUST_DIR` for checkpoints requiring custom model code).
 
 ```bash
-python -m pip install --no-deps utq==0.1.1    # into an existing oMLX 0.8.7 environment
+python -m pip install --no-deps utq==0.2.0    # into an existing oMLX 0.8.7 environment
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
-pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar   # standalone MLX (tiktoken/xgrammar for Qwen4)
+pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar   # standalone MLX (tiktoken/xgrammar for Qwen4)
 utq mlx generate ./model-utq-16g --trust-remote-code -p "Write a Python LRU cache." -n 128
 ```
 
@@ -196,20 +196,22 @@ Pre-encoded Qwen4 checkpoints, 16 GB GPU flags, oMLX trust settings, and PLE pla
 
 ![utq.v1 shard anatomy, decode pipeline, and four readers](docs/img/shard-anatomy.svg)
 
-- **Encode.** Random sign flips and a block-128 Walsh–Hadamard rotation make weights near-Gaussian. Viterbi search, block-8 LDLQ, and a closed-form FP64 scale refit find a low-error 16-bit trellis path.
+- **Encode.** Random sign flips and a block-128 Walsh–Hadamard rotation make weights near-Gaussian. Viterbi search, block-8 LDLQ, sequential QEP (`--mode sequential`), and a closed-form FP64 scale refit find a low-error 16-bit trellis path. Optional Hybrid PV-Tuning (`utq tune run` / `--pv-tune`) applies Stage-1 block PV and Stage-2 end-to-end top-K KL polish gated by `utq tune gate`.
 - **Decode.** A rolling 16-bit state indexes three analytic int8 Gaussian codebooks (1,664 bytes in `spec/luts.bin`). Tiles are 32×8 and decode independently.
-- **Stable ABI.** `utq.v1` rotates inputs only, so tensor parallelism needs no requantization. Additive extensions (`per_expert_bpw`, `nf4_ple_gs64`, `int8_gs64`, `nf4_mtp_gs64`) are declared in `required_features` and fail closed in readers that lack them.
+- **Stable ABI.** `utq.v1` rotates inputs only, so tensor parallelism needs no requantization. Additive extensions (`rate_1p0`, `per_expert_bpw`, `nf4_ple_gs64`, `int8_gs64`, `nf4_mtp_gs64`) are declared in `required_features` and fail closed in readers that lack them.
 
-**Building a reader?** Run `python3 conformance/run.py` (36 vectors). See [SPEC.md](SPEC.md), [INTEGRATING.md](INTEGRATING.md), [spec/extensions.md](spec/extensions.md), [docs/aux-extensions.md](docs/aux-extensions.md), and the [C++17 reference](include/utq_v1.h), [CUDA](kernels/cuda/utq_cuda_runtime.h), and [Metal](kernels/metal/utq_metal_runtime.h) headers.
+**Building a reader?** Run `python3 conformance/run.py` (39 vectors). See [SPEC.md](SPEC.md), [INTEGRATING.md](INTEGRATING.md), [spec/extensions.md](spec/extensions.md), [docs/aux-extensions.md](docs/aux-extensions.md), and the [C++17 reference](include/utq_v1.h), [CUDA](kernels/cuda/utq_cuda_runtime.h), and [Metal](kernels/metal/utq_metal_runtime.h) headers.
 
 ## Reference results
 
 ![Multi-domain KL against pure-text size for 39 Qwen4-35B-A3B checkpoints](docs/benchmarks/img/qwen4-35b-a3b-multi-domain.svg)
 
+- **UTQ 0.2.0 quality receipts (Qwen4-35B-A3B).** On the 70-prompt, 10-domain QuantMark v1.0 `fast_core` split with deployed `nf4_ple_gs64` (10.13 GiB PLE), `utq 0.2.0` reaches **76.55%** (`0.267258` KL, `7.825 GiB` decoder VRAM, 3-way `PROMOTE`, `10/10` domains improved) at `8 GB`, **90.75%** (`0.097074` KL, `11.833 GiB` decoder VRAM, 3-way `PROMOTE`, `10/10` domains improved) at `12 GB`, and **94.95%** (`0.051792` KL, `15.853 GiB` decoder VRAM, pre-PV joint mix retained by the strict 3-way gate) at `16 GB`.
+
 - **Quality (matched BF16-PLE control & deployed NF4 PLE).** On Qwen4-35B-A3B (39 checkpoints, sized by pure-text tensor bytes), UTQ sits on the Multi-domain KL frontier ahead of EXL3, GGUF, NVFP4, and MLX across the sampled 3.0–4.7 bpw tiers. Under the matched BF16-PLE control, 4.0bpw-19G beats EXL3 4.17 (−10.7% Multi-domain / −2.3% WT2 at −0.07 GiB smaller) and oMLX oQ4h-mtp (−7.4% at −1.78 GiB smaller; 4.5bpw, within 1.2% pure-text size, cuts −25.3% / −22.0% WT2), while 4.7bpw-22G cuts −43.8% vs NVFP4, −18.9% vs UD-Q4_K_M, −15.3% vs QUASAR Q4_K_XL, and −12.9% vs FITQ 5.00\* (all strictly smaller pure-text payloads). Shipped group-64 NF4 PLE (10.13 GiB) saves 28.0 GiB vs BF16 PLE (8.94 GiB vs FP8) for +0.00029 to +0.00087 nats Multi-domain KL; on deployed 4-bit PLE head-to-head, 4.0bpw-19G beats oQ4h-mtp by −6.5% Multi-domain KL (+1.3% WT2 tie).
 - **Speed (0.1.0 / 0.1.1 wheels).** 4.0bpw-19G decodes at 248.0 tok/s (342.6 MTP-1 at 84.0% accept, 912 C=8, 260K aggregate KV, 15.5 GiB RSS) on RTX 5090 under vLLM (`nightly`), 227.1–238.3 tok/s (311.5–333.6 MTP-1, 16.5K long PF at +11.6% via dynamic cuBLAS grouped GEMM, 18.1K at 4.4K via `utq bench`) on RTX PRO 6000, 163.1 tok/s (217.5 MTP-1, 17.4K long PF, +20.0% cuBLAS) on H100 PCIe, 133.1 tok/s (186.8 MTP-1, 493K KV) on A100 SXM4, and 103.1 tok/s (117.4 MTP) on M5 Max under `utq omlx serve`. 3.6bpw-18G runs Full VLM at 196.4 tok/s (38.2K KV) on RTX 4090, 131.4 tok/s (44.5K KV; 3.0bpw-16G: 142.0 tok/s, 129.5K KV) on RTX 3090, and 54.7 tok/s (3.0 GiB process RSS snapshot, +0 MB swap, 2.2–3.5× lower RSS than native oQh) on a 48 GB M4 Pro; 2.0bpw-12G fits 16 GB RTX 5080 (LM-only, 208.5 tok/s, 48.4K KV). CUDA C=1 rates include TTFT (3-trial single-prompt median); Mac oMLX C=1 rates exclude TTFT (7-prompt pooled). KV counts report total allocated cache across concurrent requests (12K/16K max request length).
 - **Where peers lead & method.** TFQ\* (Apache-2.0) achieves lower weight-only KL via sequential calibration and Q8 dense layers (\*TFQ and FITQ are scored weight-only with BF16 activations; native TensorFold and FITQ runtimes use INT8 activations), NVFP4 leads CUDA C=8 (980 tok/s) and prefill, and native oMLX oQh leads Apple decode (133–136 tok/s M5 Max, 66–68 tok/s M4 Pro). All 36 CUDA-evaluated checkpoints share one frozen BF16-PLE teacher cache (`max|Δteacher_nll| = 0.0`; 360 Multi-domain / 253K tok + 580 WT2 / 148K tok); the 3 MLX-evaluated oQh rows match `panel_sha256` and tokens within 0.00112 (Multi-domain) and 0.00030 (WT2).
-- **Pre-encoded reference checkpoints.** Six Qwen4-35B-A3B checkpoints (2.0–5.0 bpw) and `UTQ-Sources` are in the [HF collection](https://huggingface.co/collections/swbiggart/utq-unified-trellis-quantization-6b2287ded0b837e24f108743). [Choose a checkpoint](docs/hardware-guide.md) · [Full benchmarks and hardware tables](docs/benchmarks/qwen4-35b-a3b.md)
+- **Pre-encoded reference checkpoints.** Six Qwen4-35B-A3B checkpoints (2.0–5.0 bpw) and `UTQ-Sources` are in the [HF collection](https://huggingface.co/collections/swbiggart/utq-unified-trellis-quantization-6b2287ded0b837e24f108743). [Choose a checkpoint](docs/hardware-guide.md) · [Qwen4-35B-A3B](docs/benchmarks/qwen4-35b-a3b.md)
 
 ## Backends
 

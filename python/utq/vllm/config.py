@@ -19,7 +19,6 @@ from .._core.model_specs import (
     is_mtp_key,
     is_replaced_by_utq,
     is_utq_packed_tensor,
-    is_visual_key,
     read_config_tie_word_embeddings,
 )
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR, POLICY_VLLM, open_overlay_base, reject_untrusted_config_keys
@@ -35,7 +34,10 @@ from .compat import (
     _import_vllm_fused_moe_types,
     _load_overlay_base_config_meta,
     _make_unquantized_moe_method,
+    _record_utq_layer_loaded_impl,
+    _resolve_target_embed_dtype_impl,
     _resolve_vllm_base_quant_method,
+    _vllm_config_has_ple_layers,
 )
 from .replay import configure as configure_replay
 from .resolve import (
@@ -136,6 +138,7 @@ def _make_vllm_config_class(
             self.tie_word_embeddings: bool = False
             self._cfg_tie_word_embeddings: bool | None = None
             self._has_hf_config: bool = False
+            self._has_ple_layers: bool = bool(getattr(self, "ple_embedding_dtype", None))
             self._load_state: _UTQLoadState | None = None
             self._base_quant_config_cache: Any = None
             self._install_runtime_hooks()
@@ -335,6 +338,9 @@ def _make_vllm_config_class(
             self.packaging_mode = str(utq_cfg["packaging_mode"])
             self.min_reader_version = int(utq_cfg["min_reader_version"])
             configure_aux(self, utq_cfg)
+            self._has_ple_layers = bool(getattr(self, "ple_embedding_dtype", None)) or _vllm_config_has_ple_layers(
+                hf_config, cfg_probe_dir
+            )
             self.tensors = dict(tensors_cfg)
             self.passthrough_tensors = passthrough_list
             self._cfg_tie_word_embeddings = cfg_tie
@@ -418,55 +424,13 @@ def _make_vllm_config_class(
             return linear_cls(self, prefix, specs, is_lm_head=is_lm_head)
 
         def _resolve_target_embed_dtype(self) -> Any:
-            import torch
-
-            try:
-                from vllm.config import get_current_vllm_config_or_none
-
-                vcfg = get_current_vllm_config_or_none()
-                if vcfg is not None and getattr(vcfg.model_config, "dtype", None) is not None:
-                    return vcfg.model_config.dtype
-            except Exception:
-                pass
-            return torch.bfloat16
+            return _resolve_target_embed_dtype_impl()
 
         def _verify_passthrough_completeness(self) -> None:
             _verify_passthrough_completeness_impl(self, self._state())
 
         def _record_utq_layer_loaded(self, sub_specs: list[tuple[str, dict[str, Any]]]) -> None:
-            state = self._state()
-            newly_loaded = False
-            for ckpt_pfx, _ in sub_specs:
-                if ckpt_pfx not in state.loaded_utq_prefixes:
-                    state.loaded_utq_prefixes.add(ckpt_pfx)
-                    newly_loaded = True
-            if newly_loaded:
-                state.loaded_utq_layers += 1
-            if state.loaded_utq_layers >= state.expected_utq_layers and not state.completeness_verified:
-                expected_utq = {
-                    pfx for pfx, info in self.tensors.items()
-                    if str(info.get("kind")) in ("dense", "moe") and not is_visual_key(pfx)
-                } | state.native_embeddings
-                missing_utq = sorted(expected_utq - state.loaded_utq_prefixes)
-                if missing_utq:
-                    raise ValueError(
-                        f"UTQ completeness check failed: {len(missing_utq)} UTQ tensor(s) in utq_config.json "
-                        f"were never loaded into vLLM (first 8: {missing_utq[:8]})"
-                    )
-                is_dummy_load = False
-                try:
-                    from vllm.config import get_current_vllm_config_or_none
-
-                    vcfg = get_current_vllm_config_or_none()
-                    is_dummy_load = vcfg is not None and getattr(vcfg.load_config, "load_format", None) == "dummy"
-                except Exception:
-                    pass
-                if not state.stream_completed and not is_dummy_load:
-                    raise ValueError(
-                        "UTQ completeness check failed: checkpoint weight stream did not run before "
-                        "process_weights_after_loading(); passthrough weights may be uninitialized."
-                    )
-                state.completeness_verified = True
+            _record_utq_layer_loaded_impl(self, sub_specs)
 
         def _make_weights_transform(self) -> Callable[[Iterable[tuple[str, Any]]], Iterable[tuple[str, Any]]]:
             def _transform(weights: Iterable[tuple[str, Any]]) -> Iterable[tuple[str, Any]]:
