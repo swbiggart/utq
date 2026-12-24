@@ -230,6 +230,8 @@ def _sanitize_recipe_for_hf(
         sv = recipe.get(sk)
         if isinstance(sv, str) and _SAFE_TOKEN_RX.fullmatch(sv):
             clean[sk] = sv
+    if recipe.get("budget_scope") in ("total_resident", "routed_shards_only"):
+        clean["budget_scope"] = str(recipe["budget_scope"])
     for fk in (
         "avg_quant_bpw",
         "target_gib",
@@ -270,9 +272,14 @@ def _sanitize_recipe_for_hf(
             if isinstance(cname, str) and _SAFE_TOKEN_RX.fullmatch(cname) and isinstance(cspec, dict)
         }
 
-    comp_warnings = budget_component_warnings(clean) if include_overlay_warnings else []
+    comp_warnings = list(budget_component_warnings(clean)) if include_overlay_warnings else []
+    if clean.get("budget_scope") == "routed_shards_only":
+        comp_warnings.append(
+            "Index declares no base_components and fixed_non_routed_bytes=0; "
+            "budget caps layer shard bytes only (excludes lm_head, passthrough, vision, MTP, and PLE)."
+        )
     if comp_warnings:
-        clean["warnings"] = comp_warnings
+        clean["warnings"] = list(dict.fromkeys(comp_warnings))
 
     validate_recipe_doc(clean, allow_local=False, allow_redacted=has_local)
     clean["recipe_sha256"] = canonical_json_sha256(clean)

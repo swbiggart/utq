@@ -299,3 +299,57 @@ def _verify_finalized_mix_shas(odir: pathlib.Path, expected_shas: dict[str, str]
             raise ValueError(
                 f"Finalization manifest mismatch for {fn!r}: indexed sha={matched_sha!r} != assembled {exp_sha!r}"
             )
+
+
+def _download_whole_layer_shard(
+    source: dict[str, Any],
+    lkey: str,
+    dst_p: pathlib.Path,
+    odir: pathlib.Path,
+    *,
+    compat_fp: str,
+    hf_token: str | None,
+    url_resolver: Any,
+    api: Any,
+    repo_info_cache: dict[tuple[str, str], dict[str, tuple[int, str | None]] | None],
+) -> tuple[str, dict[str, Any], int, int]:
+    """Download and verify one whole-layer shard with a single retry on `RemoteShardChangedError`."""
+    from ._helpers import _verify_whole_layer_shard
+    from ._verify import _verify_remote_shard_pin
+    from .range_io import RemoteShardChangedError, _open_source_shard
+
+    sinfo = source["shards"][lkey]
+    bytes_fetched = 0
+    http_requests = 0
+    for _shard_try in range(2):
+        src = _open_source_shard(
+            source, str(sinfo["filename"]), hf_token=hf_token, url_resolver=url_resolver
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_p.name}.", suffix=".tmp", dir=str(odir))
+        os.close(fd)
+        tmp_p = pathlib.Path(tmp_name)
+        try:
+            src.stream_full_to(tmp_p, int(sinfo["size_bytes"]))
+            sha_now = _sha256_file(tmp_p)
+            _verify_remote_shard_pin(
+                source, lkey, src, api=api, repo_info_cache=repo_info_cache,
+                hf_token=hf_token, url_resolver=url_resolver, precomputed_sha=sha_now,
+            )
+            wmeta = _verify_whole_layer_shard(tmp_p, lkey, source, compat_fp, precomputed_sha=sha_now)
+            assert_safe_output_file(dst_p, f"layers[{lkey}]", root=odir)
+            os.replace(tmp_p, dst_p)
+            bytes_fetched += src.bytes_fetched
+            http_requests += src.http_requests
+            return sha_now, wmeta, bytes_fetched, http_requests
+        except RemoteShardChangedError:
+            bytes_fetched += src.bytes_fetched
+            http_requests += src.http_requests
+            if tmp_p.exists():
+                tmp_p.unlink()
+            if _shard_try == 1:
+                raise
+        except Exception:
+            if tmp_p.exists():
+                tmp_p.unlink()
+            raise
+    raise RuntimeError(f"Exhausted retries downloading whole-layer shard for layer {lkey}")

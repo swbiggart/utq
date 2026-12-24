@@ -244,7 +244,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
 
     _validate_post_quant_pv_tune_args(args)
     progress_jsonl = resolve_progress_jsonl(args, "utq quantize(--progress-jsonl)")
-    if resolved_plugin is None:
+    if resolved_plugin is None or bool(getattr(args, "pv_tune", False)):
         for req_pkg in ("torch", "numpy", "safetensors"):
             if importlib.util.find_spec(req_pkg) is None:
                 raise ModuleNotFoundError(f"No module named {req_pkg!r}", name=req_pkg)

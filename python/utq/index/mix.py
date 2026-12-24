@@ -2,10 +2,8 @@
 """Hardened resumable coalesced HTTP Range & local checkpoint mixing (`utq mix`)."""
 from __future__ import annotations
 
-import os
 import pathlib
 import sys
-import tempfile
 import time
 from typing import Any, Callable
 
@@ -25,7 +23,7 @@ from ..pack import (
 from ..pack.index_schemas import budget_component_warnings
 from ._carrier import (
     _MIX_STATE_FILE, _check_pre_finalize_shards, _copy_aux_shard_file, _copy_dense_carrier_aux_shards,
-    _load_mix_state, _local_source_live_sha, _resolve_joint_carrier_plan,
+    _download_whole_layer_shard, _load_mix_state, _local_source_live_sha, _resolve_joint_carrier_plan,
     _resolve_joint_carrier_shas, _verify_finalized_mix_shas,
 )
 from ._rate_compat import (
@@ -45,7 +43,6 @@ from ._helpers import (
     _sha256_file,
     _validate_no_source_output_overlap,
     _verify_base_dir_identity,
-    _verify_remote_shard_pin,
     _verify_whole_layer_shard,
 )
 from ._local_base import LocalCheckpointInfo, inspect_local_checkpoint, validate_local_config_matches_sources
@@ -62,7 +59,7 @@ from ._local_reuse import (
 )
 from ._mix_shard import _mix_combined_shard  # noqa: F401
 from ._progress import MixHorizonTUI
-from .range_io import _open_source_shard, close_thread_keepalive_conns
+from .range_io import RemoteShardChangedError, close_thread_keepalive_conns
 
 
 def _build_all_local_plans(
@@ -320,7 +317,12 @@ def mix_from_recipe(
         )
 
     sel_comps = recipe.get("selected_components") or {}
-    warnings = [] if local_info is not None else budget_component_warnings(recipe)
+    ov_warns = set(budget_component_warnings(recipe))
+    rec_warns = [str(w) for w in (recipe.get("warnings") or []) if isinstance(w, str) and w]
+    if local_info is not None:
+        warnings = [w for w in rec_warns if w not in ov_warns]
+    else:
+        warnings = list(dict.fromkeys([*rec_warns, *ov_warns]))
     if dry_run:
         dry_out: dict[str, Any] = {
             "ok": True, "dry_run": True, "out_dir": str(raw_odir),
@@ -432,29 +434,13 @@ def mix_from_recipe(
                     layer_metas.append((dst_p.name, wmeta))
                 elif mode == "whole_layer" and layer_carrier is None and lplan is None:
                     dk = str(lspec["source"])
-                    sinfo = sources[dk]["shards"][lkey]
-                    src = _open_source_shard(
-                        sources[dk], str(sinfo["filename"]), hf_token=hf_token, url_resolver=url_resolver
+                    sha_now, wmeta, bf, hr = _download_whole_layer_shard(
+                        sources[dk], lkey, dst_p, odir, compat_fp=compat_fp,
+                        hf_token=hf_token, url_resolver=url_resolver,
+                        api=_api, repo_info_cache=repo_info_cache,
                     )
-                    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_p.name}.", suffix=".tmp", dir=str(odir))
-                    os.close(fd)
-                    tmp_p = pathlib.Path(tmp_name)
-                    try:
-                        src.stream_full_to(tmp_p, int(sinfo["size_bytes"]))
-                        sha_now = _sha256_file(tmp_p)
-                        _verify_remote_shard_pin(
-                            sources[dk], lkey, src, api=_api, repo_info_cache=repo_info_cache,
-                            hf_token=hf_token, url_resolver=url_resolver, precomputed_sha=sha_now,
-                        )
-                        wmeta = _verify_whole_layer_shard(tmp_p, lkey, sources[dk], compat_fp, precomputed_sha=sha_now)
-                        assert_safe_output_file(dst_p, f"layers[{lkey}]", root=odir)
-                        os.replace(tmp_p, dst_p)
-                    except Exception:
-                        if tmp_p.exists():
-                            tmp_p.unlink()
-                        raise
-                    bytes_fetched += src.bytes_fetched
-                    http_requests += src.http_requests
+                    bytes_fetched += bf
+                    http_requests += hr
                     layer_metas.append((dst_p.name, wmeta))
                 else:
                     eff_lspec = lspec
@@ -469,14 +455,24 @@ def mix_from_recipe(
                             )
                         )
                         eff_lspec = {"mode": "per_projection", "projections": {r: dk_wl for r in roles_wl}}
-                    st = _mix_combined_shard(
-                        eff_lspec, lkey, sources, dst_p, expected_compat_fp=compat_fp,
-                        recipe_sha=recipe_sha, hf_token=hf_token, url_resolver=url_resolver,
-                        api=_api, repo_info_cache=repo_info_cache,
-                        dense_carrier_dir=layer_carrier,
-                        local_info=local_info, local_plan=lplan, expert_hashes=expert_hashes,
-                        expected_carrier_sha=joint_carrier_shas.get(lkey),
-                    )
+                    for _shard_try in range(2):
+                        tstats: dict[str, int] = {}
+                        try:
+                            st = _mix_combined_shard(
+                                eff_lspec, lkey, sources, dst_p, expected_compat_fp=compat_fp,
+                                recipe_sha=recipe_sha, hf_token=hf_token, url_resolver=url_resolver,
+                                api=_api, repo_info_cache=repo_info_cache,
+                                dense_carrier_dir=layer_carrier,
+                                local_info=local_info, local_plan=lplan, expert_hashes=expert_hashes,
+                                expected_carrier_sha=joint_carrier_shas.get(lkey),
+                                transfer_stats=tstats,
+                            )
+                            break
+                        except RemoteShardChangedError:
+                            bytes_fetched += tstats.get("bytes_fetched", 0)
+                            http_requests += tstats.get("http_requests", 0)
+                            if _shard_try == 1:
+                                raise
                     sha_now = _sha256_file(dst_p)
                     local_shas = dict(st["local_source_shas"])
                     bytes_fetched += int(st["bytes_fetched"])

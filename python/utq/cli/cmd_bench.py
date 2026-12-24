@@ -15,6 +15,7 @@ from .cmd_doctor import detect_hardware
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_REDIRECTS = 5
+_FAILURE_FINISH_REASONS = frozenset({"error", "failed", "abort", "aborted", "cancelled", "canceled"})
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -173,7 +174,10 @@ def _run_stream_once(
             usage = event["usage"]
         choices = event.get("choices") or []
         if choices and isinstance(choices[0], dict):
-            if choices[0].get("finish_reason") is not None:
+            raw_fr = choices[0].get("finish_reason")
+            if raw_fr is not None:
+                if str(raw_fr).strip().lower() in _FAILURE_FINISH_REASONS:
+                    raise RuntimeError(f"Stream terminated with failure finish_reason={raw_fr!r} from {url}")
                 saw_finish_reason = True
             delta = choices[0].get("delta") or {}
             piece = (

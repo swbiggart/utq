@@ -616,9 +616,12 @@ class TestRangeRetryAndProgress(unittest.TestCase):
         class _FakeResp:
             status = 206
 
-            def __init__(self, body: bytes, start: int, total: int) -> None:
+            def __init__(self, body: bytes, start: int, total: int, etag: str = '"same-obj-v1"') -> None:
                 self._body = body
-                self.headers = {"Content-Range": f"bytes {start}-{start + len(body) - 1}/{total}"}
+                self.headers = {
+                    "Content-Range": f"bytes {start}-{start + len(body) - 1}/{total}",
+                    "ETag": etag,
+                }
 
             def read(self, n: int = -1) -> bytes:
                 return self._body

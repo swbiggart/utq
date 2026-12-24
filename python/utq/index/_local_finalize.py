@@ -189,6 +189,7 @@ def stage_and_finalize_local_complete(
     clean_recipe = _sanitize_recipe_for_hf(
         recipe, base_manifest_sha=overlay_base_sha, include_overlay_warnings=False
     )
+    packaged_recipe_sha = str(clean_recipe["recipe_sha256"])
     write_json_atomic(odir / "utq_recipe.json", clean_recipe)
 
     _check_complete_pre_finalize_shards(odir, expected_filenames)
@@ -202,8 +203,10 @@ def stage_and_finalize_local_complete(
     extra_cfg: dict[str, Any] = {
         "base_model": str(local_info.utq_config.get("base_model") or recipe.get("base_model") or ""),
         "compat_fingerprint": compat_fp,
-        "recipe_sha256": recipe_sha,
+        "recipe_sha256": packaged_recipe_sha,
     }
+    if recipe_sha != packaged_recipe_sha:
+        extra_cfg["input_recipe_sha256"] = recipe_sha
     finalize_utq_dir(
         odir,
         model_dir=None,

@@ -564,9 +564,10 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             reused_gib = float(res_mix.get("local_reused_bytes", 0)) / float(1 << 30)
             delta_gib = float(res_mix.get("remote_delta_bytes", 0)) / float(1 << 30)
             delta_note = f" [local reused {reused_gib:.2f} GiB, remote delta {delta_gib:.2f} GiB]"
+        scope_lbl = "routed" if recipe.get("budget_scope") == "routed_shards_only" else "resident"
         print(
             f"{verb} {recipe['base_model']} ({recipe['avg_quant_bpw']:.2f} bpw, "
-            f"{recipe['weights_gib']:.2f} GiB weights / {recipe['estimated_resident_gib']:.2f} GiB resident)"
+            f"{recipe['weights_gib']:.2f} GiB weights / {recipe['estimated_resident_gib']:.2f} GiB {scope_lbl})"
             f"{delta_note} -> {to_hf or out_dir}"
         )
         print(format_rate_histogram(recipe))

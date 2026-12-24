@@ -198,7 +198,9 @@ def open_http_once(
             finally:
                 _evict_keepalive_conn(cur_origin, conn)
         raise urllib.error.HTTPError(cur_url, status, reason, resp_hdrs, io.BytesIO(b""))
-    raise urllib.error.URLError(f"Failed to open HTTP keep-alive connection to {cur_url!r}")
+    parsed = urllib.parse.urlsplit(cur_url)
+    safe_url = f"{cur_origin[0]}://{cur_origin[1]}:{cur_origin[2]}{parsed.path or '/'}"
+    raise urllib.error.URLError(f"Failed to open HTTP keep-alive connection to {safe_url!r}")
 
 
 __all__ = ["close_thread_keepalive_conns", "open_http_once"]

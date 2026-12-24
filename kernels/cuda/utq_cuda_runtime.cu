@@ -4025,7 +4025,7 @@ static int run_moe_dev_impl(
     float* d_y_out,
     uint16_t* d_y_bf16 = nullptr,
     uint32_t orig_hidden = 0u,
-    bool allow_auto_cublas = false
+    bool allow_cublas = false
 ) {
     if (!valid_moe_exec_mode(execution_mode)) return -1;
     auto it = ctx->moe_layers.find(layer_idx);
@@ -4166,16 +4166,16 @@ static int run_moe_dev_impl(
     const bool fused_bf16_gather_prep = ((eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 || eff_mode == UTQ_CUDA_MOE_PREFILL_FP8) && d_x_bf16 != nullptr);
     const bool need_x_slots = !fused_bf16_gather_prep;
     const uint32_t env_cap_slots = query_pre_chunk_slots_override(topk);
-    const int cublas_mode = (eff_mode == UTQ_CUDA_MOE_PREFILL_BF16)
+    const int cublas_mode = (allow_cublas && eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 && !capturing)
         ? query_moe_cublas_mode() : -1;
     const uint32_t cublas_min_m_per_e = (cublas_mode == 0) ? query_moe_cublas_min_m_per_e() : 0u;
-    if (eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 && capturing) {
+    if (allow_cublas && eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 && capturing) {
         const uint64_t total_slots = uint64_t(n_tokens) * uint64_t(topk);
         const uint64_t eager_max_slots = (env_cap_slots > 0u)
             ? std::min<uint64_t>(total_slots, env_cap_slots)
             : std::min<uint64_t>(total_slots, PRE_CHUNK_SLOTS_MAX);
         if (cublas_mode == 1 ||
-            (allow_auto_cublas && cublas_mode == 0 &&
+            (cublas_mode == 0 &&
              eager_max_slots >= uint64_t(E) * uint64_t(cublas_min_m_per_e))) {
             return -1;
         }
@@ -4219,9 +4219,10 @@ static int run_moe_dev_impl(
         if (eff_mode == UTQ_CUDA_MOE_PREFILL_BF16) {
             uint32_t e_chunk = 0u;
             const bool want_cublas =
-                (cublas_mode == 1) ||
-                (allow_auto_cublas && cublas_mode == 0 &&
-                 uint64_t(sub_slots) >= uint64_t(E) * uint64_t(cublas_min_m_per_e));
+                allow_cublas &&
+                ((cublas_mode == 1) ||
+                 (cublas_mode == 0 &&
+                  uint64_t(sub_slots) >= uint64_t(E) * uint64_t(cublas_min_m_per_e)));
             if (capturing && want_cublas) {
                 return -1;
             }
@@ -4479,7 +4480,7 @@ extern "C" int utq_cuda_moe_forward_f32_ex(
         ctx, nullptr, layer_idx, hio.d_x_in, nullptr,
         hio.d_eid, hio.d_wt,
         n_tokens, topk, execution_mode, act_mode, swiglu_limit, linear_beta,
-        hio.d_y_out, nullptr, 0u, /*allow_auto_cublas=*/true);
+        hio.d_y_out, nullptr, 0u, /*allow_cublas=*/true);
     if (out_gpu_us) {
         cudaEventRecord(ev1, nullptr);
         cudaEventSynchronize(ev1);
@@ -4550,7 +4551,7 @@ extern "C" int utq_cuda_moe_forward_dev_bf16_io(
         nullptr, reinterpret_cast<const __nv_bfloat16*>(d_x_bf16),
         d_expert_ids, d_weights,
         n_tokens, topk, execution_mode, act_mode, swiglu_limit, linear_beta,
-        nullptr, d_y_bf16, orig_hidden, /*allow_auto_cublas=*/true);
+        nullptr, d_y_bf16, orig_hidden, /*allow_cublas=*/true);
 }
 
 static int select_dense_decode_sk(const UtqCudaCtx* ctx, uint32_t N, uint32_t K, uint32_t n_tokens) {

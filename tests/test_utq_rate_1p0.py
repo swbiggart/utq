@@ -517,7 +517,7 @@ class TestUtqRate1p0(unittest.TestCase):
         self.assertIn(c_tag, UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0])
         self.assertIn(m_tag, UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0])
 
-    def test_fable3_empirical_1p0_custom_curve_and_per_backend_canonical_tag(self) -> None:
+    def test_empirical_1p0_custom_curve_and_per_backend_canonical_tag(self) -> None:
         from utq.allocate.planner import plan_allocation_from_headers
         from utq.allocate.sensitivity import EMPIRICAL_DISTORTION_CURVE, resolve_distortion_curve
         from utq.pack.constants import canonical_equivalent_encoder_tag

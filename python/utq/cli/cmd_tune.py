@@ -7,7 +7,7 @@ import json
 import pathlib
 import sys
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .._cli_util import (
     CliUsageError,
@@ -17,23 +17,10 @@ from .._cli_util import (
     style_pass,
 )
 from .._core.paths import assert_safe_output_file, write_json_atomic
-from ..pv_tuning.config import (
-    CorpusConfig,
-    PVGateConfig,
-    PVTuningConfig,
-    Stage1Config,
-    Stage2Config,
-    resolve_pv_preset,
-)
-from ..pv_tuning.corpus import (
-    CorpusContaminationError,
-    CorpusGuardError,
-    HfDatasetLoader,
-    build_pv_corpus,
-)
-from ..pv_tuning.gate import evaluate_pv_gate
-from ..pv_tuning.runner import build_pv_plan, make_pv_horizon_tui, run_pv_pipeline
-from ..pv_tuning.shard_write import PVGuardError
+
+if TYPE_CHECKING:
+    from ..pv_tuning.config import PVTuningConfig
+    from ..pv_tuning.corpus import HfDatasetLoader
 
 
 def _resolve_norm_path(raw: str | pathlib.Path) -> pathlib.Path:
@@ -113,6 +100,14 @@ def _resolve_device(raw_device: str) -> str:
 
 
 def _config_from_run_args(args: argparse.Namespace) -> PVTuningConfig:
+    from ..pv_tuning.config import (
+        CorpusConfig,
+        PVTuningConfig,
+        Stage1Config,
+        Stage2Config,
+        resolve_pv_preset,
+    )
+
     dev = _resolve_device(str(getattr(args, "device", "auto")))
     det = bool(getattr(args, "deterministic", False))
     comp = bool(getattr(args, "compressed_resident", True))
@@ -213,7 +208,7 @@ def _cmd_tune_run(
 
     raw_progress = getattr(args, "progress_jsonl", None)
     if raw_progress is not None and str(raw_progress).strip():
-        from ..pv_tuning.shard_write import assert_paths_disjoint
+        from ..pv_tuning.shard_write import PVGuardError, assert_paths_disjoint
 
         prog_p = pathlib.Path(str(raw_progress).strip()).expanduser()
         try:
@@ -232,6 +227,10 @@ def _cmd_tune_run(
         except PVGuardError as exc:
             raise CliUsageError(str(exc)) from exc
     progress_jsonl = resolve_progress_jsonl(args, "utq tune run(--progress-jsonl)")
+    from ..pv_tuning.corpus import CorpusContaminationError, CorpusGuardError, build_pv_corpus
+    from ..pv_tuning.runner import build_pv_plan, make_pv_horizon_tui, run_pv_pipeline
+    from ..pv_tuning.shard_write import PVGuardError
+
     if dataset_arg and not getattr(args, "dry_run", False):
         eval_splits = _parse_eval_scrub_args(getattr(args, "eval_scrub", None))
         if not eval_splits:
@@ -305,6 +304,9 @@ def _cmd_tune_build_corpus(
 ) -> int:
     use_json = bool(getattr(args, "json", False))
     no_tui = bool(getattr(args, "no_tui", False)) or use_json
+    from ..pv_tuning.corpus import CorpusContaminationError, CorpusGuardError, build_pv_corpus
+    from ..pv_tuning.runner import make_pv_horizon_tui
+
     dataset_arg = getattr(args, "dataset", None)
     raw_sources = list(getattr(args, "source", None) or [])
     if bool(dataset_arg) == bool(raw_sources):
@@ -363,6 +365,10 @@ def _cmd_tune_build_corpus(
 
 
 def _cmd_tune_gate(args: argparse.Namespace) -> int:
+    from ..pv_tuning.config import PVGateConfig
+    from ..pv_tuning.gate import evaluate_pv_gate
+    from ..pv_tuning.runner import make_pv_horizon_tui
+
     use_json = bool(getattr(args, "json", False))
     no_tui = bool(getattr(args, "no_tui", False)) or use_json
     try:

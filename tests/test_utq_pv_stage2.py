@@ -497,7 +497,7 @@ class TestUtqPvStage2(unittest.TestCase):
             install_utq_weights_into_student_model(student, ckpt, device="cpu", lazy_loader=spy2)
             self.assertTrue(all(p.device.type == "cpu" for p in student.parameters()))
 
-    def test_fable3_cache_guards_weight_map_symlink_and_fallback(self) -> None:
+    def test_cache_guards_weight_map_symlink_and_fallback(self) -> None:
         from unittest import mock
 
         from utq.pv_tuning._lazy_teacher import _discover_ple_ngram_shards
