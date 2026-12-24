@@ -139,7 +139,7 @@ def _open_with_safe_redirects(
         except urllib.error.HTTPError as err:
             if err.code in (301, 302, 303, 307, 308):
                 loc = err.headers.get("Location")
-                err.close()
+                _close_http_error(err)
                 if not loc:
                     raise
                 nxt_url = urllib.parse.urljoin(cur_url, loc.strip())

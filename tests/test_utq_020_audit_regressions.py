@@ -2,6 +2,7 @@
 """Regression tests covering Fable High and Astra XHigh 0.2.0 release-audit findings."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -581,65 +582,67 @@ class TestUtq020AuditRegressions(unittest.TestCase):
         import signal
         import types
 
-        import torch
-        import torch.nn as nn
-
         from utq.allocate.mix_planner import plan_source_mix
         from utq.card.render import _validate_collection_url
         from utq.cli import _scoped_sigterm_cursor_restore
-        from utq.pv_tuning.stage2_runtime import cache_teacher_topk_logits
 
         # 1. Layer-major wave verification catches later-chunk threshold mask & over-budget single chunk
-        class _LateMaskModel(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.config = types.SimpleNamespace(model_type="deepseek_v2")
-                self.embed = nn.Embedding(32, 16)
-                with torch.no_grad():
-                    self.embed.weight[:20].fill_(0.1)
-                    self.embed.weight[20:].fill_(10.0)
-                self.layers = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(8)])
-                with torch.no_grad():
-                    for lyr in self.layers:
-                        lyr.weight.copy_(torch.eye(16))
-                self.lm_head = nn.Linear(16, 32, bias=False)
+        if importlib.util.find_spec("torch") is not None:
+            import torch
+            import torch.nn as nn
 
-            def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-                h = self.embed(input_ids)
-                saved = None
-                for i, lyr in enumerate(self.layers):
-                    h = lyr(h)
-                    if i == 2:
-                        saved = h
-                assert saved is not None
-                if (saved > 5.0).any():
-                    h = h + saved * 3.0
-                return self.lm_head(h)
+            from utq.pv_tuning.stage2_runtime import cache_teacher_topk_logits
 
-        class _NoopLoader:
-            def materialize_layer(self, _lid: int, _lmod: object) -> None:
-                pass
+            class _LateMaskModel(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.config = types.SimpleNamespace(model_type="deepseek_v2")
+                    self.embed = nn.Embedding(32, 16)
+                    with torch.no_grad():
+                        self.embed.weight[:20].fill_(0.1)
+                        self.embed.weight[20:].fill_(10.0)
+                    self.layers = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(8)])
+                    with torch.no_grad():
+                        for lyr in self.layers:
+                            lyr.weight.copy_(torch.eye(16))
+                    self.lm_head = nn.Linear(16, 32, bias=False)
 
-            def evict_layer(self, _lid: int, _lmod: object) -> None:
-                pass
+                def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                    h = self.embed(input_ids)
+                    saved = None
+                    for i, lyr in enumerate(self.layers):
+                        h = lyr(h)
+                        if i == 2:
+                            saved = h
+                    assert saved is not None
+                    if (saved > 5.0).any():
+                        h = h + saved * 3.0
+                    return self.lm_head(h)
 
-        torch.manual_seed(7)
-        lm = _LateMaskModel().eval()
-        batches = [
-            torch.tensor([[1, 2, 3, 4]], dtype=torch.long),
-            torch.tensor([[5, 6, 7, 8]], dtype=torch.long),
-            torch.tensor([[20, 21, 22, 23]], dtype=torch.long),
-        ]
-        with torch.no_grad():
-            refs = [lm(b).argmax(dim=-1) for b in batches]
-        for budget in (1 * 4 * 16 * 4 * 7, 1):
-            err = io.StringIO()
-            with mock.patch("utq.pv_tuning.stage2_runtime._layer_major_verify_budget_bytes", return_value=budget), \
-                    mock.patch("sys.stderr", err):
-                got = cache_teacher_topk_logits(lm, batches, top_k=4, device="cpu", lazy_loader=_NoopLoader())
-            self.assertIn("layer-major fallback", err.getvalue(), msg=f"budget={budget}")
-            for bi, ref in enumerate(refs):
-                self.assertTrue(torch.equal(got[bi].top_idx_int32[..., 0].long(), ref), msg=f"b={bi},bud={budget}")
+            class _NoopLoader:
+                def materialize_layer(self, _lid: int, _lmod: object) -> None:
+                    pass
+
+                def evict_layer(self, _lid: int, _lmod: object) -> None:
+                    pass
+
+            torch.manual_seed(7)
+            lm = _LateMaskModel().eval()
+            batches = [
+                torch.tensor([[1, 2, 3, 4]], dtype=torch.long),
+                torch.tensor([[5, 6, 7, 8]], dtype=torch.long),
+                torch.tensor([[20, 21, 22, 23]], dtype=torch.long),
+            ]
+            with torch.no_grad():
+                refs = [lm(b).argmax(dim=-1) for b in batches]
+            for budget in (1 * 4 * 16 * 4 * 7, 1):
+                err = io.StringIO()
+                with mock.patch("utq.pv_tuning.stage2_runtime._layer_major_verify_budget_bytes", return_value=budget), \
+                        mock.patch("sys.stderr", err):
+                    got = cache_teacher_topk_logits(lm, batches, top_k=4, device="cpu", lazy_loader=_NoopLoader())
+                self.assertIn("layer-major fallback", err.getvalue(), msg=f"budget={budget}")
+                for bi, ref in enumerate(refs):
+                    self.assertTrue(torch.equal(got[bi].top_idx_int32[..., 0].long(), ref), msg=f"b={bi},bud={budget}")
 
         # 2. Greedy planner enforces exact resident_bytes cap & includes reserves in estimated_total_bytes
         gib = 1 << 30

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import ssl
 import urllib.error
 import urllib.parse
@@ -196,7 +197,7 @@ def open_http_once(
                 resp.close()
             finally:
                 _evict_keepalive_conn(cur_origin, conn)
-        raise urllib.error.HTTPError(cur_url, status, reason, resp_hdrs, None)
+        raise urllib.error.HTTPError(cur_url, status, reason, resp_hdrs, io.BytesIO(b""))
     raise urllib.error.URLError(f"Failed to open HTTP keep-alive connection to {cur_url!r}")
 
 

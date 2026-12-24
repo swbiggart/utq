@@ -502,7 +502,10 @@ class TestUtqJointMix(unittest.TestCase):
             ])
             fake_out = _FakeTTY(tty=True)
             fake_err = _FakeTTY(tty=True)
-            with temporary_env({"UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "", "TERM": "xterm-256color"}):
+            with temporary_env({
+                "UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "",
+                "CI": "", "GITHUB_ACTIONS": "", "TERM": "xterm-256color",
+            }):
                 with contextlib.redirect_stdout(fake_out), contextlib.redirect_stderr(fake_err):
                     rc = _cmd_mix(args_json)
             self.assertEqual(rc, 0)
@@ -527,7 +530,10 @@ class TestUtqJointMix(unittest.TestCase):
                 "-o", str(out_notui),
             ])
             buf_out, buf_err = _FakeTTY(tty=True), _FakeTTY(tty=True)
-            with temporary_env({"UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "", "TERM": "xterm-256color"}):
+            with temporary_env({
+                "UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "",
+                "CI": "", "GITHUB_ACTIONS": "", "TERM": "xterm-256color",
+            }):
                 with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
                     rc2 = _cmd_mix(args_notui)
             self.assertEqual(rc2, 0)
@@ -610,7 +616,10 @@ class TestUtqJointMix(unittest.TestCase):
         rec = plan_joint_mix(idx, target_bytes=cap, dense_donors=[d35], embed_donors=[e35], lm_head_donors=[lm40])
 
         tty_buf = _FakeTTY(tty=True)
-        with temporary_env({"UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "", "TERM": "xterm-256color"}):
+        with temporary_env({
+            "UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "",
+            "CI": "", "GITHUB_ACTIONS": "", "TERM": "xterm-256color",
+        }):
             with MixHorizonTUI(
                 title="JointSynthMoE",
                 subtitle="joint mix",
@@ -657,7 +666,10 @@ class TestUtqJointMix(unittest.TestCase):
 
         # Verify `--no-tui` on a TTY emits zero ANSI escapes
         notui_buf = _FakeTTY(tty=True)
-        with temporary_env({"UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "", "TERM": "xterm-256color"}):
+        with temporary_env({
+            "UTQ_NO_TUI": "", "UTQ_QUIET": "", "NO_COLOR": "",
+            "CI": "", "GITHUB_ACTIONS": "", "TERM": "xterm-256color",
+        }):
             with MixHorizonTUI(
                 title="JointSynthMoE",
                 layer_keys=["0"],

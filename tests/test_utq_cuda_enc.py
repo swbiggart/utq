@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib.util
 import os
 import pathlib
 import sys
@@ -290,6 +291,7 @@ class TestUtqCudaEncConfig(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_encoder_cb_and_scale(2, bad_cb, None)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
     def test_rate_x2_2_ring_unpack_and_deterministic_encode_helpers(self) -> None:
         import torch
         from utq.encode import (

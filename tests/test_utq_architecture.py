@@ -53,7 +53,7 @@ _CORE_LAZY_THIRD_PARTY: dict[str, frozenset[str]] = {
 }
 
 _PY39_STDLIB_FALLBACK = frozenset({
-    "__future__", "abc", "argparse", "array", "ast", "asyncio", "base64", "bisect",
+    "__future__", "abc", "argparse", "array", "ast", "asyncio", "atexit", "base64", "bisect",
     "builtins", "calendar", "collections", "concurrent", "configparser", "contextlib",
     "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "enum",
     "errno", "fcntl", "fnmatch", "fractions", "functools", "gc", "getpass", "glob",

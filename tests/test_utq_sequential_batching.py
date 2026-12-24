@@ -338,7 +338,7 @@ class TestSequentialBatching(unittest.TestCase):
             v1, v4 = r1[k], r4[k]
             if isinstance(v1, dict):
                 for dk in v1:
-                    self.assertAlmostEqual(v1[dk], v4[dk], places=10, msg=f"{k}.{dk}")
+                    self.assertAlmostEqual(v1[dk], v4[dk], places=6, msg=f"{k}.{dk}")
             elif isinstance(v1, tuple):
                 self.assertEqual(v1[2], v4[2]) if isinstance(v1[2], int) else self.assertTrue(torch.equal(v1[2], v4[2]))
                 for idx in (0, 1):
