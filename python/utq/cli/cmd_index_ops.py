@@ -77,19 +77,43 @@ def _cmd_search(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise CliUsageError(str(exc)) from exc
 
+    cfg_dir_raw = getattr(args, "config_dir", None)
+    bm = getattr(args, "base_model", None)
+    if bm and pathlib.Path(str(bm)).expanduser().is_dir():
+        raise CliUsageError(
+            f"BASE_MODEL {bm!r} is a local directory; pass a Hub repo ID (e.g. org/Model) "
+            "and use --config-dir DIR for local hardware-budget geometry"
+        )
+    if cfg_dir_raw is not None and getattr(args, "device_memory_gib", None) is None:
+        raise CliUsageError("--config-dir requires --device-memory-gib")
+
     budget: dict[str, Any] | None = None
     if getattr(args, "device_memory_gib", None) is not None:
         cfg_hint: dict[str, Any] | None = None
-        bm = getattr(args, "base_model", None)
-        if bm:
-            bmp = pathlib.Path(str(bm)).expanduser()
-            if bmp.is_dir() and (bmp / "config.json").is_file():
-                try:
-                    parsed = json.loads((bmp / "config.json").read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict):
-                        cfg_hint = parsed
-                except Exception:
-                    pass
+        if cfg_dir_raw is not None:
+            cdp = pathlib.Path(str(cfg_dir_raw)).expanduser()
+            if not cdp.is_dir() or not (cdp / "config.json").is_file():
+                raise CliUsageError(f"--config-dir must be a directory containing config.json: {cdp}")
+            cfg_hint = _read_config_from_dir(cdp)
+            if cfg_hint is None:
+                raise CliUsageError(f"Could not parse valid JSON object from {cdp / 'config.json'}")
+        elif bm and "/" in str(bm) and not str(bm).startswith((".", "/", "~")):
+            try:
+                from huggingface_hub import hf_hub_download
+
+                cfg_file = hf_hub_download(repo_id=str(bm), filename="config.json", token=_resolve_hf_token())
+                parsed = json.loads(pathlib.Path(cfg_file).read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    cfg_hint = parsed
+            except Exception as exc:
+                raise CliUsageError(
+                    f"Could not fetch config.json for {bm!r} ({exc}); pass --config-dir DIR"
+                ) from exc
+        if cfg_hint is None:
+            raise CliUsageError(
+                "--device-memory-gib on `utq search` requires model geometry; "
+                "pass --config-dir DIR or a Hub repo ID as BASE_MODEL"
+            )
         try:
             budget = resolve_vram_budget_from_args(args, config=cfg_hint)
         except ValueError as exc:

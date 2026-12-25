@@ -66,13 +66,25 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Read-only search for UTQ Indexes and source checkpoints on Hugging Face Hub (grouped by author).",
-        epilog="Examples:\n  utq search org/Model\n  utq search org/Model --author publisher --json",
+        epilog=(
+            "Examples:\n"
+            "  utq search org/Model\n"
+            "  utq search org/Model --author publisher --json\n"
+            "  utq search org/Model --config-dir ./model-bf16 --device-memory-gib 24 --max-model-len 16384"
+        ),
     )
-    s_srch.add_argument("base_model", nargs="?", default=None, help="Optional base model repo filter (e.g. org/Model)")
+    s_srch.add_argument("base_model", nargs="?", default=None, help="Optional Hub base model repo filter (e.g. org/Model)")
+    s_srch.add_argument(
+        "--config-dir",
+        dest="config_dir",
+        default=None,
+        metavar="DIR",
+        help="Optional local model directory with config.json for --device-memory-gib geometry resolution",
+    )
     s_srch.add_argument("--author", default=None, help="Filter to a specific Hugging Face author/org")
     s_srch.add_argument("--compat-id", default=None, help="Filter by utq_compat_id tag")
     s_srch.add_argument("--limit", type=int, default=50, help="Maximum repos to inspect (default: 50)")
-    add_vram_budget_flags(s_srch)
+    add_vram_budget_flags(s_srch, target_conflict_help="annotates search results with a safe weight budget")
     add_tui_flags(s_srch)
     s_srch.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(s_srch)
@@ -99,7 +111,17 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         help="UTQ Index subcommand (build, verify, stats, plan)",
     )
 
-    si_build = isub.add_parser("build", allow_abbrev=False, description="Build utq_index.json from pinned source checkpoints.")
+    si_build = isub.add_parser(
+        "build",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Build utq_index.json from pinned source checkpoints.",
+        epilog=(
+            "Examples:\n"
+            "  utq index build --source ./model-utq-3.5bpw --source ./model-utq-4.5bpw -o ./utq_index.json\n"
+            "  utq index build --source ./src-a --source ./src-b --base-dir ./model-bf16 -o ./utq_index.json"
+        ),
+    )
     si_build.add_argument(
         "--source",
         action="append",
@@ -118,14 +140,30 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     add_debug_flag(si_build)
     si_build.set_defaults(func=_cmd_index_build)
 
-    si_ver = isub.add_parser("verify", allow_abbrev=False, description="Verify a utq_index.json file.")
+    si_ver = isub.add_parser(
+        "verify",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Verify a utq_index.json file.",
+        epilog="Examples:\n  utq index verify ./utq_index.json\n  utq index verify ./utq_index.json --remote --json",
+    )
     si_ver.add_argument("index_path", help="Path to utq_index.json")
     si_ver.add_argument("--remote", action="store_true", help="Verify remote HF commit SHAs and shard sizes")
     si_ver.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(si_ver)
     si_ver.set_defaults(func=_cmd_index_verify)
 
-    si_st = isub.add_parser("stats", allow_abbrev=False, description="Compute utq_stats.json for an existing source checkpoint dir.")
+    si_st = isub.add_parser(
+        "stats",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Compute utq_stats.json for an existing source checkpoint dir.",
+        epilog=(
+            "Examples:\n"
+            "  utq index stats ./model-utq-3.5bpw -o ./model-utq-3.5bpw/utq_stats.json\n"
+            "  utq index stats ./model-utq-3.5bpw --ref-dir ./model-utq-5.0bpw --hessian-dir ./hessians --device auto"
+        ),
+    )
     si_st.add_argument("source_dir", help="Local source checkpoint directory")
     si_st.add_argument("--ref-dir", default=None, help="Optional compatible higher-bpw UTQ reference source dir for dequant-diff SNR/H_err")
     si_st.add_argument("--hessian-dir", default=None, help="Optional Hessian dir for Hessian-weighted error (requires --ref-dir)")
@@ -150,7 +188,13 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     si_pl = isub.add_parser(
         "plan",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Plan an exact K=2/K=3 fused-gate_up, role-normalized per-expert DP mix (`utq.recipe.v1`).",
+        epilog=(
+            "Examples:\n"
+            "  utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --max-k 2 -o ./recipe.json\n"
+            "  utq index plan --index ./utq_index.json --target-gib 12 --joint-dense --dense-donor ./d35 -o ./r12.json"
+        ),
     )
     si_pl.add_argument("--index", default=None, help="Path to utq_index.json or HF repo (owner/repo[@rev])")
     si_pl.add_argument("--source", action="append", default=None, help="Raw source checkpoint dir or HF repo (repeatable)")
@@ -276,7 +320,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         action="store_true",
         help="Validate plan/recipe and inspect metadata headers without downloading weight payloads or uploading",
     )
-    add_vram_budget_flags(s_mix)
+    add_vram_budget_flags(s_mix, target_conflict_help="mutually exclusive with --target-gib/--target-bytes")
     add_tui_flags(s_mix)
     s_mix.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(s_mix)

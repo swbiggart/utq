@@ -7,7 +7,6 @@ import importlib.util
 import json
 import math
 import pathlib
-from typing import Any
 
 from .._cli_util import (
     CliUsageError,
@@ -17,6 +16,11 @@ from .._cli_util import (
     parse_quantize_device,
     resolve_progress_jsonl,
     resolve_single_value,
+)
+from .cmd_tune import (
+    _maybe_run_post_quant_pv_tune,
+    _resolve_pv_device,
+    _validate_post_quant_pv_tune_args,
 )
 from .common import (
     _parse_calibrate_targets,
@@ -82,81 +86,6 @@ def _check_messages_only_jsonl(cal_path: pathlib.Path) -> None:
             "calibration JSONL appears to contain chat 'messages' rows without 'text'; "
             "pass --chat-template auto"
         )
-
-
-def _validate_post_quant_pv_tune_args(args: argparse.Namespace) -> str | None:
-    if not bool(getattr(args, "pv_tune", False)):
-        return None
-    pv_corpus = getattr(args, "pv_corpus", None)
-    if not pv_corpus or not str(pv_corpus).strip():
-        raise CliUsageError("--pv-tune requires explicit --pv-corpus FILE (built with `utq tune build-corpus`)")
-    corp_p = pathlib.Path(str(pv_corpus).strip()).expanduser()
-    if not corp_p.is_file():
-        raise CliUsageError(f"--pv-corpus file not found: {corp_p}")
-    return str(corp_p)
-
-
-def _resolve_pv_device(raw_device: str | None, gpus: list[int] | None) -> str:
-    s = str(raw_device or "auto").strip()
-    s_low = s.lower()
-    if s_low != "auto":
-        if s_low in ("metal", "mps", "mps:0"):
-            return "mps"
-        if s_low == "cpu":
-            return "cpu"
-        if s_low == "cuda":
-            return f"cuda:{gpus[0]}" if gpus else "cuda:0"
-        if s.isdigit():
-            return f"cuda:{int(s)}"
-        if s_low.startswith("cuda:") and s_low[5:].strip().isdigit():
-            return f"cuda:{int(s_low[5:].strip())}"
-        return s_low
-    if gpus:
-        return f"cuda:{gpus[0]}"
-    from .cmd_tune import _resolve_device
-
-    return _resolve_device("auto")
-
-
-def _maybe_run_post_quant_pv_tune(
-    args: argparse.Namespace,
-    *,
-    model_dir: str,
-    ckpt_dir: pathlib.Path,
-    device: str | None,
-    gpus: list[int] | None,
-    deterministic: bool,
-    progress_jsonl: pathlib.Path | None = None,
-) -> dict[str, Any] | None:
-    pv_corpus = _validate_post_quant_pv_tune_args(args)
-    if pv_corpus is None:
-        return None
-    from ..pv_tuning.config import PVTuningConfig, Stage1Config, Stage2Config, resolve_pv_preset
-    from ..pv_tuning.runner import run_pv_pipeline
-
-    eff_dev = _resolve_pv_device(device, gpus)
-    pv_cycles, s2_steps = resolve_pv_preset(str(getattr(args, "pv_preset", "balanced")))
-    pv_cfg = PVTuningConfig(
-        stage1=Stage1Config(pv_cycles=pv_cycles, deterministic=deterministic, seed=int(args.seed)),
-        stage2=Stage2Config(steps=s2_steps, deterministic=deterministic, seed=int(args.seed)),
-        device=eff_dev,
-        deterministic=deterministic,
-        seed=int(args.seed),
-    )
-    return run_pv_pipeline(
-        mode="run",
-        checkpoint=ckpt_dir,
-        base_model=model_dir,
-        corpus=pv_corpus,
-        out_dir=ckpt_dir.with_name(f"{ckpt_dir.name}-pv"),
-        config=pv_cfg,
-        cal_docs=int(getattr(args, "max_docs", 256)),
-        cal_len=int(getattr(args, "tokens_per_doc", 1024)),
-        overwrite=False,
-        no_tui=bool(getattr(args, "no_tui", False)) or bool(getattr(args, "json", False)),
-        quiet=bool(getattr(args, "json", False)),
-        progress_jsonl=progress_jsonl,
-    )
 
 
 def _cmd_quantize(args: argparse.Namespace) -> int:
@@ -242,7 +171,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
     except (PluginConfigError, PluginNotFoundError) as exc:
         raise CliUsageError(str(exc)) from exc
 
-    _validate_post_quant_pv_tune_args(args)
+    _validate_post_quant_pv_tune_args(args, no_finalize=bool(getattr(args, "no_finalize", False)))
     progress_jsonl = resolve_progress_jsonl(args, "utq quantize(--progress-jsonl)")
     if resolved_plugin is None or bool(getattr(args, "pv_tune", False)):
         for req_pkg in ("torch", "numpy", "safetensors"):
@@ -295,7 +224,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
     )
     summary = quantize_model(cfg, resolved_plugin=resolved_plugin) if resolved_plugin is not None else quantize_model(cfg)
     pv_res = _maybe_run_post_quant_pv_tune(
-        args, model_dir=str(model_dir), ckpt_dir=pathlib.Path(summary.get("out_dir") or out_dir),
+        args, model_dir=str(model_dir), ckpt_dir=pathlib.Path(out_dir),
         device=device_raw, gpus=gpus, deterministic=deterministic, progress_jsonl=progress_jsonl,
     )
     if pv_res is not None:
@@ -309,6 +238,8 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
             f"{len(summary.get('reused_pool_layers', []))} from pool) "
             f"in {summary.get('total_elapsed_s', 0.0):.1f}s -> {summary.get('out_dir') or str(out_dir)}"
         )
+        if pv_res is not None:
+            print(f"PV-Tuned -> {pv_res.get('out_dir') or pathlib.Path(out_dir).with_name(f'{pathlib.Path(out_dir).name}-pv')}")
     return 0
 
 
@@ -341,8 +272,16 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     gpus = _parse_gpus_arg(getattr(args, "gpus", None))
     if gpus is not None and len(set(gpus)) != len(gpus):
         raise CliUsageError(f"duplicate GPU index in --gpus {args.gpus!r}")
+    raw_mode = getattr(args, "mode", None)
+    if hessians_only:
+        if raw_mode is not None and str(raw_mode).strip().lower() == "sequential":
+            raise CliUsageError("--mode sequential cannot be combined with --hessians-only")
+        cal_mode = "standard"
+    else:
+        cal_mode = _resolve_cli_mode(raw_mode, args.preset)
     device_spec, device_id = parse_calibrate_device(
-        getattr(args, "device", None), gpus, hessians_only=hessians_only, flag="--device"
+        getattr(args, "device", None), gpus, hessians_only=hessians_only,
+        allow_mps_inline=(not hessians_only and cal_mode == "sequential"), flag="--device",
     )
     if stream_layers and gpus is not None and len(gpus) > 1:
         raise CliUsageError(
@@ -467,17 +406,23 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         for raw_mix in mix_cal_raw:
             _check_messages_only_jsonl(pathlib.Path(str(raw_mix).strip()))
 
-    raw_mode = getattr(args, "mode", None)
-    if hessians_only:
-        if raw_mode is not None and str(raw_mode).strip().lower() == "sequential":
-            raise CliUsageError("--mode sequential cannot be combined with --hessians-only")
-        cal_mode = "standard"
-    else:
-        cal_mode = _resolve_cli_mode(raw_mode, args.preset)
     deterministic = bool(getattr(args, "deterministic", False))
 
-    if not hessians_only:
-        _validate_post_quant_pv_tune_args(args)
+    if not hessians_only and cal_mode == "sequential":
+        bad_seq = [
+            flag for flag, val in (
+                ("--shard-pool", args.shard_pool), ("--embed-bpw", embed_bpw_raw),
+                ("--lm-head-bpw", lm_head_bpw_raw), ("--dense-hessian-dir", dense_h_raw),
+                ("--capture-lm-head-fisher", bool(getattr(args, "capture_lm_head_fisher", False))),
+            ) if val
+        ]
+        if bad_seq:
+            raise CliUsageError(
+                f"Inline --mode sequential does not support {', '.join(bad_seq)}; "
+                "use --mode standard (or two-step `utq calibrate --hessians-only` + "
+                "`utq quantize --mode standard`) for those options"
+            )
+    _validate_post_quant_pv_tune_args(args, hessians_only=hessians_only, no_finalize=bool(args.no_finalize))
     progress_jsonl = resolve_progress_jsonl(args, "utq calibrate(--progress-jsonl)")
     req_pkgs = ["torch", "transformers", "safetensors"]
     if gpus is not None and len(gpus) > 1:
@@ -547,7 +492,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     if not hessians_only and bool(getattr(args, "pv_tune", False)):
         for rspec, s in list(summaries.items()):
             pv_res = _maybe_run_post_quant_pv_tune(
-                args, model_dir=str(model_dir), ckpt_dir=pathlib.Path(s["out_dir"]),
+                args, model_dir=str(model_dir), ckpt_dir=cfg.out_dirs[rspec],
                 device=device_spec, gpus=gpus, deterministic=deterministic, progress_jsonl=progress_jsonl,
             )
             if pv_res is not None:
@@ -577,7 +522,16 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
                 f"Calibrated {rspec}: {detail} "
                 f"(encoded={enc_n} resumed={res_n} pool_hit={pool_n}) -> {s['out_dir']}"
             )
+            if isinstance(s.get("pv_tune"), dict):
+                pv_out = s["pv_tune"].get("out_dir") or cfg.out_dirs[rspec].with_name(f"{cfg.out_dirs[rspec].name}-pv")
+                print(f"PV-Tuned {rspec} -> {pv_out}")
     return 0
 
 
-__all__ = ["_cmd_calibrate", "_cmd_quantize"]
+__all__ = [
+    "_cmd_calibrate",
+    "_cmd_quantize",
+    "_maybe_run_post_quant_pv_tune",
+    "_resolve_pv_device",
+    "_validate_post_quant_pv_tune_args",
+]

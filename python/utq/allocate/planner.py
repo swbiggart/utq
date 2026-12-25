@@ -164,6 +164,7 @@ def plan_allocation_from_headers(
     cb_id_override: int | None = None,
     embed_bpw: float | str | None = None,
     lm_head_bpw: float | str | None = None,
+    exclude_proj: Any = None,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute optimal `utq.plan.v1` allocation from safetensors headers."""
@@ -194,7 +195,8 @@ def plan_allocation_from_headers(
         raise ValueError(f"min_bpw={min_bpw} > max_bpw={max_bpw}")
 
     geom = analyze_checkpoint_geometry(
-        headers, model_dir_name, scope=scope, offload_patterns=offload_patterns, config=config
+        headers, model_dir_name, scope=scope, offload_patterns=offload_patterns,
+        config=config, exclude_proj=exclude_proj,
     )
     src_name, sens_gamma, lsens, psens = load_sensitivity(sensitivity, combine=sensitivity_combine)
     is_uniform_sens = src_name == "uniform" and not lsens and not psens
@@ -356,7 +358,7 @@ def plan_allocation_from_headers(
         if cb_id_override is not None and not valid_bpw_codebook(r, int(cb_id_override)):
             raise ValueError(
                 f"Invalid --codebook-id={cb_id_override} for allocated bpw {0.5 * r:.1f} on {u.unit_id} "
-                "(cb=0 requires 1.5..3.5 bpw; cb=1/2 require 4.0..6.0 bpw)"
+                "(cb=0 requires 1.0..3.5 bpw; cb=1/2 require 4.0..6.0 bpw)"
             )
 
     quant_bytes = sum(u.total_bytes() for u in units)

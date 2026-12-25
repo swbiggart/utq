@@ -41,7 +41,8 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
             "  utq quantize ./model -o ./model-utq --plan plan.json --hessian-dir ./hessians --gpus 0,1\n"
             "  utq quantize ./model -o ./model-utq --device metal -b 2.5 --hessian-dir ./hessians\n"
             "  utq quantize ./model -o ./model-utq --plan plan.json --hessian-dir ./hessians "
-            "--embed-bpw 4.0 --lm-head-bpw 5.0"
+            "--embed-bpw 4.0 --lm-head-bpw 5.0\n"
+            "  utq quantize ./model -o ./model-utq -b 1.0 --hessian-dir ./hessians --deterministic"
         ),
     )
     s_q.add_argument(
@@ -275,6 +276,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
             "  utq calibrate ./model --corpus calib.jsonl "
             "--hessians-only --save-hessians-dir ./hessians --device mps --stream-layers\n"
             "  utq calibrate ./model --corpus calib.jsonl --target 2.5=./out-2p5 --target 3.5=./out-3p5\n"
+            "  utq calibrate ./model --dataset mix --target 3.5=./out-seq --mode sequential --deterministic\n"
             "  utq calibrate ./model --corpus calib.jsonl --target plan:plan.json=./out-mixed --gpus 0,1"
         ),
     )
@@ -428,8 +430,8 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         "--device",
         default=None,
         help=(
-            "Calibration device: 'auto' (default: CUDA, or Apple Silicon MPS with --hessians-only), "
-            "'cuda[:N]', 'N', 'mps'/'metal', or 'cpu' (mutually exclusive with --gpus)"
+            "Calibration device: 'auto' (default: CUDA, or Apple Silicon MPS with --hessians-only "
+            "or inline --mode sequential), 'cuda[:N]', 'N', 'mps'/'metal', or 'cpu' (mutually exclusive with --gpus)"
         ),
     )
     s_cal.add_argument(

@@ -50,6 +50,7 @@ from .common import (  # noqa: F401
     _resolve_preset,
     _validate_rate_spec_syntax,
 )
+from .parsers_convert import register_convert_parser
 from .parsers_index import register_index_parsers
 from .parsers_plan_fin import (
     register_dev_parsers,
@@ -136,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # --- Create ---
+    register_convert_parser(sub)
     register_plan_parser(sub)
     register_quantize_parser(sub)
     register_calibrate_parser(sub)

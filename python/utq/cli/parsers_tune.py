@@ -38,12 +38,21 @@ def _add_tune_run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-docs", dest="cal_docs", type=int, default=256, help="Number of corpus documents to sample (default: 256).")
     p.add_argument("--tokens-per-doc", dest="cal_len", type=int, default=1024, help="Token sequence length per document (default: 1024).")
     p.add_argument("--max-layers", type=int, default=None, help="Optional cap on number of decoder layers to tune.")
-    p.add_argument("--budget-seconds", type=float, default=None, help="Optional advisory wall-clock budget (s).")
+    p.add_argument(
+        "--budget-seconds",
+        type=float,
+        default=None,
+        help="Optional recorded advisory wall-clock metadata in seconds (not enforced as a timeout).",
+    )
     p.add_argument("--target-vram-ceiling-gib", type=float, default=60.0, help="Advisory VRAM ceiling <= 60 GiB.")
     p.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
     p.add_argument("--trust-remote-code", action="store_true", help="Pass trust_remote_code=True to HF loader.")
     p.add_argument("--overwrite", action="store_true", help="Allow atomic overwrite of non-empty output directory.")
-    p.add_argument("--dry-run", action="store_true", help="Validate config & guards and emit JSON plan without running.")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate config and guards without running (pass --json for JSON plan).",
+    )
     p.add_argument("--skip-stage1", action="store_true", help="Skip Stage-1 block PV and run Stage-2 E2E KL only.")
     p.add_argument("--optimize-router", action="store_true", help="Opt-in to unfreezing BF16 MoE router weights (default: frozen).")
 
@@ -219,20 +228,45 @@ def register_tune_parser(sub: argparse._SubParsersAction[Any]) -> None:
         metavar="ACTION",
         help="PV-Tuning action (run, build-corpus, gate)",
     )
-    p_run = tsub.add_parser("run", allow_abbrev=False, description="Run Hybrid Stage-1 + Stage-2 PV-Tuning.")
+    p_run = tsub.add_parser(
+        "run",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Run Hybrid Stage-1 + Stage-2 PV-Tuning.",
+        epilog=(
+            "Examples:\n"
+            "  utq tune run ./model-utq --base-model ./model-bf16 -o ./out --corpus pv.jsonl --pv-preset balanced\n"
+            "  utq tune run ./model-utq --base-model ./model-bf16 -o ./out --corpus pv.jsonl --dry-run --json"
+        ),
+    )
     _add_tune_run_args(p_run)
 
     p_corp = tsub.add_parser(
         "build-corpus",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Build a deterministic eval-disjoint multi-domain PV-Tuning corpus JSONL.",
+        epilog=(
+            "Examples:\n"
+            "  utq tune build-corpus --dataset pv-mix --eval-scrub xood.jsonl fast_core.jsonl wt2.jsonl -o pv.jsonl\n"
+            "  utq tune build-corpus --source code=./code.jsonl --eval-scrub xood.jsonl -o pv_local.jsonl"
+        ),
     )
     _add_tune_build_corpus_args(p_corp)
 
     p_gate = tsub.add_parser(
         "gate",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Evaluate the fail-closed 3-way anti-overfitting PV-Tuning promotion gate.",
+        epilog=(
+            "Examples:\n"
+            "  utq tune gate --corpus-manifest pv.jsonl.manifest.json "
+            "--candidate-manifest ./out/pv_tuning_manifest.json "
+            "--baseline-xood b_xood.json --candidate-xood c_xood.json "
+            "--baseline-fast-core b_fc.json --candidate-fast-core c_fc.json "
+            "--baseline-wt2 b_wt2.json --candidate-wt2 c_wt2.json -o ./gate.json"
+        ),
     )
     _add_tune_gate_args(p_gate)
 
@@ -245,8 +279,8 @@ def add_pv_tune_flags(parser: argparse.ArgumentParser) -> None:
     grp.add_argument(
         "--pv-preset",
         choices=("fast", "balanced", "thorough"),
-        default="balanced",
-        help="PV-Tuning preset for --pv-tune: fast (1/8), balanced (2/16), or thorough (3/32) (default: balanced).",
+        default=None,
+        help="PV-Tuning preset for --pv-tune: fast (1/8), balanced (2/16), or thorough (3/32) (default: balanced when --pv-tune is set).",
     )
 
 

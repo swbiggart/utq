@@ -343,13 +343,15 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         from utq._core.env import temporary_env
 
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
-            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "e006d5b231b6")
-            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_e4d86893c880")
+            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "5c606fa222bd")
+            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_d471c8442241")
         with temporary_env({"UTQ_SCALE_REFIT": "0"}):
-            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "e006d5b231b6")
-            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_e4d86893c880")
+            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "5c606fa222bd")
+            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_d471c8442241")
         from utq.pack.constants import canonical_equivalent_encoder_tag
 
+        self.assertEqual(canonical_equivalent_encoder_tag(["5c606fa222bd", "metal_6e11d629bb00"]), "5c606fa222bd")
+        self.assertEqual(canonical_equivalent_encoder_tag(["e638ad2e2aa5", "metal_6e11d629bb00"]), "e638ad2e2aa5")
         self.assertEqual(canonical_equivalent_encoder_tag(["e006d5b231b6", "metal_6e11d629bb00"]), "e006d5b231b6")
         self.assertEqual(canonical_equivalent_encoder_tag(["316ed74d7ed4", "metal_6e11d629bb00"]), "316ed74d7ed4")
         self.assertEqual(canonical_equivalent_encoder_tag(["6e17efa7f874", "metal_6e11d629bb00"]), "6e17efa7f874")

@@ -242,6 +242,8 @@ def open_safe_progress_handle(path: pathlib.Path) -> Any:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"--progress-jsonl must be a regular file, got mode {oct(st.st_mode)}: {path}")
+        if st.st_nlink > 1:
+            raise ValueError(f"--progress-jsonl refuses multiply linked file (st_nlink={st.st_nlink}): {path}")
         return os.fdopen(fd, "a", encoding="utf-8")
     except Exception:
         os.close(fd)

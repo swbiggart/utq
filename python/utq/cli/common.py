@@ -43,9 +43,19 @@ _INSTALL_HINTS: dict[str, str] = {
         'Install evaluation extras with: pip install "utq[hf]" '
         "(note: 'utq compare' runs in pure Python stdlib without PyTorch)."
     ),
-    "tune": 'Install tuning extras with: pip install "utq[hf]" (and CUDA Toolkit / nvcc for discrete PV updates).',
-    "tune run": 'Install tuning extras with: pip install "utq[hf]" (and CUDA Toolkit / nvcc for discrete PV updates).',
-    "tune build-corpus": 'Install corpus extras with: pip install "utq[hf]" (datasets / huggingface_hub).',
+    "tune": (
+        'Install tuning extras with: pip install "utq[hf]" datasets '
+        "(datasets is required for --dataset pv-mix; CUDA Toolkit / nvcc for discrete PV updates)."
+    ),
+    "tune run": (
+        'Install tuning extras with: pip install "utq[hf]" datasets '
+        "(datasets is required for --dataset pv-mix; CUDA Toolkit / nvcc for discrete PV updates)."
+    ),
+    "tune build-corpus": 'Install corpus extras with: pip install "utq[hf]" datasets (for --dataset pv-mix).',
+    "convert": (
+        'Install conversion extras with: pip install "utq[hf]" '
+        "(requires NVIDIA CUDA Toolkit / nvcc on CUDA hosts, or Apple Command Line Tools on Apple Silicon Macs)."
+    ),
     "index stats": 'Install PyTorch/safetensors extras with: pip install "utq[hf]" for --ref-dir dequant-diff stats.',
     "trace-router": 'Install calibration extras with: pip install "utq[hf]".',
     "bench": "utq bench runs in pure Python stdlib; verify network reachability to --url.",
@@ -78,6 +88,7 @@ _METAL_TOOLCHAIN_ERR_RX = re.compile(
 
 _ROOT_EPILOG = """\
 Create:
+  convert          End-to-end plan -> calibrate -> quantize -> finalize -> verify in one command
   plan             Compute mixed-precision half-bit allocation from safetensors headers or a UTQ Index
   quantize         Quantize a model layer-by-layer into 16 KiB-aligned utq.v1 shards
   calibrate        Calibrate FP64 Hessians and quantize dense or MoE models in waves

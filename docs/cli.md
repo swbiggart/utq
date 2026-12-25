@@ -1,6 +1,6 @@
 # CLI reference
 
-`utq` has 22 top-level subcommands, grouped below by workflow (`utq tune` nests `run`, `build-corpus`, and `gate`; `utq index` nests `build`, `verify`, `stats`, and `plan`; `utq mlx` nests `generate` and `serve`). Planning, hardware checks, serving wrappers, benchmarking, completion, finalization, inspection, verification, comparison, and model-card commands need only the Python 3.9+ standard library; calibration, quantization, tuning, evaluation, and MLX serving load their optional extras lazily.
+`utq` has 23 top-level subcommands, grouped below by workflow (`utq convert` is the default single-command path from source checkpoint to verified `utq.v1` output; `utq tune` nests `run`, `build-corpus`, and `gate`; `utq index` nests `build`, `verify`, `stats`, and `plan`; `utq mlx` nests `generate` and `serve`). Planning, hardware checks, serving wrappers, benchmarking, completion, finalization, inspection, verification, comparison, and model-card commands need only the Python 3.9+ standard library; calibration, quantization, tuning, evaluation, and MLX serving load their optional extras lazily.
 
 ## Global options and exit codes
 
@@ -15,12 +15,12 @@ utq [-h] [-V] [--agent-guide] [-q] [--color {auto,always,never}] [--debug] COMMA
 - `--color {auto,always,never}` — Control ANSI-16 color output (`auto` respects `NO_COLOR`, `TERM=dumb`, `FORCE_COLOR`/`CLICOLOR_FORCE`, and TTY detection; `NO_COLOR` and `--color=never` also disable live cursor-rewriting TUI mode; `--color=always` colors static output only). Accepted on root, group, and leaf subcommands except `utq omlx serve` passthrough arguments after `serve`.
 - `--debug` — Print full Python tracebacks on errors instead of formatted single-line diagnostics.
 
-**JSON output and errors:** with `--json`, commands print a single JSON document on stdout (progress and warnings go to stderr). On error, `--json` writes `{"ok": false, "error": "...", "code": "ERR_...", "cmd": "..."}` (with optional `"hint"`) to stdout with empty stderr and returns the matching non-zero exit code.
+**JSON output and errors:** with `--json`, commands print a single JSON document on stdout (progress and warnings go to stderr). On error, `--json` writes `{"ok": false, "error": "...", "code": "ERR_..."}` (with optional `"cmd"` on parsed subcommands and optional `"hint"`) to stdout with empty stderr and returns the matching non-zero exit code.
 
 | Exit code | Meaning |
 |---:|---|
 | `0` | Success (or clean pipe close on `BrokenPipeError`) |
-| `1` | Runtime, I/O, verification, or promotion-gate `REJECT` failure (for example corrupt shard, SHA-256 mismatch, or rejected `utq tune gate`) |
+| `1` | Runtime, I/O, verification, or promotion-gate `REJECT` failure (server wrappers `serve`, `omlx`, and `mlx serve` forward the child exit status) |
 | `2` | Argument/usage error, missing optional Python dependency, or missing CUDA `nvcc` / Apple Silicon Metal toolchain |
 | `130` | Interrupted (`Ctrl-C` / `KeyboardInterrupt`) |
 | `137` | Process killed by OS `SIGKILL` (commonly out-of-memory / OOM killer) |
@@ -29,6 +29,88 @@ utq [-h] [-V] [--agent-guide] [-q] [--color {auto,always,never}] [--debug] COMMA
 ---
 
 ## Create
+
+`utq convert` is the default single-command workflow for encoding a checkpoint start-to-finish. Use `plan`, `calibrate`, `quantize`, `finalize`, and `tune` individually for multi-budget Hessian reuse, `--shard-pool` sweeps, or custom pipelines.
+
+### `utq convert`
+
+Default end-to-end command: convert a BF16 Hugging Face checkpoint into a verified `utq.v1` checkpoint in one step (`plan -> calibrate -> quantize -> finalize -> verify -> optional PV-Tuning` into `<output>-pv`). Renders `render_plan` and live Horizon TUI progress across every phase on interactive stderr (pass `--no-tui` or `UTQ_NO_TUI=1` for plain logs, or `--json` for pure JSON on stdout).
+
+**Execution routes:** `pre_captured` runs quantization directly when `--hessian-dir` or `--allow-rtn-fallback` is set; `inline` runs calibration and quantization in one wave pass (default for standard CUDA runs and for all inline `--mode sequential` runs on CUDA or Apple Silicon Metal/MPS); `two_step` captures a temporary or `--save-hessians-dir` Hessian pack before calling quantization (default for standard Apple Silicon runs, `--save-hessians-dir`, or plans with `embed`/`lm_head` adjustments).
+
+```text
+utq convert [MODEL] -o DIR (-b SPEC | --target-gib GIB | --target-bpw BPW | --plan FILE | --device-memory-gib GIB) [options]
+```
+
+| Option | Short | Default | Description |
+|---|---|---|---|
+| `MODEL` / `--model-dir DIR` | `-m` | required | Source Hugging Face checkpoint directory |
+| `--output DIR` | `-o` | required | Output directory for finalized `utq.v1` checkpoint |
+| `--bpw SPEC` | `-b` | — | Uniform half-bit bpw (1.0–6.0) or layer range map (e.g. `0-3:3.5,4-39:2.5`) |
+| `--target-gib GIB` | — | — | Target total resident memory footprint in GiB |
+| `--target-bpw BPW` | — | — | Target average quantized bits per weight (1.0–6.0) |
+| `--plan FILE` | — | — | Existing `utq_plan.json` from `utq plan` |
+| `--device-memory-gib GIB` | — | — | Per-device VRAM or unified memory budget in GiB (mutually exclusive with `--bpw`/`--target-gib`/`--target-bpw`/`--plan`) |
+| `--max-model-len INT` | — | `8192` | Maximum sequence length for `--device-memory-gib` KV-cache budgeting |
+| `--tensor-parallel-size INT` | `-tp` | `1` | Tensor-parallel device count for `--device-memory-gib` |
+| `--kv-cache-dtype {fp8,auto,bf16}` | — | `fp8` | KV-cache dtype for `--device-memory-gib` |
+| `--gpu-memory-utilization FLOAT` | — | `0.90` | Usable device memory fraction in `[0.10, 0.99]` |
+| `--reserve-gib GIB` | — | auto | Optional per-device runtime/activation reserve override in GiB |
+| `--kv-gib GIB` / `--fixed-overhead-gib GIB` | — | 0.0 / 0.0 | Extra KV-cache and fixed runtime reserves in GiB (for planning modes) |
+| `--min-bpw BPW` / `--max-bpw BPW` | — | 2.0 / 6.0 | Half-bit bounds in 1.0–6.0 bpw when planning |
+| `--offload-pattern REGEX` | — | none | Repeatable regex for tensors offloaded outside the resident budget |
+| `--dataset {mix}` | — | `mix` | Built-in 3-way mix preset (default when no `--corpus`, `--hessian-dir`, or RTN flag is given) |
+| `--corpus FILE` | — | none | Calibration corpus file (`.jsonl` or `.txt`) |
+| `--hessian-dir DIR` | — | none | Pre-captured per-layer Hessian directory (skips calibration) |
+| `--mix-corpus FILE` | — | none | Additional calibration corpus mixed with `--corpus` (repeatable) |
+| `--mix-weights WEIGHTS` | — | equal | Comma-separated positive corpus weights |
+| `--chat-template {off,auto}` | — | `auto` (`mix`), else `off` | Render JSONL `messages` rows with tokenizer chat template |
+| `--save-hessians-dir DIR` | — | none | Persist captured FP64 Hessians to `DIR` (forces `two_step` route; rejected with sequential mode) |
+| `--max-docs N` / `--tokens-per-doc N` | — | 64 / 1024 | Calibration documents and tokens per document |
+| `--shuffle-seed SEED` | — | 42 | Corpus shuffle seed |
+| `--layers-per-batch N` | — | 4 | Decoder layers per forward wave |
+| `--stream-layers` | — | off | Keep BF16 model on CPU and stream waves onto one GPU (conflicts with multi-GPU `--gpus`) |
+| `--capture-lm-head-fisher` | — | off | Capture diagonal softmax Fisher weights for `lm_head` |
+| `--no-lm-head-fisher` | — | off | Disable auto-enabled softmax Fisher weighting for `lm_head` |
+| `--preset {fast,balanced,quality}` | — | `balanced` | Encoder preset (`quality` defaults to `--mode sequential`) |
+| `--mode {standard,sequential}` | — | auto | `standard` or error-propagating `sequential` pass (inline sequential rejects `--save-hessians-dir`, `--shard-pool`, `--embed-bpw`, `--lm-head-bpw`, `--capture-lm-head-fisher`, and planned aux adjustments) |
+| `--deterministic` | — | off | Enforce deterministic algorithms, seeds, and reduction order |
+| `--scope {auto,experts,dense,all}` | — | `auto` | Quantization scope |
+| `--dense-bpw BPW` | — | none | Dense projection bpw (1.0–6.0) for `--scope all` (conflicts with `--plan`/budget flags) |
+| `--exclude-proj NAMES` | — | none | Comma-separated dense projection short names to keep BF16 |
+| `--embed-bpw BPW` / `--lm-head-bpw BPW` | — | none | Quantize `embed_tokens` or `lm_head` at half-bit bpw (1.0–6.0) |
+| `--codebook-id {0,1,2}` | — | auto | Override codebook (`0=gauss128_i8`, `1=gauss512_i8`, `2=gauss1024_i8`; 1.0 bpw allows `0` only) |
+| `--gpus GPUS` | — | all visible | Comma-separated CUDA device indices (e.g. `0,1`) |
+| `--device DEVICE` | — | `auto` | Backend: `auto`, `cuda`, `cuda:N`, `metal`, or `mps` |
+| `--layers LAYERS` | — | all | Subset of layer indices or ranges (e.g. `0-3,19`) |
+| `--shard-pool DIR` | — | none | Content-addressed shard pool directory for hardlink reuse |
+| `--hessian-damping DAMP` / `--expert-shrinkage ALPHA` | — | 1e-3 / 200.0 | Hessian damping ratio and per-expert shrinkage weight |
+| `--ldlq-block-size {1,8}` / `--viterbi-warmup-steps N` | — | preset | Overrides for LDLQ block size and Viterbi warmup steps |
+| `--chunk-experts N` | — | 32 | Experts per streaming chunk |
+| `--seed SEED` | — | `0x55545131` | Deterministic Rademacher sign seed |
+| `--antithetic-mlp` | — | off | Enable 128-col antithetic MLP permutation on dense layers |
+| `--trust-remote-code` | — | off | Allow executing custom modeling/tokenizer Python from the checkpoint |
+| `--no-resume` | — | off | Re-encode all layers, ignoring existing shards and pool hits |
+| `--allow-rtn-fallback` | — | off | Allow RTN quantization without Hessians (rejected with `--mode sequential`) |
+| `--allow-missing-license` | — | off | Allow output without an upstream `LICENSE` file |
+| `--packaging-mode {complete,overlay}` | — | `complete` | Final checkpoint packaging mode |
+| `--ple-dir DIR` | — | none | Replacement PLE shards directory (requires `--packaging-mode complete`) |
+| `--ple-quant {none,nf4_gs64}` | — | `none` | Optional group-64 NF4 PLE quantization |
+| `--passthrough-quant {none,int8_gs64}` | — | `none` | Optional group-64 INT8 passthrough projection quantization |
+| `--mtp-quant {none,nf4_gs64}` | — | `none` | Optional group-64 NF4 MTP drafter quantization |
+| `--exclude-prefix PREFIX` | — | none | Repeatable base tensor prefix to omit from passthrough shards |
+| `--base-revision REV` | — | none | Pinned upstream revision SHA for metadata |
+| `--pv-tune` / `--pv-corpus FILE` / `--pv-preset {fast,balanced,thorough}` | — | off / none / `balanced` | Optional post-quantization PV-Tuning into sibling `<output>-pv` (requires `--pv-corpus`) |
+| `--dry-run` | — | off | Pure-stdlib validation and allocation preview with zero weight loads or directory writes |
+| `--check-sha256` | — | off | Stream-verify shard SHA-256 digests during final verification |
+| `--no-tui` / `--progress-jsonl PATH` / `--json` | — | off / none / off | Plain stderr progress, `utq.progress.v1` JSONL log, or stdout JSON summary |
+
+```bash
+utq convert ./model-bf16 -o ./model-utq -b 4.0
+utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16 --max-model-len 16384 --dry-run
+utq convert ./model-bf16 -o ./model-utq-16g --device-memory-gib 16 --preset quality \
+  --ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64
+```
 
 ### `utq plan`
 
@@ -40,9 +122,9 @@ utq plan [MODEL] (-m DIR) (--target-gib GIB | --target-bpw BPW | --targets LIST 
 
 | Option | Short | Default | Description |
 |---|---|---|---|
-| `MODEL` / `--model-dir DIR` | `-m` | required | Source Hugging Face checkpoint directory |
+| `MODEL` / `--model-dir DIR` | `-m` | required* | Local source Hugging Face checkpoint directory (*mutually exclusive with `--index`/`--source`) |
 | `--target-gib GIB` | — | — | Single-target total resident memory footprint in GiB |
-| `--target-bpw BPW` | — | — | Single-target average quantized bits per weight (1.0–6.0 bpw) |
+| `--target-bpw BPW` | — | — | Single-target average quantized bits per weight (1.0–6.0 bpw; local `--target-bpw 1.0` requires `--min-bpw 1.0`) |
 | `--targets LIST` | — | — | Comma-separated multi-target budgets for shard-pool planning (e.g. `16,24,32`) |
 | `--targets-mode {gib,bpw}` | — | `gib` | Units for `--targets` values |
 | `--device-memory-gib GIB` | — | — | Per-device VRAM or Apple Silicon unified memory budget in GiB (mutually exclusive with `--target-gib`, `--target-bpw`, `--targets`); computes exact KV cache + runtime overhead from `config.json`, emits `"memory_budget"`, and fails closed on OOM |
@@ -68,7 +150,7 @@ utq plan [MODEL] (-m DIR) (--target-gib GIB | --target-bpw BPW | --targets LIST 
 
 **Advanced options:** `--sensitivity SENSITIVITY` (`uniform`, `.json`/`.jsonl` path, or comma-separated multi-domain files, default `uniform`), `--sensitivity-combine {max,mean}` (`max`), `--gamma GAMMA` (0.53), `--distortion-curve {power,empirical}` (`power`), `--embed-bpw BPW` (account for quantized `embed_tokens` in `--target-gib`), `--lm-head-bpw BPW` (account for quantized `lm_head` in `--target-gib` and reinvest saved bytes into body layers), `--pin PIN` (e.g. `0-2:4.5,39:3.5`), `--offload-pattern REGEX` (repeatable), `--min-predicted-gain PCT` (5.0), `--codebook-id {0,1,2}` (`auto`).
 
-**Single-target vs. multi-target output:** `--target-gib` or `--target-bpw` with `-o plan.json` writes a single-target `utq.plan.v1` file consumed by `utq quantize --plan` and `utq calibrate --target plan:plan.json=...`. `--targets` produces a multi-target comparison and shard-pool reuse preview.
+**Single-target vs. multi-target output:** `--target-gib`, `--target-bpw`, or `--device-memory-gib` with `-o plan.json` writes a single-target `utq.plan.v1` file consumed by `utq quantize --plan`, `utq calibrate --target plan:plan.json=...`, and `utq convert --plan`. `--targets` produces a multi-target comparison and shard-pool reuse preview.
 
 **Terminal rendering:** on interactive TTYs (`width >= 80`, `NO_COLOR` unset, `TERM != dumb`), `utq plan` renders a proportional memory bar (fixed / quantized / KV / headroom) and, whenever bpw varies across layers, a height-graded layer bpw sparkline using standard 16-color ANSI codes. On pipes, narrow terminals, or `NO_COLOR=1`, it emits plain aligned key/value text; `--json` always emits pure JSON.
 
@@ -82,7 +164,7 @@ utq plan ./model-bf16 --targets 16,24,32 --kv-gib 2.0
 Stream-quantize decoder layers, one projection at a time, into 16 KiB-aligned `utq.v1` shards.
 
 - **NVIDIA CUDA:** `utq[quant]` plus the full CUDA Toolkit (`nvcc` and `cuda_runtime.h`, not pip `nvidia-cuda-nvcc`) on Linux x86_64 or WSL2, or Linux aarch64 via sdist + JIT. Multi-GPU `--gpus` needs GPUs of the same SM architecture. Native Windows GPU builds are unsupported; use WSL2 Ubuntu.
-- **Apple Silicon (Metal 3.2+):** `utq[quant]` on macOS 15+ arm64 (Xcode Command Line Tools when building from sdist). Without CUDA, `--device auto` selects the native Metal encoder. Capture FP64 Hessians locally with `utq calibrate --hessians-only --device mps`, pass precomputed Hessians via `--hessian-dir`, or use RTN via `--allow-rtn-fallback`. Inline `utq calibrate --target` and `utq build-encoder` require NVIDIA CUDA.
+- **Apple Silicon (Metal 3.2+):** `utq[quant]` on macOS 15+ arm64 (Xcode Command Line Tools when building from sdist). Without CUDA, `--device auto` selects the native Metal encoder. Capture FP64 Hessians locally with `utq calibrate --hessians-only --device mps`, pass precomputed Hessians via `--hessian-dir`, or use RTN via `--allow-rtn-fallback`. Standard inline `utq calibrate --target` and `utq build-encoder` require NVIDIA CUDA; inline `--mode sequential` (including `utq convert --preset quality`) runs on CUDA or Apple Silicon Metal/MPS.
 - **Embeddings and `lm_head`:** pass `--embed-bpw` to quantize `embed_tokens` (`model-utq-embed.safetensors`, identity Hessian / row-wise RMS scaling) and `--lm-head-bpw` to quantize `lm_head` (`model-utq-lm_head.safetensors`, using `--lm-head-hessian` or an auto-discovered `hessian_lm_head*.pt` in `--hessian-dir`). Omit them to keep both as passthrough during `utq finalize --base-dir`.
 
 ```text
@@ -104,17 +186,17 @@ utq quantize [MODEL] -o DIR (-b SPEC | --plan FILE) [options]
 | `--lm-head-hessian PATH` | — | auto | Optional `.pt` `[D, D]` final-hidden-state Hessian for `lm_head` (from published UTQ Hessian packs or custom pre-`lm_head` calibration; accepts `{"H": ...}` / `hessian` / `lm_head` / `H_lm_head` dicts or a raw `[D, D]` tensor). When omitted with `--lm-head-bpw`, auto-discovers `hessian_lm_head*.pt` (or fallback `lm_head.pt` / `lm_head_hessian.pt`) in `--hessian-dir` before requiring `--allow-rtn-fallback` |
 | `--lm-head-fisher PATH` | — | auto | Optional `.pt` `[V]` diagonal softmax Fisher row weights for Fisher-weighted `lm_head` Viterbi encoding (auto-discovers `lm_head_fisher*.pt` in `--hessian-dir` or beside `--lm-head-hessian`) |
 | `--no-lm-head-fisher` | — | off | Disable auto-discovered `lm_head_fisher*.pt` row weighting |
-| `--preset {fast,balanced,quality}` | — | `balanced` | `fast` (`ldlq_block_size=1, viterbi_warmup_steps=32`), `balanced` (8, 64), `quality` (8, 128) |
-| `--mode {standard,sequential}` | — | `standard` | `standard` (independent per-layer Hessians) or `sequential` (error-propagating QEP layer pass) |
+| `--preset {fast,balanced,quality}` | — | `balanced` | `fast` (`ldlq_block_size=1, viterbi_warmup_steps=32`), `balanced` (8, 64), `quality` (8, 128; defaults to `--mode sequential`) |
+| `--mode {standard,sequential}` | — | auto | `standard` (independent per-layer Hessians) or `sequential` (error-propagating QEP pass; standalone sequential requires cross-Gram matrices in `--hessian-dir`) |
 | `--deterministic` | — | off | Enable deterministic CUDA/Metal/PyTorch execution and fixed seeds |
 | `--scope {auto,experts,dense,all}` | — | `auto` | Quantization scope |
 | `--device DEVICE` | — | `auto` | Target backend: `auto`, `cuda`, `cuda:N`, `metal`, or `mps` (auto-selects Metal on Apple Silicon when CUDA is unavailable; cannot combine `metal`/`mps` or `cuda:N` with `--gpus`) |
 | `--gpus GPUS` | — | all visible | Comma-separated CUDA GPU indices (e.g. `0,1`) |
 | `--layers LAYERS` | — | all | Subset of layer indices or ranges (e.g. `0-3,19,24-25`) |
 | `--shard-pool DIR` | — | none | Content-addressed shard pool directory for hardlink reuse (`--no-resume` skips local resume and pool lookup while still populating a configured pool with newly encoded shards) |
-| `--pv-tune` | — | off | Run post-quantization Hybrid `utq.v1` PV-Tuning (requires explicit `--pv-corpus FILE`) |
-| `--pv-corpus FILE` | — | none | Eval-disjoint PV corpus JSONL for `--pv-tune` |
-| `--pv-preset {fast,balanced,thorough}` | — | `balanced` | PV-Tuning preset for `--pv-tune` (`fast` 1/8, `balanced` 2/16, `thorough` 3/32) |
+| `--pv-tune` | — | off | Run post-quantization Hybrid `utq.v1` PV-Tuning into sibling `<output>-pv` (requires `--pv-corpus FILE`; conflicts with `--no-finalize`) |
+| `--pv-corpus FILE` | — | none | Eval-disjoint PV corpus JSONL for `--pv-tune` (rejected without `--pv-tune`) |
+| `--pv-preset {fast,balanced,thorough}` | — | `balanced` | PV-Tuning preset for `--pv-tune` (`fast` 1/8, `balanced` 2/16, `thorough` 3/32; rejected without `--pv-tune`) |
 | `--no-tui` | — | off | Disable the live ANSI Horizon progress TUI on stderr and emit plain single-line progress logs (auto-disabled on non-TTYs, `NO_COLOR=1`, `TERM=dumb`, or `UTQ_NO_TUI=1`) |
 | `--progress-jsonl PATH` | — | none | Append `utq.progress.v1` JSONL events (incl. `run_done`) to `PATH` |
 | `--json` | — | off | Emit summary JSON to stdout (progress on stderr) |
@@ -136,7 +218,7 @@ utq quantize ./model-bf16 -o ./model-utq-11gb --plan ./plan-11gb.json --hessian-
 Run layer-batched FP32→FP64 Hessian calibration, either as a Hessian pack builder (`--hessians-only`) or with inline multi-bpw dense and routed-MoE quantization (`utq[hf]`).
 
 - **NVIDIA CUDA:** single GPU, multi-GPU (`--gpus` via `accelerate`), or CPU-offloaded layer streaming (`--stream-layers`). `nvcc` is needed only when emitting quantized shards inline.
-- **Apple Silicon:** `--hessians-only` runs on MPS (auto-selected, or pass `--device mps`), so calibrate → quantize → finalize runs entirely on a Mac. CPU is also accepted for `--hessians-only`.
+- **Apple Silicon:** `--hessians-only` runs on MPS (auto-selected, or pass `--device mps`), and inline `--mode sequential` runs on MPS + Metal (auto-selected, or pass `--device metal`/`mps`), so calibrate → quantize → finalize runs entirely on a Mac. CPU is also accepted for `--hessians-only`.
 
 With `--save-hessians-dir`, `utq calibrate` atomically writes per-layer `layer_000.pt`..`layer_{L-1}.pt`, untied `hessian_lm_head.pt` (skipped cleanly with a note when word embeddings are tied), `hessian_meta.json`, and a deterministic `MANIFEST.sha256` directly consumable by `utq quantize --hessian-dir DIR` (including auto-discovery by `--lm-head-bpw`).
 
@@ -156,8 +238,8 @@ utq calibrate [MODEL] (--corpus FILE | --dataset mix) (--target BPW=DIR [...] | 
 | `--hessians-only` | — | off | Capture per-layer + untied `lm_head` FP64 Hessians (plus optional `lm_head_fisher.pt` with `--capture-lm-head-fisher`, observed pre-final-logit-softcapping), `hessian_meta.json`, and `MANIFEST.sha256` without quantizing shards (requires `--save-hessians-dir`; conflicts with `--target`) |
 | `--stream-layers` | — | off | Keep BF16 model on CPU and stream `--layers-per-batch` decoder layers onto GPU at a time to bound peak VRAM (cannot combine with multi-GPU `--gpus`) |
 | `--gpus GPUS` | — | none | Comma-separated CUDA GPU indices for multi-GPU BF16 sharding via `accelerate` (e.g. `0,1`; mutually exclusive with `--device`) |
-| `--preset {fast,balanced,quality}` | — | `balanced` | Encoder preset |
-| `--mode {standard,sequential}` | — | `standard` | `standard` (independent per-layer Hessians) or `sequential` (error-propagating QEP layer pass) |
+| `--preset {fast,balanced,quality}` | — | `balanced` | Encoder preset (`quality` defaults to `--mode sequential` unless `--hessians-only`) |
+| `--mode {standard,sequential}` | — | auto | `standard` or inline `sequential` (rejected with `--hessians-only`, `--shard-pool`, `--embed-bpw`, `--lm-head-bpw`, `--dense-hessian-dir`, and `--capture-lm-head-fisher`) |
 | `--deterministic` | — | off | Enable deterministic CUDA/Metal/PyTorch execution and fixed seeds |
 | `--scope {auto,experts,dense,all}` | — | `auto` | Quantization scope (`auto`, `experts`, `dense`, or combined MoE+dense `all`) |
 | `--dense-bpw BPW` | — | none | Default dense projection bits per weight (1.0–6.0 bpw) for `--scope all` |
@@ -168,12 +250,12 @@ utq calibrate [MODEL] (--corpus FILE | --dataset mix) (--target BPW=DIR [...] | 
 | `--lm-head-hessian PATH` | — | inline | Optional pre-captured `.pt` Hessian for `lm_head` |
 | `--lm-head-fisher PATH` | — | inline | Optional pre-captured `.pt` softmax Fisher weights for `lm_head` |
 | `--no-lm-head-fisher` | — | off | Disable softmax Fisher weighting for inline `lm_head` quantization |
-| `--device DEVICE` | — | `auto` | Calibration device: `auto` (CUDA, or Apple Silicon MPS for `--hessians-only`), `cuda[:N]`, `N`, `mps`/`metal`, or `cpu` (non-CUDA requires `--hessians-only`; mutually exclusive with `--gpus`) |
+| `--device DEVICE` | — | `auto` | Calibration device: `auto` (CUDA, or Apple Silicon MPS for `--hessians-only` or inline `--mode sequential`), `cuda[:N]`, `N`, `mps`/`metal`, or `cpu` (non-CUDA requires `--hessians-only`, except `mps`/`metal` with inline `--mode sequential`; mutually exclusive with `--gpus`) |
 | `--layers LAYERS` | — | all | Subset of layer indices or ranges |
 | `--shard-pool DIR` | — | none | Content-addressed shard pool directory for hardlink reuse (`--no-resume` skips local resume and pool lookup while still populating a configured pool with newly encoded shards) |
-| `--pv-tune` | — | off | Run post-quantization Hybrid `utq.v1` PV-Tuning (requires explicit `--pv-corpus FILE`) |
-| `--pv-corpus FILE` | — | none | Eval-disjoint PV corpus JSONL for `--pv-tune` |
-| `--pv-preset {fast,balanced,thorough}` | — | `balanced` | PV-Tuning preset for `--pv-tune` (`fast` 1/8, `balanced` 2/16, `thorough` 3/32) |
+| `--pv-tune` | — | off | Run post-quantization Hybrid `utq.v1` PV-Tuning into sibling `<output>-pv` (requires `--pv-corpus FILE`; conflicts with `--hessians-only` and `--no-finalize`) |
+| `--pv-corpus FILE` | — | none | Eval-disjoint PV corpus JSONL for `--pv-tune` (rejected without `--pv-tune`) |
+| `--pv-preset {fast,balanced,thorough}` | — | `balanced` | PV-Tuning preset for `--pv-tune` (`fast` 1/8, `balanced` 2/16, `thorough` 3/32; rejected without `--pv-tune`) |
 | `--no-tui` | — | off | Disable the live ANSI Horizon progress TUI on stderr and emit plain single-line progress logs (auto-disabled on non-TTYs, `NO_COLOR=1`, `TERM=dumb`, or `UTQ_NO_TUI=1`) |
 | `--progress-jsonl PATH` | — | none | Append structured `utq.progress.v1` JSONL progress events to `PATH` |
 | `--json` | — | off | Emit calibration summary JSON to stdout |
@@ -223,7 +305,7 @@ utq tune run CHECKPOINT --base-model MODEL -o DIR (--corpus FILE | --dataset pv-
 | `--max-docs N` | — | `256` | Number of corpus documents to sample |
 | `--tokens-per-doc N` | — | `1024` | Token sequence length per document |
 | `--max-layers N` | — | all | Optional cap on number of decoder layers to tune |
-| `--budget-seconds SEC` | — | none | Optional advisory wall-clock budget in seconds |
+| `--budget-seconds SEC` | — | none | Recorded advisory wall-clock budget metadata in seconds (not an enforced hard timeout) |
 | `--target-vram-ceiling-gib GIB` | — | `60.0` | Advisory VRAM ceiling (`<= 60` GiB) |
 | `--optimize-router` | — | off | Opt-in to unfreezing BF16 MoE router weights (default: frozen) |
 | `--discrete-scope {dense_shared,top_experts,all}` | — | `dense_shared` | Scope of discrete PV trellis updates |
@@ -236,7 +318,7 @@ utq tune run CHECKPOINT --base-model MODEL -o DIR (--corpus FILE | --dataset pv-
 | `--deterministic` | — | off | Enable deterministic PyTorch algorithms and fixed seeds |
 | `--trust-remote-code` | — | off | Pass `trust_remote_code=True` to Hugging Face loader |
 | `--overwrite` | — | off | Allow atomic overwrite of non-empty output directory |
-| `--dry-run` | — | off | Validate config and guards and emit JSON plan without running |
+| `--dry-run` | — | off | Validate config and guards without running (pass `--json` for JSON output) |
 | `--no-tui` | — | off | Disable live ANSI Horizon progress TUI on stderr |
 | `--progress-jsonl PATH` | — | none | Append structured `utq.progress.v1` JSONL progress events to `PATH` |
 | `--json` | — | off | Emit machine-readable JSON to stdout |
@@ -273,10 +355,13 @@ utq tune build-corpus (--dataset pv-mix | --source DOMAIN=SPEC ...) --eval-scrub
 
 ### `utq tune gate`
 
-Evaluate the fail-closed 3-way anti-overfitting PV-Tuning promotion gate against a verified `zero_overlap: true` corpus manifest.
+Evaluate the fail-closed 3-way anti-overfitting PV-Tuning promotion gate against a verified `zero_overlap: true` corpus manifest using 6 `utq eval --panel` report JSONs (accepts single-track `tracks.panel` reports for non-WT2 splits). On `--json`, prints `ok: true` with `passed` and `decision` (`PROMOTE` or `REJECT`), exiting `1` on `REJECT` and `0` on `PROMOTE`.
 
 ```text
-utq tune gate --corpus-manifest FILE --baseline-xood FILE --candidate-xood FILE [options]
+utq tune gate --corpus-manifest FILE --candidate-manifest FILE \
+  --baseline-xood FILE --candidate-xood FILE \
+  --baseline-fast-core FILE --candidate-fast-core FILE \
+  --baseline-wt2 FILE --candidate-wt2 FILE [options]
 ```
 
 | Option | Default | Description |
@@ -292,9 +377,9 @@ utq tune gate --corpus-manifest FILE --baseline-xood FILE --candidate-xood FILE 
 | `--allow-unbound` | off | Allow evaluating gate without `--candidate-manifest` `corpus_sha256` binding |
 | `--ple-mode MODE` | none | Optional PLE mode key when reading bundled eval JSONs |
 | `--output FILE` / `--output-json FILE` | none (`-o`) | Optional path to write JSON gate report (exits `1` on `REJECT`, `0` on `PROMOTE`) |
-| `--no-tui` | — | off | Disable live ANSI Horizon progress TUI on stderr |
-| `--progress-jsonl PATH` | — | none | Append structured `utq.progress.v1` JSONL progress events to `PATH` |
-| `--json` | — | off | Emit machine-readable JSON to stdout |
+| `--no-tui` | off | Disable live ANSI Horizon progress TUI on stderr |
+| `--progress-jsonl PATH` | none | Append structured `utq.progress.v1` JSONL progress events to `PATH` |
+| `--json` | off | Emit machine-readable JSON to stdout |
 
 ```bash
 utq tune build-corpus --dataset pv-mix --eval-scrub xood.jsonl fast_core.jsonl wt2.jsonl -o ./pv_corpus.jsonl
@@ -356,7 +441,8 @@ utq search [BASE_MODEL] [--author AUTHOR] [--compat-id ID] [--limit N] [--device
 | `--author AUTHOR` | none | Filter to a specific Hugging Face author or organization |
 | `--compat-id ID` | none | Filter by `utq_compat_id` tag |
 | `--limit N` | 50 | Maximum repos to inspect |
-| `--device-memory-gib GIB` | none | Optional per-device VRAM or unified memory budget in GiB for hardware-budget sizing |
+| `--config-dir DIR` | none | Local directory containing `config.json` for offline `--device-memory-gib` sizing (requires `--device-memory-gib`) |
+| `--device-memory-gib GIB` | none | Optional per-device VRAM or unified memory budget in GiB (annotates compatibility output without filtering Hub search results) |
 | `--max-model-len INT` | `8192` | Maximum sequence length for `--device-memory-gib` KV-cache sizing |
 | `-tp`, `--tensor-parallel-size INT` | `1` | Tensor-parallel device count for `--device-memory-gib` |
 | `--kv-cache-dtype {fp8,auto,bf16}` | `fp8` | KV-cache dtype for `--device-memory-gib` |
@@ -467,11 +553,11 @@ utq index plan (--index PATH_OR_REPO | --source PATH_OR_REPO ...) (--target-byte
 | `--tie-mode {gu,gud}` | — | `gu` | Projection tying mode: `gu` (`gate==up`, independent `down`) or `gud` (`gate==up==down`) |
 | `--max-k {1,2,3}` | — | 2 | Maximum distinct `(bpw, codebook)` tiers per layer |
 | `--max-rates N` | — | none | Maximum active `(codebook, rate)` pairs across ragged multi-rate planning |
-| `--joint-dense` | — | off | Jointly optimize dense projections, `embed_tokens`, `lm_head`, and routed MoE experts under one byte budget |
-| `--dense-donor DIR` | — | none | Dense donor UTQ checkpoint directory for `--joint-dense` |
-| `--dense-donors DIRS` | — | none | Comma-separated dense donor UTQ checkpoint directories for `--joint-dense` |
-| `--embed-donor DIR` | — | none | Optional `embed_tokens` donor UTQ checkpoint directory for `--joint-dense` |
-| `--lm-head-donor DIR` | — | none | Optional `lm_head` donor UTQ checkpoint directory for `--joint-dense` |
+| `--joint-dense` | — | off | Jointly optimize dense projections, `embed_tokens`, `lm_head`, and routed MoE experts under one byte budget (requires `--granularity expert`; conflicts with `--dense-carrier`, `--local-checkpoint`, `--to-hf`) |
+| `--dense-donor DIR` | — | none | Repeatable single dense donor UTQ checkpoint directory for `--joint-dense` (not comma-separated) |
+| `--dense-donors DIR` | — | none | Alias for repeatable single dense donor UTQ checkpoint directory for `--joint-dense` (not comma-separated) |
+| `--embed-donor PATH` | — | none | Optional `embed_tokens` donor UTQ shard file or checkpoint directory for `--joint-dense` |
+| `--lm-head-donor PATH` | — | none | Optional `lm_head` donor UTQ shard file or checkpoint directory for `--joint-dense` |
 | `--min-bpw BPW` / `--max-bpw BPW` | — | none | Optional source bpw floor / cap |
 | `--rare-prior FLOAT` | — | 0.0 | Uniform traffic shrinkage in [0.0, 1.0] protecting rare experts |
 | `--domain BLEND` | — | `general` | Domain profile or weighted blend |
@@ -550,11 +636,11 @@ utq mix (--recipe FILE | (--index PATH_OR_REPO | --source PATH_OR_REPO ...) (--t
 | `--tie-mode {gu,gud}` | — | none | Exact DP projection tying mode (`gu` or `gud`) |
 | `--max-k {1,2,3}` | — | none | Exact DP max distinct `(bpw, codebook)` tiers per layer |
 | `--max-rates N` | — | none | Maximum active `(codebook, rate)` pairs across ragged multi-rate mixing |
-| `--joint-dense` | — | off | Jointly optimize dense projections, `embed_tokens`, `lm_head`, and routed MoE experts under one byte budget |
-| `--dense-donor DIR` | — | none | Dense donor UTQ checkpoint directory for `--joint-dense` |
-| `--dense-donors DIRS` | — | none | Comma-separated dense donor UTQ checkpoint directories for `--joint-dense` |
-| `--embed-donor DIR` | — | none | Optional `embed_tokens` donor UTQ checkpoint directory for `--joint-dense` |
-| `--lm-head-donor DIR` | — | none | Optional `lm_head` donor UTQ checkpoint directory for `--joint-dense` |
+| `--joint-dense` | — | off | Jointly optimize dense projections, `embed_tokens`, `lm_head`, and routed MoE experts under one byte budget (requires `--granularity expert`; conflicts with `--dense-carrier`, `--local-checkpoint`, `--to-hf`) |
+| `--dense-donor DIR` | — | none | Repeatable single dense donor UTQ checkpoint directory for `--joint-dense` (not comma-separated) |
+| `--dense-donors DIR` | — | none | Alias for repeatable single dense donor UTQ checkpoint directory for `--joint-dense` (not comma-separated) |
+| `--embed-donor PATH` | — | none | Optional `embed_tokens` donor UTQ shard file or checkpoint directory for `--joint-dense` |
+| `--lm-head-donor PATH` | — | none | Optional `lm_head` donor UTQ shard file or checkpoint directory for `--joint-dense` |
 | `--rare-prior FLOAT` | — | none | Exact DP uniform traffic shrinkage in [0.0, 1.0] |
 | `--dense-carrier DIR` | — | none | Hybrid dense carrier UTQ dir whose colocated 3D dense, `lm_head`, and `embed` shards are preserved |
 | `--local-checkpoint DIR` | — | none | Local complete `utq.v1` checkpoint dir to delta-shrink, expand, or re-mix into a finalized complete checkpoint without a BF16 base |

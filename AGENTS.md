@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This guide is for contributing to `utq`. To **operate** `utq` (plan, quantize, verify, evaluate, serve), run `utq --agent-guide`.
+This guide is for contributing to `utq`. To **operate** `utq` (default: `utq convert`, plus `plan`, `quantize`, `verify`, `eval`, `serve`), run `utq --agent-guide`.
 
 ## Required local checks
 
@@ -21,7 +21,7 @@ PYTHONPATH=python python3 -m unittest discover -s tests -p 'test_*.py'
 
 ## Encoder-provenance sensitivity
 
-Editing hashed encoder, pipeline, or core modules (`QUANTIZER_PROVENANCE_SOURCES`, `_core/`, `allocate/`, `adapters/`, `encode/`) changes the encoder provenance tag and invalidates prior `--resume` and `--shard-pool` shards. Keep unrelated refactors off that hash path unless intentional.
+Editing hashed encoder, pipeline, or core modules (`QUANTIZER_PROVENANCE_SOURCES`, `_core/`, `allocate/`, `adapters/`, `encode/`) changes the encoder provenance tag and invalidates default resume and `--shard-pool` shards (disable resume with `--no-resume`). Keep unrelated refactors off that hash path unless intentional.
 
 ## Frozen wire format
 
@@ -47,9 +47,9 @@ Adding or changing CLI flags requires updating [`docs/cli.md`](docs/cli.md), sub
 ## Canonical Terminology & CLI Contract
 
 - **Format, wire keys & codebooks:** Frozen `utq.v1` (`min_reader_version = 1`; additive extensions stay under `utq.v1` via `required_features`; `min_reader_version = 2` / `utq.v2` is reserved for breaking core changes). Codebooks: `gauss128_i8` (`CB_GAUSS128_I8`), `gauss512_i8` (`CB_GAUSS512_I8`), `gauss1024_i8` (`CB_GAUSS1024_I8`). Canonical wire keys: `*.trellis`, `*.signs`, `*.scales`, `signs_alias` (`signs_alias_json`), `signs_dtype`, `scale_factor`, `bpw_x2` (`bpw_x2_map_json`), and `packed_1bit_u32_signs`.
-- **Precision (`bpw`):** Use `-b`/`--bpw`, `--dense-bpw`, `--embed-bpw`, and `--lm-head-bpw` (zero `--*-rate*` flags; allocator uses `--distortion-curve`). In prose use "bits per weight (`bpw`)" and "tier" / "source checkpoint" (never "bitrate" or "rung").
+- **Precision (`bpw`):** Use `-b`/`--bpw`, `--dense-bpw`, `--embed-bpw`, and `--lm-head-bpw` (zero `--*-rate*` flags; allocator uses `--distortion-curve`; `--max-rates` is allowed as a model-wide rate-cardinality cap). In prose use "bits per weight (`bpw`)" and "tier" / "source checkpoint" (never "bitrate" or "rung").
 - **Scope & exclusion:** `--scope` accepts `{auto, experts, dense, all}` only; projection exclusion uses `--exclude-proj` (`exclude_proj`).
 - **I/O & packaging:** Every `-o` long flag is `--output` (never `--out` or `--output-dir`). `utq finalize` uses `--base-dir DIR`, optional `--ple-dir DIR` (preserving Official `F8_E4M3` FP8 PLE shards verbatim), and `--mode {complete,overlay}` (`complete`, `overlay` with `base_weights/`, `passthrough`).
 - **Per-expert mixing & index:** Additive `"per_expert_bpw"` (`*.trellis_flat`, `*.expert_bpw_x2`, `*.expert_codebook_id`) stays under `utq.v1` (`min_reader_version = 1`), assembled via `utq index`, `utq trace-router`, `utq search`, and `utq mix` (6+1 Qwen4 layout: 6 `<Model>-UTQ-<bpw>-<N>G` public slots + 1 `-UTQ-Sources` repo).
-- **CLI & Python API layout:** `utq` exposes 22 top-level commands (`index`, `mix`, `search`, `trace-router`, `plan`, `quantize`, `calibrate`, `tune`, `finalize`, `inspect`, `verify`, `card`, `eval`, `compare`, `doctor`, `serve`, `bench`, `mlx`, `omlx`, `codebooks`, `build-encoder`, `completion`), with Apple Silicon commands `utq mlx {generate,serve}` and `utq omlx serve`, canonical calibration/quant/eval flags (`--corpus`, `--mix-corpus`, `--max-docs`, `--tokens-per-doc`, `--shuffle-seed`, `--max-sequence-length`, `--wikitext-len`, `--hessian-damping`, `--expert-shrinkage`, `--ldlq-block-size`, `--viterbi-warmup-steps`, `--allow-rtn-fallback`, `--layers-per-batch`, `--allow-teacher-mismatch`), `lane_major|canonical` layouts, and canonical public Python entry points (`utq.hf.{load,register,unregister}`, `utq.mlx.load`, plus the optional `utq.mlx.qwen4.load_causal_dflash2` helper for standalone `mlx-vlm 0.8.5` causal DFlash2).
+- **CLI & Python API layout:** `utq` exposes 23 top-level commands (`convert`, `index`, `mix`, `search`, `trace-router`, `plan`, `quantize`, `calibrate`, `tune`, `finalize`, `inspect`, `verify`, `card`, `eval`, `compare`, `doctor`, `serve`, `bench`, `mlx`, `omlx`, `codebooks`, `build-encoder`, `completion`), with Apple Silicon commands `utq mlx {generate,serve}` and `utq omlx serve`, canonical calibration/quant/eval flags (`--corpus`, `--mix-corpus`, `--max-docs`, `--tokens-per-doc`, `--shuffle-seed`, `--max-sequence-length`, `--wikitext-len`, `--hessian-damping`, `--expert-shrinkage`, `--ldlq-block-size`, `--viterbi-warmup-steps`, `--allow-rtn-fallback`, `--layers-per-batch`, `--allow-teacher-mismatch`), `lane_major|canonical` layouts, and canonical public Python entry points (`utq.hf.{load,register,unregister}`, `utq.mlx.load`, plus the optional `utq.mlx.qwen4.load_causal_dflash2` helper for standalone `mlx-vlm 0.8.5` causal DFlash2).
 - **Disallowed terms:** Never emit `wrl128_i8`/`wrl512_i8`/`wrl1024_i8`, `*.s_u`/`*.s_row`/`s_u_alias`/`s_u_dtype`/`s_row_scale_factor`/`rate_x2`/`rate_map_json`/`packed_1bit_u32_su`, `base_non_experts`, `lut-hashes`, `--wikitext-n-ctx`, `--rate-curve`, `Wave 1`, `Track A`/`Track B`, `H_mix` in prose/help, `mlx-generate`/`mlx-serve`, `--complete-from`, `--license-from`, `--exclude-dense`, `calibrate-quant`, `dump-lut-hashes`, `build-enc`, or removed hidden flag aliases (`--arm-name`, `--arm-a`, `--arm-b`, `--out-json`, `--out-md`, `--enable-thinking`, `--system`, `--temp`, `--no-chat-template`, `--cors-origin`, `--cb-id`, `--rate-out`).
