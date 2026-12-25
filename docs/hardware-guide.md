@@ -86,5 +86,6 @@ python -m pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
 - **Linux host RAM:** `utq.vllm` pins the 10.13 GiB NF4 PLE in host RAM with UVA zero-copy GPU gather. Total process RSS is **14.7–15.6 GiB** on `vllm:nightly` (~22.1 GiB on `vllm:qwen4`), so **32 GB of host RAM** is enough (vs 48–64 GB for FP8 PLE and ≥ 80 GB for BF16 PLE). On hosts with < 24 GiB total or < 15 GiB available RAM, `UTQ_VLLM_PLE_MMAP=auto` switches NF4 PLE to disk-backed `mmap` (with `--enforce-eager`, handled automatically by `utq serve`).
 - **Apple Silicon:** `UTQ_MLX_RESIDENT_PLE=auto` keeps the 10.13 GiB NF4 PLE resident in unified memory on 48–512 GB Macs when swap is zero and headroom fits; otherwise it streams from disk via `mmap` (force with `UTQ_MLX_RESIDENT_PLE=0`) with 0 MB added swap.
 - **Two machines:** pick a checkpoint that fits the smaller machine; the same directory runs on Linux CUDA and Apple Silicon without re-encoding.
+- **Resize or re-mix locally:** pass `utq mix --local-checkpoint <dir>` to shrink, expand, or domain re-mix an existing complete checkpoint on CPU without downloading the BF16 base (add `--minimize-diff` to minimize remote delta fetches).
 
 [Hardware coverage](verification.md) · [Quality and speed tables](benchmarks/qwen4-35b-a3b.md) · [Troubleshooting](faq.md)
