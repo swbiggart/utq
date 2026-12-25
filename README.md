@@ -340,8 +340,11 @@ build provenance: [docs/verification.md](docs/verification.md).
 
 ## Credits and license
 
-Thanks to vLLM, [oMLX](https://github.com/jundot/omlx), MLX, mlx-vlm, FITQ (for the INT8 codebook nudge),
+Thanks to vLLM, [oMLX](https://github.com/jundot/omlx), MLX, mlx-vlm,
+[FITQ](https://github.com/Morrowmake/fitq) (INT8 codebook nudge and device-memory budgeting inspiration),
+[CuteAFD](https://github.com/tpurtell/cuteafd) (MoE Hessian-damping and LDLQ calibration insights),
 Qwen, and Hugging Face. UTQ builds on QTIP (Tseng et al., NeurIPS 2024), QuIP# (Tseng et al., ICML 2024),
+PV-Tuning (Malinovskii et al., NeurIPS 2024), QEP (Arai & Ichikawa, NeurIPS 2025),
 [EXL3](https://github.com/turboderp-org/exllamav3) (MIT),
 [TensorFold / TFQ5](https://github.com/ashhart/TensorFold) (Apache-2.0), and
 [TurboNAX](https://github.com/davidtai/turbonax) (Apache-2.0).
