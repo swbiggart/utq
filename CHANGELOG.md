@@ -15,6 +15,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Python package `utq` [0.2.0] - 2026-12-24
+
+### Added
+
+- **Additive 1.0 bpw trellis rate (`bpw_x2=2`, `cb=0`, optional feature `"rate_1p0"`):** Full end-to-end support across the `utq.v1` pack/verify layer, C++17 oracle (`include/utq_v1.h`), CUDA and Metal 3.2/4.0 trellis encoders (`DEFAULT_CB_SCALE[2] = 0.90`, `nwords=8` `U32`s/tile, current encoder tags `5c606fa222bd` / `metal_d471c8442241`; equivalent earlier `0.2.0` tags including `e638ad2e2aa5` / `metal_d53208c42628`, `e006d5b231b6` / `metal_e4d86893c880`, `c71ae8e72619` / `metal_ff2741e34ce0`, `692bc2f7981b` / `metal_86db15daf1e8`, `545b740d5cdf` / `metal_6e11d629bb00`, and `c82de46bd64d` / `metal_54866f221b0c` stored in non-circular `python/utq/pack/equivalent_encoder_tags.json`), CUDA runtime, Metal 3.2/4.0 runtime, MLX kernels, and conformance suite (`21/21` positive L1+L2, `18/18` negative L3; golden `0x2bc750e308c66693` bit-exact between CUDA `sm_120a` and Apple M5 Ultra Metal 4). Fail-closed rejection of invalid 1.0 bpw `cb1`/`cb2` pairs everywhere, plus live `"rate_1p0"` shard-loader allowlist verification on both CUDA and Metal 4.
+- **Single-command `utq convert` and shell completion (23 top-level commands total):**
+  - `utq convert` runs planning, calibration, quantization, complete checkpoint assembly, and `utq verify` (plus optional `--pv-tune --pv-corpus FILE` writing `<output>-pv`) across inline, two-step, and pre-captured routes with pure-stdlib `--dry-run`.
+  - `utq completion {bash,zsh,fish}` generates shell completion scripts covering global flags, positional choices, and subcommands.
+- **Hardware VRAM budgeting, CLI ergonomics, cards, and plugins:**
+  - `--device-memory-gib` on `utq plan`, `utq search`, `utq mix`, and `utq convert` (with `utq search --config-dir DIR` for offline config geometry).
+  - Live stderr progress TUI with `--no-tui` / `UTQ_NO_TUI=1` and `--progress-jsonl PATH` (`utq.progress.v1` events).
+  - `utq card --collection-url` and `--family-table`, `utq calibrate --embed-bpw`, `utq index stats --device` (default `cpu`), and encoder plugins (`--encoder`, `--encoder-opt`, `UTQ_ENCODER_PLUGINS`).
+  - Shared external Engram shard discovery (`--engram-dir` / `UTQ_ENGRAM_DIR` / `UTQ_ENGRAM_AUTO_DISCOVER`), oMLX 0.8.7/0.8.8 wrapper compatibility, and `tools/build_reuse_hashes.py` distribution script.
+- **Single-launch fused N-rate (`K=2..8`) ragged `per_expert_bpw` dispatch (`kernels/cuda/`, `kernels/metal/`, `utq/mlx/`):** Fused multi-rate ragged decode and prefill (`utq_dec_rag_multi_sk_b1`, `utq_dec_lm_rag_multi_sk_b1`, `utq_pre_i8_rag_multi`, `utq_pre_i8_lm_rag_multi` on Metal/MLX; single-launch CUDA Graph node verified across 3-rate and 4-rate `1.0/1.5/2.0/2.5` mixes).
+- **Native CUDA canonical trellis-to-BF16 dequant (`utq_cuda_dequant_trellis_to_bf16`):** Compiled across `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, and `sm_120a` with 0 warnings / 0 B spills and wrapped via `utq._core.cuda_dequant` for fast PV-Tuning forward/backward passes (verified live across all 16 `(cb, rate)` pairs and unaligned `(37, 131)` `orig_shape`).
+- **First-party sequential QEP + scale-refit package (`utq.sequential`):** Graduated Apache-2.0 sequential encoder wired directly into `utq quantize`, `utq calibrate`, and `utq convert` via `--mode {standard,sequential}` (default `sequential` on `--preset quality`, `standard` on `fast`/`balanced`) and `--deterministic`.
+- **First-party Hybrid `utq.v1` PV-Tuning package (`utq.pv_tuning`) and `utq tune` CLI (`run`, `build-corpus`, `gate`):**
+  - Stage-1 block-wise PV tuning (frozen teacher norms, cached layer inputs, selective `dense_shared` / `top_experts` / `all` discrete updates) and Stage-2 end-to-end top-K KL polish.
+  - Lazy BF16 teacher streaming (`_lazy_teacher.py`: zero-copy memmap BF16 PLE + per-layer weight streaming + grouped MoE forward), reusable SHA-256-keyed `--teacher-logits-cache` (atomic write, `weights_only=True` load), BF16 student loading, and `ple-donor-*.safetensors` hardlinking during export.
+  - Eval-disjoint `pv-mix` 4K corpus builder (`code`, `math`, `prose`, `multilingual`, `agentic_tools` from ungated streaming HF datasets with strict normalized SHA-256, 12-gram, 64-char substring, and JSON-schema-only tool-block overlap auditing plus fail-closed post-write re-audit).
+  - Mandatory 3-way anti-overfitting promotion gate (`utq tune gate --corpus-manifest --candidate-manifest` across `fast_core`, blind `xood`, and `wt2`; requires valid 64-hex `corpus_sha256` and `--candidate-manifest` unless `--allow-unbound` is explicitly passed).
+  - Optional post-quantization `--pv-tune`, `--pv-corpus`, and `--pv-preset` flags on `utq quantize`, `utq calibrate`, and `utq convert`.
+- **Joint dense / embedding / `lm_head` / MoE budget solver in `utq index plan` and `utq mix`:** Exact byte-cap joint allocation via `--joint-dense`, repeatable `--dense-donor`, `--embed-donor`, `--lm-head-donor`, and `--max-rates`, plus 1.0 and 5.5 bpw source compatibility.
+- **Benchmark receipts and verification ([docs/benchmarks/qwen4-35b-a3b.md](docs/benchmarks/qwen4-35b-a3b.md), [docs/verification.md](docs/verification.md)):**
+  - `Qwen4-35B-A3B` 10-domain QuantMark v1.0 `fast_core` (`deployed_nf4_ple`): **8 GB (`7.825 GiB` decoder)** `76.55%` (`0.267258` KL, `+2.81 pts`, 3-way `PROMOTE`, `10/10` domains improved), **12 GB (`11.833 GiB` decoder)** `90.75%` (`0.097074` KL, `+0.48 pts`, 3-way `PROMOTE`, `10/10` domains improved), and **16 GB (`15.853 GiB` decoder)** `94.95%` (`0.051792` KL, pre-PV joint mix retained by the strict 3-way gate).
+  - Apple M5 Ultra Metal 4 verification (up to `642 GB/s` lane-major decode, `+82.8%` vs `v1`, `94.8 TF/s` NAX-64) and CUDA `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120a` zero-spill native verification.
+
+---
+
 ## Python package `utq` [0.1.1] - 2026-12-22
 
 ### Added

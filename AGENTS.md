@@ -21,7 +21,7 @@ PYTHONPATH=python python3 -m unittest discover -s tests -p 'test_*.py'
 
 ## Encoder-provenance sensitivity
 
-Editing hashed encoder, pipeline, or core modules (`QUANTIZER_PROVENANCE_SOURCES`, `_core/`, `allocate/`, `adapters/`, `encode/`) changes the encoder provenance tag and invalidates default resume and `--shard-pool` shards (disable resume with `--no-resume`). Keep unrelated refactors off that hash path unless intentional.
+Editing hashed encoder, pipeline, or core modules (`QUANTIZER_PROVENANCE_SOURCES`, `_core/`, `allocate/`, `adapters/`, `encode/`, `sequential/`) changes the encoder provenance tag and invalidates default resume and `--shard-pool` shards (disable resume with `--no-resume`). Keep unrelated refactors off that hash path unless intentional.
 
 ## Frozen wire format
 

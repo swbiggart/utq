@@ -4,7 +4,7 @@ Evaluation receipts and serving benchmarks, per model.
 
 ## Published model receipts
 
-**[Qwen4-35B-A3B](qwen4-35b-a3b.md)** — UTQ 0.1.0 lineup (6 checkpoints + UTQ-Sources)
+**[Qwen4-35B-A3B](qwen4-35b-a3b.md)** — UTQ 0.1.0 lineup + 0.2.0 8/12/16 GB QuantMark `fast_core` & PV-Tuning receipts
 - **Quality:** 39 checkpoints on one frozen BF16-PLE teacher cache (401,493 total scored tokens: 253,593 Multi-domain + 147,900 WikiText-2), sized strictly by integer pure-text tensor bytes.
 - **Blind OOD:** sealed 6-genre promotion gate (240 held-out documents).
 - **Deployed PLE:** group-64 NF4 per-layer embedding (`nf4_ple_gs64`) scores reported separately from matched BF16-PLE scores.

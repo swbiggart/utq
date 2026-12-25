@@ -13,9 +13,9 @@
 
 A reader may claim `utq.v1` conformance at one or more of these levels against [`spec/luts.bin`](spec/luts.bin) and [`conformance/vectors/v1/`](conformance/vectors/v1/) (normative definitions in [`SPEC.md`](SPEC.md#6-conformance-levels)):
 
-- **L1 (exact bit-plane):** bit-exact `q` (`int8`, row-major padded `[N_pad, K_pad]` or `[E, N_pad, K_pad]`) and +0.0-canonicalized little-endian `float32` `W_rot` SHA-256 digests across all 20 positive vectors covering all 15 valid `(codebook_id, bpw_x2)` pairs and structural edge cases.
+- **L1 (exact bit-plane):** bit-exact `q` (`int8`, row-major padded `[N_pad, K_pad]` or `[E, N_pad, K_pad]`) and +0.0-canonicalized little-endian `float32` `W_rot` SHA-256 digests across all 21 positive vectors covering all 16 valid `(codebook_id, bpw_x2)` pairs (including 1.0 bpw on codebook 0 with `rate_1p0`) and structural edge cases.
 - **L2 (numerical matvec and lookup):** decoded `y = W @ x` and embedding lookup agreement with the FP64 reference oracle (`include/utq_v1.h`, `reference/utq_decode_ref.py`) within `rtol = 1e-4, atol = 1e-5` (FP32), `rtol = 1e-11, atol = 1e-11` (FP64), or `rtol = 2e-2, atol = 2e-2` (BF16/FP16-activation hardware kernels on FP32 inputs; `rtol = 1e-3, atol = 1e-3` against exact BF16-rounded `x_rot`).
-- **L3 (fail-closed rejection):** explicit rejection of all 16 negative vectors (invalid codebook/`bpw_x2` pairs, corrupt metadata, out-of-bounds `orig_shape`, unknown `required_features`, unsupported `min_reader_version`, broken `signs_alias`, and path traversal).
+- **L3 (fail-closed rejection):** explicit rejection of all 18 negative vectors (invalid codebook/`bpw_x2` pairs including 1.0 bpw with codebooks 1 or 2, corrupt metadata, out-of-bounds `orig_shape`, unknown `required_features`, unsupported `min_reader_version`, broken `signs_alias`, and path traversal).
 
 Run the CPU-only conformance kit from the repository root (no GPU or PyTorch required):
 

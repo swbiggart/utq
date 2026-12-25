@@ -18,7 +18,7 @@ On this like-for-like basis:
 Download the evaluation reports from [swbiggart/utq-eval-public-v1](https://huggingface.co/datasets/swbiggart/utq-eval-public-v1) and run `utq compare` (stdlib only; no GPU or model weights). Record the dataset revision when sharing results.
 
 ```bash
-python -m pip install "utq[hub]==0.1.0"
+python -m pip install "utq[hub]==0.2.0"
 hf download swbiggart/utq-eval-public-v1 --repo-type dataset --local-dir ./utq-eval-public-v1
 cd utq-eval-public-v1
 shasum -a 256 -c SHA256SUMS.txt
@@ -54,3 +54,10 @@ Keep **matched-control BF16 PLE**, **deployed group-64 NF4 PLE (`nf4_ple_gs64`)*
 - **NVIDIA:** UTQ 0.1.0 final-wheel vLLM checks ran in `vllm/vllm-openai:nightly-x86_64` (physical RTX 5090, RTX PRO 6000, RTX 4090, RTX 5080; short/long cold prefill prompts of 2,916 / 11,556 tokens) and `vllm/vllm-openai:qwen4` (RTX PRO 6000) on deployed `nf4_ple_gs64` + `int8_gs64` + `nf4_mtp_gs64` checkpoints with default `UTQ_VLLM_INT8_HC=1, UTQ_VLLM_INT8_GDN=0` and CUDA Graphs on. Earlier pre-NF4 Official F8_E4M3 FP8 PLE sweeps (`673f8e73` source on RTX PRO 6000, `ce7930db` wheel on RTX 5090 / 4090 / 5080) remain archived separately in `qwen4-35b-a3b-throughput.csv`.
 - **Apple Silicon:** UTQ 0.1.0 final-wheel `utq omlx serve` runs on M5 Ultra (512 GB), M5 Max (128 GB), and M4 Pro (48 GB) used unmodified oMLX 0.8.7 on deployed `nf4_ple_gs64` + `int8_gs64` + `nf4_mtp_gs64` checkpoints (7-prompt pooled C=1, short/long cold prefill prompts of 2,750 / 10,850 tokens, 10,854-token warm-cache parity, `iogpu.wired_limit_mb == 0`, Δswap = 0.00 MB). Earlier pre-NF4 Official FP8 PLE `utq omlx serve` (2,345–2,348 / 9,286–9,289 token prompts) and standalone `utq.mlx` sweeps (`9aa83483` / `14af8a60`) remain archived separately.
 - **Raw reports:** always save `utq eval` JSON with `--output-json FILE` (`--json` stdout omits `doc_stats`), and pin `--teacher-revision` so `evaluation_identity` binds both arms to the exact same teacher cache, `source_ple_encoding`, and `active_ple_dtype`.
+
+## UTQ 0.2.0 reproducibility (`convert`, `sequential`, and PV-Tuning)
+
+- **Install:** `pip install "utq[hf]==0.2.0" datasets` (`datasets` is required for `--dataset pv-mix`).
+- **Deterministic encoding:** pass `--deterministic` on `utq convert`, `utq quantize`, `utq calibrate`, or `utq tune run` to enforce fixed seeds and deterministic backend reduction order.
+- **Disjoint PV-Tuning gate:** build corpora with `utq tune build-corpus --dataset pv-mix --eval-scrub ... -o ./pv_corpus.jsonl` so the generated manifest records exact source digests, `corpus_sha256`, and `zero_overlap: true`, then verify candidates with `utq tune gate --corpus-manifest ... --candidate-manifest ...` across `fast_core`, blind `xood`, and `wt2` (exit `1` on `REJECT`).
+- **Encoder provenance:** rank-15 `utq 0.2.0` tags are `5c606fa222bd` (CUDA) and `metal_d471c8442241` (Metal), registered alongside earlier equivalent `0.2.0` tags (`e638ad2e2aa5` / `metal_d53208c42628` and prior) in `python/utq/pack/equivalent_encoder_tags.json`.
