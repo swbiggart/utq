@@ -31,41 +31,46 @@ inline void utq_nax_unpack64(const device uint* words, const threadgroup half* l
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_NAX_MOE_HEADER ===
 
 // === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_NAX_DUAL_TILES_SRC ===
-    // One thread per expert (256 threads). Build BM=64 tiles + sentinel bucket 256.
+    // One thread per expert (up to 512). Build BM=64 tiles + sentinel bucket num_e.
     const uint e = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint slots = params[0], capacity = params[1];
-    threadgroup uint ends[256], sums[8];
-    uint lo = 0, hi = slots;
-    while (lo < hi) {
-        const uint mid = lo + (hi - lo) / 2;
-        if (ids[mid] <= e) lo = mid + 1;
-        else hi = mid;
+    const uint slots = params[0], capacity = params[1], num_e = params[2];
+    threadgroup uint ends[512], sums[16];
+    uint lo = 0u;
+    if (e < num_e) {
+        uint hi = slots;
+        while (lo < hi) {
+            const uint mid = lo + (hi - lo) / 2u;
+            if (ids[mid] <= e) lo = mid + 1u;
+            else hi = mid;
+        }
+        ends[e] = lo;
     }
-    ends[e] = lo;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint start = e ? ends[e - 1] : 0;
-    const uint count = (lo - start + 63u) / 64u;
+    uint start = (e > 0u && e < num_e) ? ends[e - 1u] : 0u;
+    const uint count = e < num_e ? (lo - start + 63u) / 64u : 0u;
     uint offset = simd_prefix_exclusive_sum(count);
     if (lane == 31u) sums[sg] = offset + count;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < sg; i++) offset += sums[i];
+    for (uint i = 0u; i < sg; i++) offset += sums[i];
     auto dst = reinterpret_cast<device uint4*>(tiles);
-    for (; start < lo; start += 64u) dst[offset++] = uint4(e, start, min(64u, lo - start), 0u);
-    if (e == 255u) {
-        for (; lo < slots; lo += 64u) dst[offset++] = uint4(256u, lo, min(64u, slots - lo), 0u);
+    if (e < num_e) {
+        for (; start < lo; start += 64u) dst[offset++] = uint4(e, start, min(64u, lo - start), 0u);
+    }
+    if (e + 1u == num_e) {
+        for (; lo < slots; lo += 64u) dst[offset++] = uint4(num_e, lo, min(64u, slots - lo), 0u);
         for (; offset < capacity; offset++) dst[offset] = uint4(0u);
     }
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_NAX_DUAL_TILES_SRC ===
 
 // === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_NAX_DUAL_PRE_SRC ===
-    // Unified Qwen4 DualRate K=2 Metal 4 NAX grouped prefill (BM=64, NSG=4, LD=68).
-    // GU=1: x is pre-gathered [slots, 2048] half; single matmul2d<64,128,64> computes
+    // Unified DualRate K=2 Metal 4 NAX grouped prefill (BM=64, NSG=4, LD=68).
+    // GU=1: x is pre-gathered [slots, H] half; single matmul2d<64,128,64> computes
     //       64 gate + 64 up cols per TG, then fuses SwiGLU in weights[] scratch.
-    // GU=0: x is [slots, 512] half; single matmul2d<64,128,64> scatters via order[].
+    // GU=0: x is [slots, I] half; single matmul2d<64,128,64> scatters via order[].
     constexpr uint BM = 64u, LD = 68u;
-    constexpr uint N = GU ? 512u : 2048u, K = GU ? 2048u : 512u;
+    constexpr uint N = GU ? uint(I) : uint(H), K = GU ? uint(H) : uint(I);
     constexpr uint BN = GU ? 64u : 128u, TN_TOT = N / BN;
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -92,17 +97,17 @@ inline void utq_nax_unpack64(const device uint* words, const threadgroup half* l
     if (!rows) return;
     const uint id = tiles[tile], start = tiles[tile + 1u];
     const uint n0 = tn_idx * BN;
-    if (id >= 256u) {
+    if (id >= uint(NUM_E)) {
         for (uint j = tid; j < rows * BN; j += 128u) {
             const uint s = start + j / BN;
             out[ulong(GU ? s : order[s]) * N + n0 + j % BN] = bfloat(0);
         }
         return;
     }
-    const uint route = routes[id], e = route & 255u;
-    const bool hi = route >= 256u;
+    const uint route = routes[id], e = route & 0xFFFFu;
+    const bool hi = (route >> 16u) != 0u;
     const uint rt = n0 / 32u + (GU ? (sg % 2u) : sg);
-    const uint base = (e * (N / 32u) + rt) * (K / 64u);
+    const ulong base = (ulong(e) * ulong(N / 32u) + ulong(rt)) * ulong(K / 64u);
     const device uint* w0 = (GU && sg >= 2u) ? u0 : g0;
     const device uint* w1 = (GU && sg >= 2u) ? u1 : g1;
 
@@ -130,8 +135,8 @@ inline void utq_nax_unpack64(const device uint* words, const threadgroup half* l
     }
     for (uint k = 0; k < K / 64u; ++k) {
         threadgroup half* dst = weights + tid * LD;
-        if (hi) utq_nax_unpack64<C1, R1>(w1 + (base + k) * 32u * R1, lut, dst, lane);
-        else    utq_nax_unpack64<C0, R0>(w0 + (base + k) * 32u * R0, lut, dst, lane);
+        if (hi) utq_nax_unpack64<C1, R1>(w1 + (base + ulong(k)) * 32ul * ulong(R1), lut, dst, lane);
+        else    utq_nax_unpack64<C0, R0>(w0 + (base + ulong(k)) * 32ul * ulong(R0), lut, dst, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto sA = tA.slice<64, int(BM)>(int(k * 64u), 0);
         op.run(sA, tW, acc);
@@ -141,8 +146,9 @@ inline void utq_nax_unpack64(const device uint* words, const threadgroup half* l
     if (GU) {
         // Reuse weights[] (17,408 B) as 32x128 float scratch (16,384 B) in 2 half-tile passes.
         threadgroup float* sm_f = reinterpret_cast<threadgroup float*>(weights);
-        const device float* srg = (hi ? gs1 : gs0) + e * N + n0;
-        const device float* sru = (hi ? us1 : us0) + e * N + n0;
+        const device float* srg = (hi ? gs1 : gs0) + ulong(e) * ulong(N) + n0;
+        const device float* sru = (hi ? us1 : us0) + ulong(e) * ulong(N) + n0;
+        const float lim = as_type<float>(uint(ACT_LIM_U32));
         for (uint half_r = 0; half_r < 2u; ++half_r) {
             const uint r0 = half_r * 32u;
             if (r0 >= rows) break;
@@ -162,14 +168,14 @@ inline void utq_nax_unpack64(const device uint* words, const threadgroup half* l
             for (uint j = tid; j < rlim * 64u; j += 128u) {
                 const uint dr = j / 64u, nc = j % 64u;
                 const uint s = start + r0 + dr;
-                const float xsc = scale[order[s] / 8u];
+                const float xsc = scale[order[s] / uint(TOPK)];
                 const float v = (sm_f[dr * 128u + nc] * xsc) * srg[nc];
                 const float u = (sm_f[dr * 128u + 64u + nc] * xsc) * sru[nc];
-                out[ulong(s) * N + n0 + nc] = bfloat(utq_apply_act(v, u, 0, 0.0f, 0.0f));
+                out[ulong(s) * N + n0 + nc] = bfloat(utq_apply_act(v, u, uint(ACT_MODE), lim, 0.0f));
             }
         }
     } else {
-        const device float* sr = (hi ? gs1 : gs0) + e * N + n0;
+        const device float* sr = (hi ? gs1 : gs0) + ulong(e) * ulong(N) + n0;
         #pragma clang loop unroll(full)
         for (short i = 0; i < acc.get_capacity(); ++i) {
             if (acc.is_valid_element(i)) {

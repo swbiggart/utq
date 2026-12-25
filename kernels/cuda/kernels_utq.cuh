@@ -10,7 +10,7 @@
 // utq.v1 — Production NVIDIA CUDA (sm_80/86/89/90/120) Kernels
 // Unified MoE + Dense Linear, exact same on-disk 16 KB-aligned safetensors bytes as Metal 4!
 //   - Codebooks: cb=0 (gauss128_i8, 128B/256B), cb=1 (gauss512_i8, 512B/1KB), cb=2 (gauss1024_i8, 1KB/2KB)
-//   - Rates: rate_x2 = 3..12 (1.5..6.0 bpw), pure 32-bit warp-shuffle + SHF.R LSB-ring unpack
+//   - Rates: rate_x2 = 2..12 (1.0..6.0 bpw), pure 32-bit warp-shuffle + SHF.R LSB-ring unpack
 //   - Phase-keyed (keyed strictly on explicit `is_prefill`, NOT row count!):
 //       * Decode / Spec-Verify: deterministic 4-warp pipelined Split-K GEMV (`W = m_i8 * 2^-7`, `X_rot` in BF16!)
 //       * Prefill (BF16 TC): zero-drift `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (exact BF16 LUT!)
@@ -218,7 +218,11 @@ struct UtqLmHalf {
                 own = (half == 0u) ? extract_rel<B, LT, 0u>(v) : extract_rel<B, 4u + LT, W1_START>(v);
             }
             uint32_t prev;
-            if constexpr (RATE_X2 == 3u) {
+            if constexpr (RATE_X2 == 2u) {
+                const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, own, src_m1);
+                const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, own, static_cast<int>((lane + 30u) & 31u));
+                prev = (p2 >> 1u) | (p1 << 7u);
+            } else if constexpr (RATE_X2 == 3u) {
                 const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, own, src_m1);
                 const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, own, static_cast<int>((lane + 30u) & 31u));
                 prev = (p2 >> 9u) | (p1 << 3u);
@@ -294,7 +298,11 @@ __device__ __forceinline__ void utq_lm_tile_lo_hi(
             own = __funnelshift_r(w0, w1, sh) & BMASK;
         }
         uint32_t prev;
-        if constexpr (RATE_X2 == 3u) {
+        if constexpr (RATE_X2 == 2u) {
+            const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, own, src_m1);
+            const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, own, static_cast<int>((lane + 30u) & 31u));
+            prev = (p2 >> 1u) | (p1 << 7u);
+        } else if constexpr (RATE_X2 == 3u) {
             const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, own, src_m1);
             const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, own, static_cast<int>((lane + 30u) & 31u));
             prev = (p2 >> 9u) | (p1 << 3u);
@@ -303,7 +311,11 @@ __device__ __forceinline__ void utq_lm_tile_lo_hi(
             prev = p1 >> (B - P);
         }
         lo32 = prev | (own << P);
-        hi32 = (P + B > 32u) ? (own >> (32u - P)) : 0u;
+        if constexpr (P + B > 32u) {
+            hi32 = own >> (32u - P);
+        } else {
+            hi32 = 0u;
+        }
     } else {
         constexpr uint32_t S     = 4u * (RATE_X2 - 8u);
         constexpr uint32_t SMASK = (1u << S) - 1u;
@@ -365,7 +377,9 @@ __device__ __forceinline__ void utq_lm_row_lo_hi(
         };
         const uint32_t own = read_own(local_r);
         uint32_t prev;
-        if constexpr (RATE_X2 == 3u) {
+        if constexpr (RATE_X2 == 2u) {
+            prev = (read_own((local_r + 30u) & 31u) >> 1u) | (read_own(r_m1) << 7u);
+        } else if constexpr (RATE_X2 == 3u) {
             prev = (read_own((local_r + 30u) & 31u) >> 9u) | (read_own(r_m1) << 3u);
         } else {
             prev = read_own(r_m1) >> (B - P);
@@ -556,31 +570,61 @@ __device__ __forceinline__ T& utq_decode_shared() {
 }
 
 // A single CTA owns a routed slot and sees a uniform tag. Dispatch before
-// unpacking, so both buckets use the same specialized arithmetic as solo decode.
-// Invalid slots take the first specialization's existing zero-fill path.
-template <typename Fn>
+// unpacking, so all active buckets use the same specialized arithmetic as solo decode.
+// Specializing on CB_MASK (1=cb0, 2=cb1, 4=cb2, 0/7=all) keeps cb-homogeneous mixes
+// compact and 0-spill across sm_80..sm_120a. Invalid slots take an active specialization's
+// existing zero-fill path.
+template <uint32_t CB_MASK = 7u, typename Fn>
 __device__ __forceinline__ void utq_route_pair(uint32_t expert, uint32_t count, const uint8_t* tags, Fn run) {
-    const uint8_t tag = expert < count ? tags[expert] : 3u;
+    constexpr uint32_t EFF_MASK = (CB_MASK == 0u) ? 7u : CB_MASK;
+    constexpr uint8_t FALLBACK_TAG = (EFF_MASK & 1u) ? 0x03u : ((EFF_MASK & 2u) ? 0x18u : 0x28u);
+    const uint8_t tag = (expert < count) ? tags[expert] : FALLBACK_TAG;
     switch (tag) {
-        case 0x03: return run(std::integral_constant<uint32_t, 0x03>{});
-        case 0x04: return run(std::integral_constant<uint32_t, 0x04>{});
-        case 0x05: return run(std::integral_constant<uint32_t, 0x05>{});
-        case 0x06: return run(std::integral_constant<uint32_t, 0x06>{});
-        case 0x07: return run(std::integral_constant<uint32_t, 0x07>{});
-        case 0x18: return run(std::integral_constant<uint32_t, 0x18>{});
-        case 0x19: return run(std::integral_constant<uint32_t, 0x19>{});
-        case 0x1a: return run(std::integral_constant<uint32_t, 0x1a>{});
-        case 0x1b: return run(std::integral_constant<uint32_t, 0x1b>{});
-        case 0x1c: return run(std::integral_constant<uint32_t, 0x1c>{});
-        case 0x28: return run(std::integral_constant<uint32_t, 0x28>{});
-        case 0x29: return run(std::integral_constant<uint32_t, 0x29>{});
-        case 0x2a: return run(std::integral_constant<uint32_t, 0x2a>{});
-        case 0x2b: return run(std::integral_constant<uint32_t, 0x2b>{});
-        case 0x2c: return run(std::integral_constant<uint32_t, 0x2c>{});
+        case 0x02: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x02>{}); } return;
+        case 0x03: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x03>{}); } return;
+        case 0x04: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x04>{}); } return;
+        case 0x05: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x05>{}); } return;
+        case 0x06: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x06>{}); } return;
+        case 0x07: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x07>{}); } return;
+        case 0x18: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x18>{}); } return;
+        case 0x19: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x19>{}); } return;
+        case 0x1a: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x1a>{}); } return;
+        case 0x1b: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x1b>{}); } return;
+        case 0x1c: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x1c>{}); } return;
+        case 0x28: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x28>{}); } return;
+        case 0x29: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x29>{}); } return;
+        case 0x2a: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2a>{}); } return;
+        case 0x2b: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2b>{}); } return;
+        case 0x2c: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2c>{}); } return;
+        default: return;
     }
 }
 
-template <uint32_t CB_ID, uint32_t RATE_X2, int B_TOK>
+// CTA-uniform rate-only router for prefill/dequant kernels where codebook shift/LUT is
+// resolved once outside the K-loop (6 cases for cb0, 5 for cb1/cb2, 11 for all codebooks).
+template <uint32_t CB_MASK = 7u, typename Fn>
+__device__ __forceinline__ void utq_route_rate(uint32_t rate_x2, Fn run) {
+    constexpr uint32_t EFF_MASK = (CB_MASK == 0u) ? 7u : CB_MASK;
+    constexpr bool HAS_LOW  = ((EFF_MASK & 1u) != 0u);
+    constexpr bool HAS_HIGH = ((EFF_MASK & 6u) != 0u);
+    switch (rate_x2) {
+        case  2u: if constexpr (HAS_LOW)  { run(std::integral_constant<uint32_t,  2u>{}); } return;
+        case  3u: if constexpr (HAS_LOW)  { run(std::integral_constant<uint32_t,  3u>{}); } return;
+        case  4u: if constexpr (HAS_LOW)  { run(std::integral_constant<uint32_t,  4u>{}); } return;
+        case  5u: if constexpr (HAS_LOW)  { run(std::integral_constant<uint32_t,  5u>{}); } return;
+        case  6u: if constexpr (HAS_LOW)  { run(std::integral_constant<uint32_t,  6u>{}); } return;
+        case  7u: if constexpr (HAS_LOW)  { run(std::integral_constant<uint32_t,  7u>{}); } return;
+        case  8u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t,  8u>{}); } return;
+        case  9u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t,  9u>{}); } return;
+        case 10u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 10u>{}); } return;
+        case 11u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 11u>{}); } return;
+        case 12u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 12u>{}); } return;
+        default: return;
+    }
+}
+
+template <uint32_t CB_ID, uint32_t RATE_X2, int B_TOK,
+          uint32_t LUT_CAP = ((CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 512u : 1024u))>
 __device__ __forceinline__ void utq_decode_sk_cta(
     const uint32_t*      __restrict__ words_all,        // [E, N/32, K/8, 4*RATE_X2] or flat per-expert
     const float*         __restrict__ s_row_all,        // [E, N] (already folded s_row_eff!)
@@ -602,7 +646,7 @@ __device__ __forceinline__ void utq_decode_sk_cta(
     const int n_rt = N >> 5;
     if (rt >= n_rt || g >= n_groups || B_actual <= 0) return;
 
-    auto& s_lut = utq_decode_shared<float[LUT_SZ]>();
+    auto& s_lut = utq_decode_shared<float[LUT_CAP]>();
     auto& s_warp_acc = utq_decode_shared<float[4][B_TOK][32]>();
 
     const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
@@ -757,7 +801,7 @@ __device__ __forceinline__ void utq_decode_sk_cta(
 }
 
 template <uint32_t CB_ID, uint32_t RATE_X2, int B_TOK>
-__global__ void __launch_bounds__(128, (B_TOK >= 8) ? 6 : 8) utq_decode_sk_kernel(
+__global__ void __launch_bounds__(128, (B_TOK >= 8 || RATE_X2 == 0) ? 6 : 8) utq_decode_sk_kernel(
     const uint32_t*      __restrict__ words_all,        // [E, N/32, K/8, 4*RATE_X2] or flat per-expert
     const float*         __restrict__ s_row_all,        // [E, N] (already folded s_row_eff!)
     const __nv_bfloat16* __restrict__ X_rot_bf16,       // [n_groups, B_actual, K]
@@ -770,16 +814,18 @@ __global__ void __launch_bounds__(128, (B_TOK >= 8) ? 6 : 8) utq_decode_sk_kerne
     uint32_t             write_oob_zero = 1u,
     const uint16_t* lut1 = nullptr, const uint16_t* lut2 = nullptr
 ) {
+    constexpr uint32_t EFF_MASK = (RATE_X2 == 0u) ? ((CB_ID == 0u) ? 7u : CB_ID) : (1u << CB_ID);
+    constexpr uint32_t LUT_CAP  = (EFF_MASK & 4u) ? 1024u : ((EFF_MASK & 2u) ? 512u : 128u);
     auto run = [&](auto pair) {
         constexpr uint32_t tag = decltype(pair)::value;
         constexpr uint32_t cb = tag >> 4;
         const auto* lut = (RATE_X2 != 0 || cb == 0) ? d_lut_f16 : (cb == 1 ? lut1 : lut2);
-        utq_decode_sk_cta<cb, tag & 15u, B_TOK>(
+        utq_decode_sk_cta<cb, tag & 15u, B_TOK, LUT_CAP>(
             words_all, s_row_all, X_rot_bf16, expert_ids, Y_out_or_partial, lut,
             N, K, n_groups, B_actual, split_k, E, expert_rate_cb, expert_word_off, write_oob_zero);
     };
     if constexpr (RATE_X2 == 0) {
-        utq_route_pair(expert_ids[blockIdx.y], E, expert_rate_cb, run);
+        utq_route_pair<EFF_MASK>(expert_ids[blockIdx.y], E, expert_rate_cb, run);
     } else {
         run(std::integral_constant<uint32_t, (CB_ID << 4) | RATE_X2>{});
     }
@@ -827,21 +873,36 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
     const uint16_t*      __restrict__ d_lut_bf16, // [LUT_SZ] signed exact (m_i8 * 2^-7) in BF16
     int N, int K,
     const uint8_t*       __restrict__ expert_rate_cb = nullptr,
-    const uint64_t*      __restrict__ expert_word_off = nullptr
+    const uint64_t*      __restrict__ expert_word_off = nullptr,
+    const uint16_t*      __restrict__ d_lut_bf16_1 = nullptr,
+    const uint16_t*      __restrict__ d_lut_bf16_2 = nullptr
 ) {
-    constexpr uint32_t LUT_SZ  = (CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 512u : 1024u);
-    constexpr uint32_t SHIFT   = (CB_ID == 0u) ? 25u  : ((CB_ID == 1u) ? 23u  : 22u);
-    constexpr int      LD_BF16 = 136; // 272B (16B-aligned), 68 banks == 4 mod 32 -> 0-way conflict
-    constexpr int      MAX_SUB = 2;   // up to 64 tokens/tile -> 2x weight-decode reuse, 0B extra SMEM, 0B spill, 0-ULP
+    constexpr uint32_t EFF_MASK = (RATE_X2 == 0u) ? ((CB_ID == 0u) ? 7u : CB_ID) : (1u << CB_ID);
+    constexpr uint32_t LUT_CAP  = (EFF_MASK & 4u) ? 1024u : ((EFF_MASK & 2u) ? 512u : 128u);
+    constexpr int      LD_BF16  = 136; // 272B (16B-aligned), 68 banks == 4 mod 32 -> 0-way conflict
+    constexpr int      MAX_SUB  = 2;   // up to 64 tokens/tile -> 2x weight-decode reuse, 0B extra SMEM, 0B spill, 0-ULP
 
     __shared__ alignas(16) uint16_t s_A[32][LD_BF16];
     __shared__ alignas(16) uint16_t s_W[32][LD_BF16];
-    __shared__ alignas(16) uint16_t s_lut[LUT_SZ];
+    __shared__ alignas(16) uint16_t s_lut[LUT_CAP];
 
     const UtqExpertTile et = tiles[blockIdx.y];
     if (et.m_cnt == 0u) return;
-    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
-    if (expert_rate_cb && expert_rate_cb[et.expert] != WANT_TAG) return;
+
+    uint32_t active_cb = CB_ID;
+    uint32_t active_r  = RATE_X2;
+    if constexpr (RATE_X2 == 0u) {
+        if (!expert_rate_cb) return;
+        const uint8_t tag = expert_rate_cb[et.expert];
+        active_cb = static_cast<uint32_t>(tag >> 4);
+        active_r  = static_cast<uint32_t>(tag & 0xFu);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+    } else {
+        (void)d_lut_bf16_1;
+        (void)d_lut_bf16_2;
+        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        if (expert_rate_cb && expert_rate_cb[et.expert] != WANT_TAG) return;
+    }
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -849,16 +910,35 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
     const int g    = lane >> 2;
     const int tg   = lane & 3;
 
-    for (uint32_t i = static_cast<uint32_t>(tid); i < LUT_SZ; i += 128u) {
-        s_lut[i] = __ldg(d_lut_bf16 + i);
+    if constexpr (RATE_X2 == 0u) {
+        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
+            : ((EFF_MASK == 2u) ? 512u
+            : ((EFF_MASK == 4u) ? 1024u
+            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
+        const uint16_t* lut_src = (EFF_MASK == 1u) ? d_lut_bf16
+            : ((EFF_MASK == 2u) ? d_lut_bf16_1
+            : ((EFF_MASK == 4u) ? d_lut_bf16_2
+            : ((active_cb == 0u) ? d_lut_bf16 : ((active_cb == 1u) ? d_lut_bf16_1 : d_lut_bf16_2))));
+        for (uint32_t i = static_cast<uint32_t>(tid); i < lut_sz; i += 128u) {
+            s_lut[i] = __ldg(lut_src + i);
+        }
+    } else {
+        for (uint32_t i = static_cast<uint32_t>(tid); i < LUT_CAP; i += 128u) {
+            s_lut[i] = __ldg(d_lut_bf16 + i);
+        }
     }
     __syncthreads();
+
+    const uint32_t shift = (EFF_MASK == 1u) ? 25u
+        : ((EFF_MASK == 2u) ? 23u
+        : ((EFF_MASK == 4u) ? 22u
+        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
 
     const int rt       = blockIdx.x;
     const int n_rt     = N >> 5;
     const size_t n_grp = static_cast<size_t>(K >> 6);
     const int n_b128   = K >> 7;
-    const size_t stride_rt = n_grp * UtqLmHalf<RATE_X2>::GRP_STRIDE;
+    const size_t stride_rt = n_grp * (32ull * static_cast<size_t>(RATE_X2 ? RATE_X2 : active_r));
     const size_t e_base    = expert_word_off
         ? static_cast<size_t>(expert_word_off[et.expert])
         : static_cast<size_t>(et.expert) * static_cast<size_t>(n_rt) * stride_rt;
@@ -926,24 +1006,32 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
         load_sub_a(blk, 0);
 
         const int h_idx = blk * 4 + warp;
-        const auto hd = UtqLmHalf<RATE_X2>::load(w_base, h_idx, static_cast<uint32_t>(lane));
         const uint32_t half = static_cast<uint32_t>(warp & 1);
         auto store_bf16_tile = [&](int k8, const uint32_t (&st)[8]) {
-            const uint32_t p0 = static_cast<uint32_t>(s_lut[(st[0] * MUL_CONST) >> SHIFT]) |
-                                (static_cast<uint32_t>(s_lut[(st[1] * MUL_CONST) >> SHIFT]) << 16);
-            const uint32_t p1 = static_cast<uint32_t>(s_lut[(st[2] * MUL_CONST) >> SHIFT]) |
-                                (static_cast<uint32_t>(s_lut[(st[3] * MUL_CONST) >> SHIFT]) << 16);
-            const uint32_t p2 = static_cast<uint32_t>(s_lut[(st[4] * MUL_CONST) >> SHIFT]) |
-                                (static_cast<uint32_t>(s_lut[(st[5] * MUL_CONST) >> SHIFT]) << 16);
-            const uint32_t p3 = static_cast<uint32_t>(s_lut[(st[6] * MUL_CONST) >> SHIFT]) |
-                                (static_cast<uint32_t>(s_lut[(st[7] * MUL_CONST) >> SHIFT]) << 16);
+            const uint32_t p0 = static_cast<uint32_t>(s_lut[(st[0] * MUL_CONST) >> shift]) |
+                                (static_cast<uint32_t>(s_lut[(st[1] * MUL_CONST) >> shift]) << 16);
+            const uint32_t p1 = static_cast<uint32_t>(s_lut[(st[2] * MUL_CONST) >> shift]) |
+                                (static_cast<uint32_t>(s_lut[(st[3] * MUL_CONST) >> shift]) << 16);
+            const uint32_t p2 = static_cast<uint32_t>(s_lut[(st[4] * MUL_CONST) >> shift]) |
+                                (static_cast<uint32_t>(s_lut[(st[5] * MUL_CONST) >> shift]) << 16);
+            const uint32_t p3 = static_cast<uint32_t>(s_lut[(st[6] * MUL_CONST) >> shift]) |
+                                (static_cast<uint32_t>(s_lut[(st[7] * MUL_CONST) >> shift]) << 16);
             *reinterpret_cast<uint4*>(&s_W[lane][k8 * 8]) = make_uint4(p0, p1, p2, p3);
         };
-        uint32_t st[8];
-        hd.template unpack<0u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 0, st);
-        hd.template unpack<1u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 1, st);
-        hd.template unpack<2u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 2, st);
-        hd.template unpack<3u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 3, st);
+        auto decode_w_blk = [&](auto rate_tag) {
+            constexpr uint32_t P_R = decltype(rate_tag)::value;
+            const auto hd = UtqLmHalf<P_R>::load(w_base, h_idx, static_cast<uint32_t>(lane));
+            uint32_t st[8];
+            hd.template unpack<0u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 0, st);
+            hd.template unpack<1u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 1, st);
+            hd.template unpack<2u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 2, st);
+            hd.template unpack<3u>(half, static_cast<uint32_t>(lane), st); store_bf16_tile(warp * 4 + 3, st);
+        };
+        if constexpr (RATE_X2 == 0u) {
+            utq_route_rate<EFF_MASK>(active_r, decode_w_blk);
+        } else {
+            decode_w_blk(std::integral_constant<uint32_t, RATE_X2>{});
+        }
         __syncthreads();
 
         // 2. Subtile 0 MMA against s_W
@@ -1003,21 +1091,36 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_i8_tc_kernel(
     const int8_t*        __restrict__ d_lut_i8,  // [LUT_SZ] signed exact int8_t
     int N, int K,
     const uint8_t*       __restrict__ expert_rate_cb = nullptr,
-    const uint64_t*      __restrict__ expert_word_off = nullptr
+    const uint64_t*      __restrict__ expert_word_off = nullptr,
+    const int8_t*        __restrict__ d_lut_i8_1 = nullptr,
+    const int8_t*        __restrict__ d_lut_i8_2 = nullptr
 ) {
-    constexpr uint32_t LUT_SZ = (CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 512u : 1024u);
-    constexpr uint32_t SHIFT  = (CB_ID == 0u) ? 25u  : ((CB_ID == 1u) ? 23u  : 22u);
-    constexpr int LD          = 144; // 16-byte aligned, eliminates 8-way shared bank conflicts!
+    constexpr uint32_t EFF_MASK = (RATE_X2 == 0u) ? ((CB_ID == 0u) ? 7u : CB_ID) : (1u << CB_ID);
+    constexpr uint32_t LUT_CAP  = (EFF_MASK & 4u) ? 1024u : ((EFF_MASK & 2u) ? 512u : 128u);
+    constexpr int LD            = 144; // 16-byte aligned, eliminates 8-way shared bank conflicts!
 
     __shared__ alignas(16) int8_t s_A[32][LD];
     __shared__ alignas(16) int8_t s_W[32][LD];
-    __shared__ alignas(16) int8_t s_lut[LUT_SZ];
+    __shared__ alignas(16) int8_t s_lut[LUT_CAP];
     __shared__ alignas(16) float  s_as[32];
 
     const UtqExpertTile et = tiles[blockIdx.y];
     if (et.m_cnt == 0u) return;
-    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
-    if (expert_rate_cb && expert_rate_cb[et.expert] != WANT_TAG) return;
+
+    uint32_t active_cb = CB_ID;
+    uint32_t active_r  = RATE_X2;
+    if constexpr (RATE_X2 == 0u) {
+        if (!expert_rate_cb) return;
+        const uint8_t tag = expert_rate_cb[et.expert];
+        active_cb = static_cast<uint32_t>(tag >> 4);
+        active_r  = static_cast<uint32_t>(tag & 0xFu);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+    } else {
+        (void)d_lut_i8_1;
+        (void)d_lut_i8_2;
+        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        if (expert_rate_cb && expert_rate_cb[et.expert] != WANT_TAG) return;
+    }
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1025,14 +1128,31 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_i8_tc_kernel(
     const int g    = lane >> 2;
     const int tg   = lane & 3;
 
-    for (uint32_t i = static_cast<uint32_t>(tid); i < LUT_SZ; i += 128u) s_lut[i] = __ldg(d_lut_i8 + i);
+    if constexpr (RATE_X2 == 0u) {
+        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
+            : ((EFF_MASK == 2u) ? 512u
+            : ((EFF_MASK == 4u) ? 1024u
+            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
+        const int8_t* lut_src = (EFF_MASK == 1u) ? d_lut_i8
+            : ((EFF_MASK == 2u) ? d_lut_i8_1
+            : ((EFF_MASK == 4u) ? d_lut_i8_2
+            : ((active_cb == 0u) ? d_lut_i8 : ((active_cb == 1u) ? d_lut_i8_1 : d_lut_i8_2))));
+        for (uint32_t i = static_cast<uint32_t>(tid); i < lut_sz; i += 128u) s_lut[i] = __ldg(lut_src + i);
+    } else {
+        for (uint32_t i = static_cast<uint32_t>(tid); i < LUT_CAP; i += 128u) s_lut[i] = __ldg(d_lut_i8 + i);
+    }
     __syncthreads();
+
+    const uint32_t shift = (EFF_MASK == 1u) ? 25u
+        : ((EFF_MASK == 2u) ? 23u
+        : ((EFF_MASK == 4u) ? 22u
+        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
 
     const int rt       = blockIdx.x;
     const int n_rt     = N >> 5;
     const size_t n_grp = static_cast<size_t>(K >> 6);
     const int n_b128   = K >> 7;
-    const size_t stride_rt = n_grp * UtqLmHalf<RATE_X2>::GRP_STRIDE;
+    const size_t stride_rt = n_grp * (32ull * static_cast<size_t>(RATE_X2 ? RATE_X2 : active_r));
     const size_t e_base    = expert_word_off
         ? static_cast<size_t>(expert_word_off[et.expert])
         : static_cast<size_t>(et.expert) * static_cast<size_t>(n_rt) * stride_rt;
@@ -1064,26 +1184,34 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_i8_tc_kernel(
 
         // Coalesced lane-major decode of 16 TILE_32x8 tiles (4 half-groups, 1 per warp) -> s_W[32][128]
         const int h_idx = blk * 4 + warp;
-        const auto hd = UtqLmHalf<RATE_X2>::load(w_base, h_idx, static_cast<uint32_t>(lane));
         const uint32_t half = static_cast<uint32_t>(warp & 1);
         auto store_i8_tile = [&](int k8, const uint32_t (&st)[8]) {
             const uint32_t b0 =
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[0] * MUL_CONST) >> SHIFT]))) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[1] * MUL_CONST) >> SHIFT])) << 8) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[2] * MUL_CONST) >> SHIFT])) << 16) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[3] * MUL_CONST) >> SHIFT])) << 24);
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[0] * MUL_CONST) >> shift]))) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[1] * MUL_CONST) >> shift])) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[2] * MUL_CONST) >> shift])) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[3] * MUL_CONST) >> shift])) << 24);
             const uint32_t b1 =
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[4] * MUL_CONST) >> SHIFT]))) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[5] * MUL_CONST) >> SHIFT])) << 8) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[6] * MUL_CONST) >> SHIFT])) << 16) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[7] * MUL_CONST) >> SHIFT])) << 24);
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[4] * MUL_CONST) >> shift]))) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[5] * MUL_CONST) >> shift])) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[6] * MUL_CONST) >> shift])) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(s_lut[(st[7] * MUL_CONST) >> shift])) << 24);
             *reinterpret_cast<uint2*>(&s_W[lane][k8 * 8]) = make_uint2(b0, b1);
         };
-        uint32_t st[8];
-        hd.template unpack<0u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 0, st);
-        hd.template unpack<1u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 1, st);
-        hd.template unpack<2u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 2, st);
-        hd.template unpack<3u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 3, st);
+        auto decode_w_blk = [&](auto rate_tag) {
+            constexpr uint32_t P_R = decltype(rate_tag)::value;
+            const auto hd = UtqLmHalf<P_R>::load(w_base, h_idx, static_cast<uint32_t>(lane));
+            uint32_t st[8];
+            hd.template unpack<0u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 0, st);
+            hd.template unpack<1u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 1, st);
+            hd.template unpack<2u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 2, st);
+            hd.template unpack<3u>(half, static_cast<uint32_t>(lane), st); store_i8_tile(warp * 4 + 3, st);
+        };
+        if constexpr (RATE_X2 == 0u) {
+            utq_route_rate<EFF_MASK>(active_r, decode_w_blk);
+        } else {
+            decode_w_blk(std::integral_constant<uint32_t, RATE_X2>{});
+        }
         __syncthreads();
 
         int32_t part[2][4] = {{0,0,0,0}, {0,0,0,0}};
@@ -1634,6 +1762,71 @@ __global__ void __launch_bounds__(128) utq_dequant_dense_bf16_kernel(
     }
 }
 
+// High-bandwidth dense dequant-to-FP8-E4M3 kernel for cuBLASLt FP8 Tensor Core prefill.
+// Grid: dim3(K / 128, (row_count + 31) / 32), Block: 128 threads (4 warps).
+// Emits unscaled canonical E4M3 weights (m_i8 / 128.0f); per-row s_row * per-token x_sc applied in epilogue.
+template <uint32_t CB_ID, uint32_t RATE_X2>
+__global__ void __launch_bounds__(128) utq_dequant_dense_e4m3_kernel(
+    const uint32_t* __restrict__ words_all,   // [N/32, K/8, 4*RATE_X2]
+    const uint8_t*  __restrict__ d_lut_e4m3,  // [LUT_SZ] canonical E4M3 LUT (m_i8 / 128.0f)
+    uint8_t*        __restrict__ W_e4m3,      // [row_count, K] contiguous row-major FP8 E4M3
+    uint32_t rt_start, uint32_t row_count, uint32_t K
+) {
+    constexpr uint32_t SHIFT  = (CB_ID == 0u) ? 25u : ((CB_ID == 1u) ? 23u : 22u);
+    constexpr uint32_t LUT_SZ = (CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 512u : 1024u);
+    constexpr int      LD_U8  = 144; // 144B (16B-aligned, 9x16 -> 0-way SMEM bank conflict)
+
+    __shared__ uint32_t s_lut[LUT_SZ];
+    __shared__ alignas(16) uint8_t s_W[32][LD_U8];
+
+    const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t blk  = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t rt_l = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t rt   = rt_start + rt_l;
+
+    for (uint32_t i = tid; i < LUT_SZ; i += 128u) {
+        s_lut[i] = static_cast<uint32_t>(d_lut_e4m3[i]);
+    }
+    __syncthreads();
+
+    const size_t n_grp = static_cast<size_t>(K >> 6);
+    const uint32_t* w_base = words_all + static_cast<size_t>(rt) * n_grp * UtqLmHalf<RATE_X2>::GRP_STRIDE;
+    const auto hd = UtqLmHalf<RATE_X2>::load(w_base, static_cast<int>(blk * 4u + warp), lane);
+    const uint32_t half = warp & 1u;
+
+    auto store_dq_tile = [&](uint32_t k8, const uint32_t (&st)[8]) {
+        const uint32_t p0 = s_lut[(st[0] * MUL_CONST) >> SHIFT]
+                          | (s_lut[(st[1] * MUL_CONST) >> SHIFT] << 8)
+                          | (s_lut[(st[2] * MUL_CONST) >> SHIFT] << 16)
+                          | (s_lut[(st[3] * MUL_CONST) >> SHIFT] << 24);
+        const uint32_t p1 = s_lut[(st[4] * MUL_CONST) >> SHIFT]
+                          | (s_lut[(st[5] * MUL_CONST) >> SHIFT] << 8)
+                          | (s_lut[(st[6] * MUL_CONST) >> SHIFT] << 16)
+                          | (s_lut[(st[7] * MUL_CONST) >> SHIFT] << 24);
+        *reinterpret_cast<uint2*>(&s_W[lane][k8 * 8u]) = make_uint2(p0, p1);
+    };
+    uint32_t st[8];
+    hd.template unpack<0u>(half, lane, st); store_dq_tile(warp * 4u + 0u, st);
+    hd.template unpack<1u>(half, lane, st); store_dq_tile(warp * 4u + 1u, st);
+    hd.template unpack<2u>(half, lane, st); store_dq_tile(warp * 4u + 2u, st);
+    hd.template unpack<3u>(half, lane, st); store_dq_tile(warp * 4u + 3u, st);
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t idx16   = tid + p * 128u;      // 0..255 (256 x 16B = 4096B = 32 x 128)
+        const uint32_t lr      = idx16 >> 3;          // 0..31
+        const uint32_t lc      = (idx16 & 7u) << 4;   // 0, 16, ..., 112
+        const uint32_t out_row = rt_l * 32u + lr;
+        if (out_row < row_count) {
+            *reinterpret_cast<uint4*>(W_e4m3 + static_cast<size_t>(out_row) * K + blk * 128u + lc) =
+                *reinterpret_cast<const uint4*>(&s_W[lr][lc]);
+        }
+    }
+}
+
 // High-bandwidth chunked MoE dequant-to-BF16 kernel for cuBLAS Grouped Batched GEMM long prefill.
 // Grid: dim3(K / 128, N / 32, n_chunk_experts), Block: 128 threads (4 warps).
 // Emits EXACT unscaled BF16 codebook values (`m_i8 * 2^-7`, 0-ULP vs utq_prefill_bf16_tc_kernel),
@@ -1646,18 +1839,33 @@ __global__ void __launch_bounds__(128) utq_dequant_moe_bf16_kernel(
     uint16_t*       __restrict__ W_bf16,          // [n_chunk_experts, N, K] row-major BF16
     uint32_t N, uint32_t K,
     const uint8_t*  __restrict__ expert_rate_cb = nullptr,
-    const uint64_t* __restrict__ expert_word_off = nullptr
+    const uint64_t* __restrict__ expert_word_off = nullptr,
+    const uint16_t* __restrict__ d_lut_bf16_1 = nullptr,
+    const uint16_t* __restrict__ d_lut_bf16_2 = nullptr
 ) {
-    constexpr uint32_t LUT_SZ   = (CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 512u : 1024u);
-    constexpr uint32_t SHIFT    = (CB_ID == 0u) ? 25u  : ((CB_ID == 1u) ? 23u  : 22u);
+    constexpr uint32_t EFF_MASK = (RATE_X2 == 0u) ? ((CB_ID == 0u) ? 7u : CB_ID) : (1u << CB_ID);
+    constexpr uint32_t LUT_CAP  = (EFF_MASK & 4u) ? 1024u : ((EFF_MASK & 2u) ? 512u : 128u);
     constexpr int      LD_BF16  = 136; // 272B (16B-aligned, 0-way SMEM bank conflict!)
-    constexpr uint8_t  WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
 
     const uint32_t c_idx = static_cast<uint32_t>(blockIdx.z);
     const uint32_t e     = chunk_eids[c_idx];
-    if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
 
-    __shared__ alignas(16) uint16_t s_lut[LUT_SZ];
+    uint32_t active_cb = CB_ID;
+    uint32_t active_r  = RATE_X2;
+    if constexpr (RATE_X2 == 0u) {
+        if (!expert_rate_cb) return;
+        const uint8_t tag = expert_rate_cb[e];
+        active_cb = static_cast<uint32_t>(tag >> 4);
+        active_r  = static_cast<uint32_t>(tag & 0xFu);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+    } else {
+        (void)d_lut_bf16_1;
+        (void)d_lut_bf16_2;
+        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
+    }
+
+    __shared__ alignas(16) uint16_t s_lut[LUT_CAP];
     __shared__ alignas(16) uint16_t s_W[32][LD_BF16];
 
     const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
@@ -1666,36 +1874,63 @@ __global__ void __launch_bounds__(128) utq_dequant_moe_bf16_kernel(
     const uint32_t blk  = static_cast<uint32_t>(blockIdx.x);
     const uint32_t rt   = static_cast<uint32_t>(blockIdx.y);
 
-    for (uint32_t i = tid; i < LUT_SZ; i += 128u) {
-        s_lut[i] = __ldg(d_lut_bf16 + i);
+    if constexpr (RATE_X2 == 0u) {
+        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
+            : ((EFF_MASK == 2u) ? 512u
+            : ((EFF_MASK == 4u) ? 1024u
+            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
+        const uint16_t* lut_src = (EFF_MASK == 1u) ? d_lut_bf16
+            : ((EFF_MASK == 2u) ? d_lut_bf16_1
+            : ((EFF_MASK == 4u) ? d_lut_bf16_2
+            : ((active_cb == 0u) ? d_lut_bf16 : ((active_cb == 1u) ? d_lut_bf16_1 : d_lut_bf16_2))));
+        for (uint32_t i = tid; i < lut_sz; i += 128u) {
+            s_lut[i] = __ldg(lut_src + i);
+        }
+    } else {
+        for (uint32_t i = tid; i < LUT_CAP; i += 128u) {
+            s_lut[i] = __ldg(d_lut_bf16 + i);
+        }
     }
     __syncthreads();
 
+    const uint32_t shift = (EFF_MASK == 1u) ? 25u
+        : ((EFF_MASK == 2u) ? 23u
+        : ((EFF_MASK == 4u) ? 22u
+        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
+
     const size_t n_grp     = static_cast<size_t>(K >> 6);
-    const size_t stride_rt = n_grp * UtqLmHalf<RATE_X2>::GRP_STRIDE;
+    const size_t stride_rt = n_grp * (32ull * static_cast<size_t>(RATE_X2 ? RATE_X2 : active_r));
     const size_t e_base    = expert_word_off
         ? static_cast<size_t>(expert_word_off[e])
         : static_cast<size_t>(e) * static_cast<size_t>(N >> 5) * stride_rt;
     const uint32_t* w_base = words_all + e_base + static_cast<size_t>(rt) * stride_rt;
-    const auto hd = UtqLmHalf<RATE_X2>::load(w_base, static_cast<int>(blk * 4u + warp), lane);
     const uint32_t half = warp & 1u;
 
     auto store_dq_tile = [&](uint32_t k8, const uint32_t (&st)[8]) {
-        const uint32_t p0 = static_cast<uint32_t>(s_lut[(st[0] * MUL_CONST) >> SHIFT]) |
-                            (static_cast<uint32_t>(s_lut[(st[1] * MUL_CONST) >> SHIFT]) << 16);
-        const uint32_t p1 = static_cast<uint32_t>(s_lut[(st[2] * MUL_CONST) >> SHIFT]) |
-                            (static_cast<uint32_t>(s_lut[(st[3] * MUL_CONST) >> SHIFT]) << 16);
-        const uint32_t p2 = static_cast<uint32_t>(s_lut[(st[4] * MUL_CONST) >> SHIFT]) |
-                            (static_cast<uint32_t>(s_lut[(st[5] * MUL_CONST) >> SHIFT]) << 16);
-        const uint32_t p3 = static_cast<uint32_t>(s_lut[(st[6] * MUL_CONST) >> SHIFT]) |
-                            (static_cast<uint32_t>(s_lut[(st[7] * MUL_CONST) >> SHIFT]) << 16);
+        const uint32_t p0 = static_cast<uint32_t>(s_lut[(st[0] * MUL_CONST) >> shift]) |
+                            (static_cast<uint32_t>(s_lut[(st[1] * MUL_CONST) >> shift]) << 16);
+        const uint32_t p1 = static_cast<uint32_t>(s_lut[(st[2] * MUL_CONST) >> shift]) |
+                            (static_cast<uint32_t>(s_lut[(st[3] * MUL_CONST) >> shift]) << 16);
+        const uint32_t p2 = static_cast<uint32_t>(s_lut[(st[4] * MUL_CONST) >> shift]) |
+                            (static_cast<uint32_t>(s_lut[(st[5] * MUL_CONST) >> shift]) << 16);
+        const uint32_t p3 = static_cast<uint32_t>(s_lut[(st[6] * MUL_CONST) >> shift]) |
+                            (static_cast<uint32_t>(s_lut[(st[7] * MUL_CONST) >> shift]) << 16);
         *reinterpret_cast<uint4*>(&s_W[lane][k8 * 8u]) = make_uint4(p0, p1, p2, p3);
     };
-    uint32_t st[8];
-    hd.template unpack<0u>(half, lane, st); store_dq_tile(warp * 4u + 0u, st);
-    hd.template unpack<1u>(half, lane, st); store_dq_tile(warp * 4u + 1u, st);
-    hd.template unpack<2u>(half, lane, st); store_dq_tile(warp * 4u + 2u, st);
-    hd.template unpack<3u>(half, lane, st); store_dq_tile(warp * 4u + 3u, st);
+    auto decode_w_blk = [&](auto rate_tag) {
+        constexpr uint32_t P_R = decltype(rate_tag)::value;
+        const auto hd = UtqLmHalf<P_R>::load(w_base, static_cast<int>(blk * 4u + warp), lane);
+        uint32_t st[8];
+        hd.template unpack<0u>(half, lane, st); store_dq_tile(warp * 4u + 0u, st);
+        hd.template unpack<1u>(half, lane, st); store_dq_tile(warp * 4u + 1u, st);
+        hd.template unpack<2u>(half, lane, st); store_dq_tile(warp * 4u + 2u, st);
+        hd.template unpack<3u>(half, lane, st); store_dq_tile(warp * 4u + 3u, st);
+    };
+    if constexpr (RATE_X2 == 0u) {
+        utq_route_rate<EFF_MASK>(active_r, decode_w_blk);
+    } else {
+        decode_w_blk(std::integral_constant<uint32_t, RATE_X2>{});
+    }
     __syncthreads();
 
     uint16_t* dst_e = W_bf16 + static_cast<size_t>(c_idx) * static_cast<size_t>(N) * K;
@@ -2558,6 +2793,108 @@ __global__ void __launch_bounds__(128) utq_embed_lookup_bf16_kernel(
 }
 
 // ============================================================================
+// 5b. CANONICAL TRELLIS -> UNROTATED BF16 DEQUANT (for compressed-resident training)
+//     W_orig = (W_rot @ H128) * s_u * s_row, reading canonical [pad_n/32, pad_k/8, 4*RATE_X2]
+//     zero-copy with exact `utq::lane_states_ring` bit semantics (zero shift >= 32, zero OOB).
+// ============================================================================
+template <uint32_t CB_ID, uint32_t RATE_X2>
+__global__ void __launch_bounds__(128) utq_dequant_canonical_bf16_kernel(
+    const uint32_t* __restrict__ words_all, // [pad_n/32, pad_k/8, 4*RATE_X2]
+    const float*    __restrict__ s_row_all, // [pad_n]
+    const uint32_t* __restrict__ su_bits,   // [pad_k/32]
+    const int8_t*   __restrict__ d_lut_i8,  // canonical signed int8 LUT
+    uint16_t*       __restrict__ out_bf16,  // [orig_n, orig_k]
+    uint32_t pad_n, uint32_t pad_k, uint32_t orig_n, uint32_t orig_k
+) {
+    (void)pad_n;
+    constexpr uint32_t nwords = 4u * RATE_X2;
+    constexpr uint32_t k_even = RATE_X2 >> 1;
+    constexpr uint32_t k_odd  = (RATE_X2 + 1u) >> 1;
+    constexpr bool TWO_WORD = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u ||
+                               RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+
+    __shared__ UtqLutSmem<CB_ID> s_lut;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    s_lut.load(d_lut_i8, tid);
+    __syncthreads();
+
+    const uint32_t n_b128      = pad_k >> 7;
+    const uint64_t total_warps = static_cast<uint64_t>(orig_n) * static_cast<uint64_t>(n_b128);
+    const uint64_t global_warp = static_cast<uint64_t>(blockIdx.x) * 4ull + (tid >> 5);
+    if (global_warp >= total_warps) return;
+
+    const uint32_t lane    = tid & 31u;
+    const uint32_t row     = static_cast<uint32_t>(global_warp / n_b128);
+    const uint32_t blk     = static_cast<uint32_t>(global_warp - static_cast<uint64_t>(row) * n_b128);
+    const uint32_t col0    = (blk << 7) + (lane << 2);
+    const uint32_t c_in_b  = lane >> 1;
+    const uint32_t half_c  = lane & 1u;
+    const uint32_t cb      = (blk << 4) + c_in_b;
+    const uint32_t rt      = row >> 5;
+    const uint32_t local_r = row & 31u;
+
+    const uint32_t* tw = words_all + (static_cast<size_t>(rt) * (pad_k >> 3) + cb) * nwords;
+    auto ring_w = [&](uint32_t idx) -> uint32_t {
+        if (idx == 0u) return __ldg(tw + (nwords - 1u));
+        return (idx <= nwords) ? __ldg(tw + (idx - 1u)) : 0u;
+    };
+
+    const uint32_t b0   = 16u + 4u * local_r * RATE_X2 + k_even;
+    const uint32_t widx = b0 >> 5;
+    const uint32_t off  = b0 & 31u;
+    const uint32_t t0   = ring_w(widx);
+    const uint32_t t1   = ring_w(widx + 1u);
+    uint64_t bits;
+    if constexpr (TWO_WORD) {
+        const uint64_t lo64 = (static_cast<uint64_t>(t1) << 32) | static_cast<uint64_t>(t0);
+        bits = lo64 >> off;
+    } else {
+        const uint32_t t2 = ring_w(widx + 2u);
+        const uint32_t lo = __funnelshift_r(t0, t1, off);
+        const uint32_t hi = __funnelshift_r(t1, t2, off);
+        bits = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    }
+
+    uint32_t s0, s1, s2, s3;
+    if (half_c == 0u) {
+        s0 = static_cast<uint32_t>((bits >> (0u * RATE_X2)) & 0xFFFFu);
+        s1 = static_cast<uint32_t>((bits >> (0u * RATE_X2 + k_odd)) & 0xFFFFu);
+        s2 = static_cast<uint32_t>((bits >> (1u * RATE_X2)) & 0xFFFFu);
+        s3 = static_cast<uint32_t>((bits >> (1u * RATE_X2 + k_odd)) & 0xFFFFu);
+    } else {
+        s0 = static_cast<uint32_t>((bits >> (2u * RATE_X2)) & 0xFFFFu);
+        s1 = static_cast<uint32_t>((bits >> (2u * RATE_X2 + k_odd)) & 0xFFFFu);
+        s2 = static_cast<uint32_t>((bits >> (3u * RATE_X2)) & 0xFFFFu);
+        s3 = static_cast<uint32_t>((bits >> (3u * RATE_X2 + k_odd)) & 0xFFFFu);
+    }
+
+    const float sc = __ldg(s_row_all + row) * LUT_UNIT_SCALE;
+    float4 v;
+    v.x = s_lut.lookup_i8_f32(s0) * sc;
+    v.y = s_lut.lookup_i8_f32(s1) * sc;
+    v.z = s_lut.lookup_i8_f32(s2) * sc;
+    v.w = s_lut.lookup_i8_f32(s3) * sc;
+
+    utq_fwht128_warp(v, static_cast<int>(lane));
+    utq_apply_su4(v, su_bits, static_cast<int>(blk), static_cast<int>(lane));
+
+    uint16_t* dst_row = out_bf16 + static_cast<size_t>(row) * orig_k;
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
+    uint32_t u0, u1;
+    memcpy(&u0, &b01, 4);
+    memcpy(&u1, &b23, 4);
+    if (col0 + 4u <= orig_k && (reinterpret_cast<uintptr_t>(dst_row) & 7u) == 0u) {
+        *reinterpret_cast<uint2*>(dst_row + col0) = make_uint2(u0, u1);
+    } else {
+        if (col0 + 0u < orig_k) dst_row[col0 + 0u] = static_cast<uint16_t>(u0 & 0xFFFFu);
+        if (col0 + 1u < orig_k) dst_row[col0 + 1u] = static_cast<uint16_t>(u0 >> 16);
+        if (col0 + 2u < orig_k) dst_row[col0 + 2u] = static_cast<uint16_t>(u1 & 0xFFFFu);
+        if (col0 + 3u < orig_k) dst_row[col0 + 3u] = static_cast<uint16_t>(u1 >> 16);
+    }
+}
+
+// ============================================================================
 // 6. ROOFLINE FUSED MoE DECODE KERNELS (0-ULP deterministic, 0B spills)
 //    - `utq_moe_decode_gu_swiglu_kernel`: fuses gate + up + SwiGLU epilogue into
 //      1 launch (8 warps/CTA, compact UtqLutSmem, 2x X_rot reuse, shared-token
@@ -2793,7 +3130,7 @@ __global__ void __launch_bounds__(256, RATE_X2 == 0 ? 3 : 4) utq_moe_decode_gu_s
             expert_rate_cb, expert_word_off, write_oob_zero);
     };
     if constexpr (RATE_X2 == 0) {
-        utq_route_pair(expert_ids[blockIdx.y], E, expert_rate_cb, run);
+        utq_route_pair<CB_ID>(expert_ids[blockIdx.y], E, expert_rate_cb, run);
     } else {
         run(std::integral_constant<uint32_t, (CB_ID << 4) | RATE_X2>{});
     }
@@ -3045,7 +3382,7 @@ __global__ void __launch_bounds__(128, 6) utq_moe_decode_down_kernel(
             d_act_f32, su_down, expert_rate_cb, expert_word_off, write_oob_zero);
     };
     if constexpr (RATE_X2 == 0) {
-        utq_route_pair(expert_ids[blockIdx.y], E, expert_rate_cb, run);
+        utq_route_pair<CB_ID>(expert_ids[blockIdx.y], E, expert_rate_cb, run);
     } else {
         run(std::integral_constant<uint32_t, (CB_ID << 4) | RATE_X2>{});
     }

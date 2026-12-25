@@ -23,10 +23,11 @@ namespace {
 
 static constexpr int TRELLIS_S = 65536;
 // Reduced-state lazy-emission scratch bounds:
-//  - scratch_cost: only used by rate_x2 in {3, 4} as the second ping-pong half
-//                  (buf_a = 64 KB SMEM, buf_b = 64 KB L2 -> 16384 floats = 64 KB/slot!)
-//  - scratch_bp:   every rate_x2 in 3..12 needs <= 128 * 16384 = 2 MB/slot
-static constexpr size_t COST_SLOT_FLOATS = 16384u;
+//  - scratch_cost: used by rate_x2 == 2 (buf_a = 128 KB + buf_b = 128 KB in L2 = 65536 floats/slot)
+//                  and rate_x2 in {3, 4} (buf_a = 64 KB SMEM, buf_b = 64 KB L2)
+//  - scratch_bp:   every rate_x2 in 2..12 needs <= 128 * 16384 = 2 MB/slot
+//                  (rate_x2 == 2 packs two 2-bit drop_pairs per byte at index hi)
+static constexpr size_t COST_SLOT_FLOATS = 65536u;
 static constexpr size_t BP_SLOT_BYTES    = 128u * 16384u;
 
 #define UTQ_CUDA_CHECK(call) do { \
@@ -197,11 +198,12 @@ __host__ __device__ static constexpr uint32_t paired_hi_stride() {
 
 // ============================================================================
 // Path B: Fused 2-Step Lazy-Emission Viterbi with LDS.128 / float4 Loads
-//         (RATE_X2 in 3, 4, 5, 6, 7, 8 — 1.5..4.0 bpw!)
+//         (RATE_X2 in 2, 3, 4, 5, 6, 7, 8 — 1.0..4.0 bpw!)
 //   - RATE_X2 == 8 (4.0 bpw, M1 = 4096, M_PAIR = 256): 32 KB SMEM (256t, 2 CTAs/SM)
 //   - RATE_X2 == 7 (3.5 bpw, M1 = 4096, M_PAIR = 512): 32 KB SMEM (512t, 2 CTAs/SM, 0 spills!)
 //   - RATE_X2 in {5, 6} (2.5, 3.0 bpw, M1 = 8192): 64 KB SMEM (1024t, 1 CTA/SM)
 //   - RATE_X2 in {3, 4} (1.5, 2.0 bpw, M1 = 16384): Hybrid 64 KB SMEM + 64 KB L2!
+//   - RATE_X2 == 2 (1.0 bpw, M1 = 32768, M_PAIR = 16384): 0 dyn SMEM, 128+128 KB L2 ping-pong!
 // ============================================================================
 template <uint32_t CB_ID, int K0, int K1, bool WRITE_BP, bool SUB_M1, bool READ_SMEM, bool WRITE_SMEM, bool USE_SD, int BLOCK_THREADS>
 __device__ __forceinline__ void viterbi_lazy_pair_dev(
@@ -222,9 +224,9 @@ __device__ __forceinline__ void viterbi_lazy_pair_dev(
     constexpr int      B1      = 1 << K1;
     constexpr int      M_PAIR  = TRELLIS_S >> K_PAIR;
     constexpr uint32_t MASK_M1 = static_cast<uint32_t>((TRELLIS_S >> K1) - 1);
-    constexpr int      SH4     = (K_PAIR <= 5) ? 3 : (K_PAIR - 2); // 3 (rx2=3,4,5), 4 (6), 5 (7), 6 (8)
+    constexpr int      SH4     = (K_PAIR <= 5) ? 3 : (K_PAIR - 2); // 3 (rx2=2..5), 4 (6), 5 (7), 6 (8)
     constexpr uint32_t HI_ST   = paired_hi_stride<CB_ID, K_PAIR>();
-    static_assert(K0 >= 1 && K0 <= 4 && K1 >= 2 && K1 <= 4 && K_PAIR <= 8, "lazy pair supports RATE_X2 in 3..8");
+    static_assert(K0 >= 1 && K0 <= 4 && K1 >= 1 && K1 <= 4 && K_PAIR >= 2 && K_PAIR <= 8, "lazy pair supports RATE_X2 in 2..8");
     static_assert(B1 * K0 <= 64, "de_packed fits in uint32_t or uint64_t");
 
     using PackT = typename std::conditional<(B1 * K0 <= 32), uint32_t, uint64_t>::type;
@@ -459,6 +461,8 @@ __device__ __forceinline__ void viterbi_lazy_pair_dev(
         }
 
         // Stage 2: emit w_even and reduce over d_odd = 0..B1-1 -> store best_odd_next[lo1]
+        uint8_t packed_dp = 0u;
+        (void)packed_dp;
         #pragma unroll 1
         for (int b_e = 0; b_e < B0; ++b_e) {
             const uint32_t s1_base = (static_cast<uint32_t>(b_e) << (16 - K0)) | (hi << K1);
@@ -487,7 +491,15 @@ __device__ __forceinline__ void viterbi_lazy_pair_dev(
             if constexpr (WRITE_BP) {
                 const uint32_t best_de = static_cast<uint32_t>((de_packed >> (best_do * K0)) & static_cast<PackT>(B0 - 1));
                 const uint8_t drop_pair = static_cast<uint8_t>((best_do << K0) | best_de);
-                __stcg(bp_pair_row + lo1, drop_pair);
+                if constexpr (K_PAIR == 2) {
+                    if (b_e == 0) {
+                        packed_dp = drop_pair;
+                    } else {
+                        __stcg(bp_pair_row + hi, static_cast<uint8_t>(packed_dp | (drop_pair << 2u)));
+                    }
+                } else {
+                    __stcg(bp_pair_row + lo1, drop_pair);
+                }
             }
         }
     }
@@ -547,6 +559,8 @@ __device__ __forceinline__ void viterbi_lazy_pair_fallback_first(
     const int tid = static_cast<int>(threadIdx.x);
     for (int hi = tid; hi < M_PAIR; hi += BLOCK_THREADS) {
         const bool hi_hit = (static_cast<uint32_t>(hi) == seed_hi);
+        uint8_t packed_dp = 0u;
+        (void)packed_dp;
         #pragma unroll 1
         for (int b_e = 0; b_e < B0; ++b_e) {
             const uint32_t s1_base = static_cast<uint32_t>((b_e << (16 - K0)) | (hi << K1));
@@ -570,7 +584,16 @@ __device__ __forceinline__ void viterbi_lazy_pair_fallback_first(
                 best_odd_out[lo1] = best1;
             }
             const uint32_t best_de = (hi_hit && best_do == seed_dodd) ? seed_deven : 0u;
-            __stcg(bp_pair_row0 + lo1, static_cast<uint8_t>((best_do << K0) | best_de));
+            const uint8_t dp = static_cast<uint8_t>((best_do << K0) | best_de);
+            if constexpr (K_PAIR == 2) {
+                if (b_e == 0) {
+                    packed_dp = dp;
+                } else {
+                    __stcg(bp_pair_row0 + hi, static_cast<uint8_t>(packed_dp | (dp << 2u)));
+                }
+            } else {
+                __stcg(bp_pair_row0 + lo1, dp);
+            }
         }
     }
 }
@@ -588,14 +611,18 @@ __device__ __forceinline__ uint16_t backtrack_dev(
         constexpr uint32_t lo1_mask    = (1u << lo1_shift) - 1u;
         constexpr uint32_t hi_shift    = 16u - RATE_X2;
         constexpr uint32_t hi_mask     = (1u << hi_shift) - 1u;
-        constexpr size_t   pair_stride = static_cast<size_t>(TRELLIS_S >> k_odd);
+        constexpr size_t   pair_stride = (RATE_X2 == 2u)
+            ? static_cast<size_t>(TRELLIS_S >> 2)
+            : static_cast<size_t>(TRELLIS_S >> k_odd);
         uint32_t s = end_state;
         for (int p = static_cast<int>(TILE_ELEMS / 2u) - 1; p >= 0; --p) {
             const uint32_t b_o       = s >> lo1_shift;
             const uint32_t lo1       = s & lo1_mask;
             const uint32_t b_e       = lo1 >> hi_shift;
             const uint32_t hi        = lo1 & hi_mask;
-            const uint32_t drop_pair = bp_slot[static_cast<size_t>(p) * pair_stride + lo1];
+            const uint32_t drop_pair = (RATE_X2 == 2u)
+                ? ((static_cast<uint32_t>(bp_slot[static_cast<size_t>(p) * pair_stride + hi]) >> (b_e << 1u)) & 3u)
+                : static_cast<uint32_t>(bp_slot[static_cast<size_t>(p) * pair_stride + lo1]);
             s_branches[2 * p + 1] = static_cast<uint8_t>(b_o);
             s_branches[2 * p]     = static_cast<uint8_t>(b_e);
             s = (hi << RATE_X2) | drop_pair;
@@ -619,7 +646,10 @@ template <uint32_t RATE_X2>
 static constexpr size_t dynamic_smem_bytes_for_rate() {
     constexpr int k_even = static_cast<int>(RATE_X2 >> 1);
     constexpr int k_odd  = static_cast<int>((RATE_X2 + 1u) >> 1);
-    if constexpr (RATE_X2 <= 4u) {
+    if constexpr (RATE_X2 == 2u) {
+        // Pure L2 ping-pong (128 KB + 128 KB in scratch_cost -> 0 dyn SMEM, fits sm_86/sm_89!)
+        return 0u;
+    } else if constexpr (RATE_X2 <= 4u) {
         // Hybrid: buf_a = 16384 floats (64 KB) in SMEM, buf_b = 16384 floats (64 KB) in L2!
         return static_cast<size_t>(TRELLIS_S >> k_odd) * sizeof(float);
     } else if constexpr (RATE_X2 <= 8u) {
@@ -636,7 +666,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
     const float* __restrict__ W_cur,    // [E, N, K]
     float* __restrict__ Wq_out,         // [E, N, K]
     uint32_t* __restrict__ words_out,   // [E, N/32, K/8, 4*RATE_X2]
-    float* __restrict__ scratch_cost,   // [N_SLOTS, 16384] (buf_b for RATE_X2 in 3..4)
+    float* __restrict__ scratch_cost,   // [N_SLOTS, COST_SLOT_FLOATS] (buf_a+buf_b for RATE_X2==2; buf_b for 3..4)
     uint8_t* __restrict__ scratch_bp,   // [N_SLOTS, BP_SLOT_BYTES]
     const float* __restrict__ d_lut,    // [HALF] positive magnitudes scaled by (cb_scale / rms)
     const float* __restrict__ d_row_swt,// optional [E, N] positive sqrt-row weights (nullptr => uniform 1.0f)
@@ -904,17 +934,23 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
             //   - RATE_X2 in {7, 8}: 2 * 16 KB = 32 KB SMEM (2 CTAs/SM!)
             //   - RATE_X2 in {5, 6}: 2 * 32 KB = 64 KB SMEM (1 CTA/SM)
             //   - RATE_X2 in {3, 4}: Hybrid 64 KB SMEM (buf_a) + 64 KB L2 (buf_b)!
+            //   - RATE_X2 == 2:      0 dyn SMEM, 128 KB (buf_a) + 128 KB (buf_b) L2!
             // ================================================================
-            constexpr bool     FULL_SMEM            = (RATE_X2 >= 5u);
+            constexpr bool     BUF_A_SMEM           = (RATE_X2 >= 3u);
+            constexpr bool     BUF_B_SMEM           = (RATE_X2 >= 5u);
             constexpr bool     SPLIT_SD_PATH        = (USE_SD && (RATE_X2 == 6u || RATE_X2 == 7u));
             constexpr bool     SPLIT_SD_INLINE_FILL = (SPLIT_SD_PATH && (RATE_X2 == 6u));
             constexpr int      K_PAIR               = k_even + k_odd;
             constexpr int      SH4           = (K_PAIR <= 5) ? 3 : (K_PAIR - 2);
-            constexpr size_t   PAIR_STRIDE   = static_cast<size_t>(M_ODD);
+            constexpr size_t   PAIR_STRIDE   = (RATE_X2 == 2u) ? static_cast<size_t>(TRELLIS_S >> 2) : static_cast<size_t>(M_ODD);
             constexpr uint32_t MASK_ODD      = static_cast<uint32_t>(M_ODD - 1);
 
-            float* buf_a = s_dyn;
-            float* buf_b = FULL_SMEM ? (s_dyn + M_ODD) : (scratch_cost + static_cast<size_t>(slot) * COST_SLOT_FLOATS);
+            float* buf_a = BUF_A_SMEM
+                ? s_dyn
+                : (scratch_cost + static_cast<size_t>(slot) * COST_SLOT_FLOATS);
+            float* buf_b = BUF_B_SMEM
+                ? (s_dyn + M_ODD)
+                : (scratch_cost + static_cast<size_t>(slot) * COST_SLOT_FLOATS + (BUF_A_SMEM ? 0u : static_cast<size_t>(M_ODD)));
             int cur_is_a = 1; // 1 -> cur=buf_a, sd=s_d_buf+0; 0 -> cur=buf_b, sd=s_d_buf+2*FULL
 
             const int start_step = static_cast<int>(TILE_ELEMS) - warm_steps;
@@ -923,7 +959,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
                 for (int lo = tid; lo < M_ODD; lo += BLOCK_THREADS) buf_a[lo] = 0.0f;
                 i0 = start_step + 1;
             } else {
-                viterbi_lazy_pair_init_even<CB_ID, k_even, k_odd, true, BLOCK_THREADS>(
+                viterbi_lazy_pair_init_even<CB_ID, k_even, k_odd, BUF_A_SMEM, BLOCK_THREADS>(
                     s_target[start_step], s_swt[start_step >> 3], s_lut_signed, buf_a);
                 i0 = start_step + 2;
             }
@@ -968,10 +1004,15 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
                 } else {
                     const float* sd_p = USE_SD ? (cur_is_a ? s_d_buf : (s_d_buf + 2 * FULL)) : s_lut_signed;
                     const float* sd_e = USE_SD ? (sd_p + FULL) : s_lut_signed;
-                    if constexpr (FULL_SMEM) {
+                    if constexpr (BUF_A_SMEM && BUF_B_SMEM) {
                         float* cur_odd  = cur_is_a ? buf_a : buf_b;
                         float* next_odd = cur_is_a ? buf_b : buf_a;
                         viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, false, false, true, true, USE_SD, BLOCK_THREADS>(
+                            s_target[i0 - 1], s_target[i0], sp, se, 0.0f, sd_p, sd_e, cur_odd, next_odd, nullptr);
+                    } else if constexpr (!BUF_A_SMEM && !BUF_B_SMEM) {
+                        float* cur_odd  = cur_is_a ? buf_a : buf_b;
+                        float* next_odd = cur_is_a ? buf_b : buf_a;
+                        viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, false, false, false, false, USE_SD, BLOCK_THREADS>(
                             s_target[i0 - 1], s_target[i0], sp, se, 0.0f, sd_p, sd_e, cur_odd, next_odd, nullptr);
                     } else if (cur_is_a) {
                         viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, false, false, true, false, USE_SD, BLOCK_THREADS>(
@@ -999,7 +1040,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
                 fill_sd_table<FULL, BLOCK_THREADS>(s_target[0], s_swt[0], s_lut_signed, sd_p0 + FULL);
             }
             const float* cur_odd_l1 = cur_is_a ? buf_a : buf_b;
-            const bool cur_swz_l1   = FULL_SMEM || (cur_is_a != 0);
+            const bool cur_swz_l1   = BUF_B_SMEM || (BUF_A_SMEM && (cur_is_a != 0));
             float my_min = 1e30f;
             {
                 const float swt_l1 = s_swt[TILE_ROWS - 1u];
@@ -1049,10 +1090,15 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
                 const float* sd_e = USE_SD ? (sd_p + FULL) : s_lut_signed;
                 const float sp0 = USE_SD ? 0.0f : s_swt[TILE_ROWS - 1u];
                 const float se0 = USE_SD ? 0.0f : s_swt[0];
-                if constexpr (FULL_SMEM) {
+                if constexpr (BUF_A_SMEM && BUF_B_SMEM) {
                     float* cur_odd  = cur_is_a ? buf_a : buf_b;
                     float* next_odd = cur_is_a ? buf_b : buf_a;
                     viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, true, true, true, USE_SD, BLOCK_THREADS>(
+                        w_last, s_target[0], sp0, se0, m1, sd_p, sd_e, cur_odd, next_odd, bp_slot);
+                } else if constexpr (!BUF_A_SMEM && !BUF_B_SMEM) {
+                    float* cur_odd  = cur_is_a ? buf_a : buf_b;
+                    float* next_odd = cur_is_a ? buf_b : buf_a;
+                    viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, true, false, false, USE_SD, BLOCK_THREADS>(
                         w_last, s_target[0], sp0, se0, m1, sd_p, sd_e, cur_odd, next_odd, bp_slot);
                 } else if (cur_is_a) {
                     viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, true, true, false, USE_SD, BLOCK_THREADS>(
@@ -1105,10 +1151,15 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
                 } else {
                     const float* sd_p = USE_SD ? (cur_is_a ? s_d_buf : (s_d_buf + 2 * FULL)) : s_lut_signed;
                     const float* sd_e = USE_SD ? (sd_p + FULL) : s_lut_signed;
-                    if constexpr (FULL_SMEM) {
+                    if constexpr (BUF_A_SMEM && BUF_B_SMEM) {
                         float* cur_odd  = cur_is_a ? buf_a : buf_b;
                         float* next_odd = cur_is_a ? buf_b : buf_a;
                         viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, false, true, true, USE_SD, BLOCK_THREADS>(
+                            s_target[st0 - 1], s_target[st0], sp, se, 0.0f, sd_p, sd_e, cur_odd, next_odd, bp_row);
+                    } else if constexpr (!BUF_A_SMEM && !BUF_B_SMEM) {
+                        float* cur_odd  = cur_is_a ? buf_a : buf_b;
+                        float* next_odd = cur_is_a ? buf_b : buf_a;
+                        viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, false, false, false, USE_SD, BLOCK_THREADS>(
                             s_target[st0 - 1], s_target[st0], sp, se, 0.0f, sd_p, sd_e, cur_odd, next_odd, bp_row);
                     } else if (cur_is_a) {
                         viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, false, true, false, USE_SD, BLOCK_THREADS>(
@@ -1130,7 +1181,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
             }
 
             const float* cur_odd_l2 = cur_is_a ? buf_a : buf_b;
-            const bool cur_swz_l2   = FULL_SMEM || (cur_is_a != 0);
+            const bool cur_swz_l2   = BUF_B_SMEM || (BUF_A_SMEM && (cur_is_a != 0));
             float best_c = 1e30f;
             int best_s = 0;
             {
@@ -1182,7 +1233,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
             if (s_ctrl[0] != 0) {
                 const int seed = s_ctrl[1];
                 cur_is_a = 1;
-                viterbi_lazy_pair_fallback_first<CB_ID, k_even, k_odd, true, BLOCK_THREADS>(
+                viterbi_lazy_pair_fallback_first<CB_ID, k_even, k_odd, BUF_A_SMEM, BLOCK_THREADS>(
                     seed, s_target[0], s_swt[0], s_lut_signed, buf_a, bp_slot);
                 if constexpr (USE_SD) {
                     fill_sd_table<FULL, BLOCK_THREADS>(s_target[1], s_swt[0], s_lut_signed, s_d_buf);
@@ -1224,10 +1275,15 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
                     } else {
                         const float* sd_p = USE_SD ? (cur_is_a ? s_d_buf : (s_d_buf + 2 * FULL)) : s_lut_signed;
                         const float* sd_e = USE_SD ? (sd_p + FULL) : s_lut_signed;
-                        if constexpr (FULL_SMEM) {
+                        if constexpr (BUF_A_SMEM && BUF_B_SMEM) {
                             float* cur_odd  = cur_is_a ? buf_a : buf_b;
                             float* next_odd = cur_is_a ? buf_b : buf_a;
                             viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, false, true, true, USE_SD, BLOCK_THREADS>(
+                                s_target[st0 - 1], s_target[st0], sp, se, 0.0f, sd_p, sd_e, cur_odd, next_odd, bp_row);
+                        } else if constexpr (!BUF_A_SMEM && !BUF_B_SMEM) {
+                            float* cur_odd  = cur_is_a ? buf_a : buf_b;
+                            float* next_odd = cur_is_a ? buf_b : buf_a;
+                            viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, false, false, false, USE_SD, BLOCK_THREADS>(
                                 s_target[st0 - 1], s_target[st0], sp, se, 0.0f, sd_p, sd_e, cur_odd, next_odd, bp_row);
                         } else if (cur_is_a) {
                             viterbi_lazy_pair_dev<CB_ID, k_even, k_odd, true, false, true, false, USE_SD, BLOCK_THREADS>(
@@ -1258,6 +1314,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
         if (tid == 0) {
             s_tw_ring[0] = s_tw_ring[nwords];
             s_tw_ring[nwords + 1u] = 0u;
+            s_tw_ring[nwords + 2u] = 0u;
         }
         __syncthreads();
 
@@ -1393,6 +1450,9 @@ static int configure_kernel_smem(bool use_wide_cta) {
 template <uint32_t CB_ID>
 static int configure_rate_smem(int rate_x2, bool use_wide_cta) {
     switch (rate_x2) {
+        case 2:
+            if constexpr (CB_ID == CB_GAUSS128_I8) return configure_kernel_smem<CB_ID, 2u>(use_wide_cta);
+            return -2;
         case 3:
             if constexpr (CB_ID == CB_GAUSS128_I8) return configure_kernel_smem<CB_ID, 3u>(use_wide_cta);
             return -2;
@@ -1418,7 +1478,13 @@ static inline void launch_rate_kernel(
     cudaStream_t stream
 ) {
     constexpr size_t dyn_smem = dynamic_smem_bytes_for_rate<RATE_X2>();
-    if constexpr (RATE_X2 <= 4u) {
+    if constexpr (RATE_X2 == 2u) {
+        (void)use_wide_cta;
+        // 512t (<=128 regs/thread) keeps 0 B spills across sm_80/86/89/90/100/120a with 0 dyn SMEM.
+        constexpr int BT = 512;
+        utq_viterbi_colblock_kernel<CB_ID, RATE_X2, BT, 1><<<n_slots, BT, dyn_smem, stream>>>(
+            d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter);
+    } else if constexpr (RATE_X2 <= 4u) {
         (void)use_wide_cta;
         constexpr int BT = (CB_ID == CB_GAUSS128_I8) ? 1024 : 512;
         utq_viterbi_colblock_kernel<CB_ID, RATE_X2, BT, 1><<<n_slots, BT, dyn_smem, stream>>>(
@@ -1464,6 +1530,12 @@ static int dispatch_rate(
     cudaStream_t stream
 ) {
     switch (rate_x2) {
+        case 2:
+            if constexpr (CB_ID == CB_GAUSS128_I8) {
+                launch_rate_kernel<CB_ID, 2u>(n_slots, use_wide_cta, d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter, stream);
+                return 0;
+            }
+            return -2;
         case 3:
             if constexpr (CB_ID == CB_GAUSS128_I8) {
                 launch_rate_kernel<CB_ID, 3u>(n_slots, use_wide_cta, d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter, stream);
@@ -1613,7 +1685,7 @@ static int run_device_ldlq_impl(
     if (!ctx || !ctx->d_cost || !d_W_init || !d_lut || !d_Wq_out || !d_words_out) return -1;
     if (E <= 0 || N <= 0 || K <= 0) return -3;
     if ((N % static_cast<int>(TILE_ROWS)) != 0 || (K % static_cast<int>(HADAMARD_BLOCK)) != 0) return -3;
-    if (cb_id < 0 || cb_id > 2 || rate_x2 < 3 || rate_x2 > 12 || (rate_x2 == 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
+    if (cb_id < 0 || cb_id > 2 || rate_x2 < 2 || rate_x2 > 12 || (rate_x2 <= 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
     if (d_L_ldlq != nullptr) {
         if (((reinterpret_cast<uintptr_t>(d_L_ldlq) | reinterpret_cast<uintptr_t>(d_W_init) |
               reinterpret_cast<uintptr_t>(d_Wq_out)) & 15u) != 0u) {
@@ -1829,7 +1901,7 @@ extern "C" int utq_enc_quantize_batch_ldlq(
         if (utq_enc_init(0, 0) != 0) return -1;
     }
     if ((N % static_cast<int>(TILE_ROWS)) != 0 || (K % static_cast<int>(HADAMARD_BLOCK)) != 0) return -3;
-    if (cb_id < 0 || cb_id > 2 || rate_x2 < 3 || rate_x2 > 12 || (rate_x2 == 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
+    if (cb_id < 0 || cb_id > 2 || rate_x2 < 2 || rate_x2 > 12 || (rate_x2 <= 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
 
     const int n_rt = N / static_cast<int>(TILE_ROWS);
     const int n_cb = K / static_cast<int>(TILE_COLS);
@@ -1916,7 +1988,7 @@ int main() {
         W[i+1] = static_cast<float>(r * sin(6.283185307179586 * u2));
     }
     struct Case { int cb; int rx2; float sc; };
-    Case cases[] = {{0, 3, 0.96f}, {0, 4, 1.00f}, {0, 5, 1.04f}, {0, 6, 1.08f}, {1, 8, 1.10f}, {2, 10, 1.16f}, {2, 12, 1.22f}};
+    Case cases[] = {{0, 2, 0.90f}, {0, 3, 0.96f}, {0, 4, 1.00f}, {0, 5, 1.04f}, {0, 6, 1.08f}, {1, 8, 1.10f}, {2, 10, 1.16f}, {2, 12, 1.22f}};
     for (auto& c : cases) {
         std::vector<int8_t> signed_lut(codebook_full_size(static_cast<uint32_t>(c.cb)));
         double rms = build_canonical_lut(static_cast<uint32_t>(c.cb), signed_lut.data());

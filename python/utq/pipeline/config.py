@@ -14,10 +14,11 @@ from .._core.env import parse_quantize_device_spec
 from .._core.shard import (
     ShardProvenance,
     hessian_source_fingerprint,
+    parse_bpw_map,
     save_to_pool,
     verify_pool_shard_integrity,
 )
-from ..allocate import bpw_to_bpw_x2
+from ..allocate import bpw_to_bpw_x2, extract_plan_assignments, load_utq_plan
 from ..encode.math_ops import compute_heff_shrinkage
 from ..encode.metal import is_apple_silicon_macos as _default_is_apple_silicon
 from ..pack import (
@@ -26,6 +27,21 @@ from ..pack import (
     valid_bpw_codebook,
     verify_utq_safetensors,
 )
+
+
+VALID_QUANTIZE_MODES: frozenset[str] = frozenset({"standard", "sequential"})
+
+
+def resolve_quantize_mode(mode: str | None, preset: str | None = "balanced") -> str:
+    """Resolve effective quantization mode (`--mode` overrides; `None` -> `'sequential'` on `'quality'`, else `'standard'`)."""
+    if mode is not None:
+        cleaned = str(mode).strip().lower()
+        if cleaned not in VALID_QUANTIZE_MODES:
+            raise ValueError(
+                f"Unsupported mode={mode!r} (expected one of {sorted(VALID_QUANTIZE_MODES)})"
+            )
+        return cleaned
+    return "sequential" if str(preset or "balanced").strip().lower() == "quality" else "standard"
 
 
 @dataclass
@@ -61,6 +77,23 @@ class QuantizeConfig:
     dense_rate: str | float | None = None
     dense_hessian_dir: pathlib.Path | None = None
     exclude_proj: tuple[str, ...] = ()
+    encoder: str = "builtin"
+    encoder_opts: tuple[tuple[str, str], ...] = ()
+    no_tui: bool = False
+    progress_jsonl: pathlib.Path | None = None
+    mode: str = "standard"
+    deterministic: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode is None:
+            self.mode = "standard"
+        if self.mode not in VALID_QUANTIZE_MODES:
+            raise ValueError(
+                f"Unsupported QuantizeConfig.mode={self.mode!r} "
+                f"(expected one of {sorted(VALID_QUANTIZE_MODES)})"
+            )
+        if not isinstance(self.deterministic, bool):
+            raise ValueError(f"QuantizeConfig.deterministic must be a bool, got {self.deterministic!r}")
 
 
 def _verify_pool_shard_integrity(pool_shard: pathlib.Path) -> bool:
@@ -400,3 +433,60 @@ def _apply_antithetic_dense_targets(
     if h_dnp is not None:
         new_h[td.hessian_key] = h_dnp
     return new_targets, row_swt_map, new_h
+
+
+def _prepare_plan_and_scope(
+    cfg: QuantizeConfig,
+) -> tuple[dict[str, Any] | None, str]:
+    plan_obj: dict[str, Any] | None = None
+    effective_scope = cfg.scope
+    if cfg.plan_path is not None:
+        plan_obj = load_utq_plan(cfg.plan_path)
+        plan_mname = str(plan_obj.get("model_dir_name") or "")
+        if plan_mname and plan_mname != cfg.model_dir.name:
+            raise ValueError(
+                f"Plan {cfg.plan_path} was generated for model {plan_mname!r}, "
+                f"refusing to apply to {cfg.model_dir.name!r}"
+            )
+        plan_scope = str(plan_obj.get("scope") or "")
+        if plan_scope:
+            if cfg.scope == "auto":
+                effective_scope = plan_scope
+            elif cfg.scope != plan_scope:
+                raise ValueError(
+                    f"Plan {cfg.plan_path} was generated for scope={plan_scope!r}, "
+                    f"conflicting with --scope {cfg.scope!r}"
+                )
+    return plan_obj, effective_scope
+
+
+def _resolve_plan_rates(
+    cfg: QuantizeConfig,
+    plan_obj: dict[str, Any] | None,
+    layer_ids: list[int],
+) -> tuple[list[int], dict[int, int], dict[int, int], dict[tuple[int, str], tuple[int, int]], str]:
+    if plan_obj is None:
+        return layer_ids, parse_bpw_map(cfg.bpw_spec, layer_ids), {}, {}, cfg.bpw_spec
+
+    rate_map, plan_cb_map, proj_overrides = extract_plan_assignments(plan_obj)
+    if cfg.layers is None:
+        layer_ids = sorted(rate_map.keys())
+    elif cfg.finalize and set(layer_ids) != set(rate_map.keys()):
+        raise ValueError(
+            f"Plan {cfg.plan_path} covers {len(rate_map)} layers, conflicting with --layers subset "
+            f"({len(layer_ids)} layers) when finalizing; pass --no-finalize for multi-process sharding"
+        )
+    missing_l = [lid for lid in layer_ids if lid not in rate_map]
+    if missing_l:
+        raise ValueError(f"Plan {cfg.plan_path} missing requested layers: {missing_l[:10]}")
+    if cfg.codebook_id is not None:
+        if any(int(plan_cb_map[lid]) != int(cfg.codebook_id) for lid in layer_ids if lid in plan_cb_map):
+            raise ValueError(
+                f"--codebook-id {cfg.codebook_id} conflicts with codebook assignments in plan {cfg.plan_path}"
+            )
+        layer_set = set(layer_ids)
+        if any(int(ocid) != int(cfg.codebook_id) for (ol, _), (_, ocid) in proj_overrides.items() if ol in layer_set):
+            raise ValueError(
+                f"--codebook-id {cfg.codebook_id} conflicts with per-projection codebook assignments in plan {cfg.plan_path}"
+            )
+    return layer_ids, rate_map, plan_cb_map, proj_overrides, str(plan_obj.get("rate_spec", "plan"))

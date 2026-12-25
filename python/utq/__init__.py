@@ -29,8 +29,20 @@ from .pack import (
     verify_utq_safetensors,
     write_aligned_safetensors_streaming,
 )
+from .plugins import (
+    BUILTIN_ENCODER_NAME,
+    UTQ_ENCODER_ENTRYPOINT_GROUP,
+    UTQ_ENCODER_PLUGINS_ENV,
+    EncoderPlugin,
+    PluginConfigError,
+    PluginNotFoundError,
+    list_encoder_plugin_names,
+    list_encoder_plugins,
+    parse_encoder_opts,
+    resolve_encoder_plugin,
+)
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 
 def _pkg_dir() -> pathlib.Path:
@@ -166,11 +178,17 @@ def get_lib_dir() -> str:
 
 __all__ = [
     "__version__",
+    "BUILTIN_ENCODER_NAME",
     "CB_SPECS",
     "DEFAULT_CB_SCALE",
+    "EncoderPlugin",
     "PINNED_LUT_SHA256",
+    "PluginConfigError",
+    "PluginNotFoundError",
     "UTQ_ALIGN",
     "UTQ_BIT_ORDER",
+    "UTQ_ENCODER_ENTRYPOINT_GROUP",
+    "UTQ_ENCODER_PLUGINS_ENV",
     "UTQ_FORMAT_VERSION",
     "UTQ_MIN_READER_VERSION",
     "UTQ_MUL_CONST",
@@ -187,6 +205,10 @@ __all__ = [
     "get_spec_dir",
     "infer_tensor_kind",
     "inspect_utq_safetensors",
+    "list_encoder_plugin_names",
+    "list_encoder_plugins",
+    "parse_encoder_opts",
+    "resolve_encoder_plugin",
     "verify_lut_hashes",
     "verify_utq_dir",
     "verify_utq_safetensors",

@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__has_include)
@@ -32,6 +33,7 @@
 #  include "utq_v1.h"
 #endif
 #include "kernels_utq.cuh"
+#include "utq_fp8_prefill.cuh"
 #include "utq_cuda_runtime.h"
 
 using namespace utq;
@@ -295,16 +297,19 @@ struct CudaProj {
     size_t    bytes        = 0;
     uint32_t  E = 1, N = 0, K = 0;
     uint32_t  orig_N = 0, orig_K = 0;
+    uint32_t  full_N = 0, full_K = 0;
+    uint32_t  full_orig_N = 0, full_orig_K = 0;
     uint32_t  su_shared = 1;
     uint32_t  rate_x2 = 5;
     uint32_t  cb_id = 0;
-    uint32_t  pair_mask = 0;          // 15-bit mask of active (cb_id, rate_x2) pairs when ragged
+    uint32_t  pair_mask = 0;          // 16-bit mask of active (cb_id, rate_x2) pairs when ragged (bit 15 = cb0/1.0 bpw)
     std::vector<uint8_t> h_e_rate_cb; // host mirror for O(1) gate==up fusion check
 };
 
 struct LoadedCudaMoeLayer {
     CudaProj gate, up, down;
     size_t   total_bytes = 0;
+    uint32_t full_I = 0;
     bool     can_fuse_gu = false;
     bool     loaded = false;
 };
@@ -315,12 +320,20 @@ static inline uint32_t utq_ctz32(uint32_t x) {
     return n;
 }
 
-static inline bool has_two_pairs(uint32_t mask) {
-    const uint32_t rest = mask & (mask - 1u);
-    return rest && !(rest & (rest - 1u));
+static inline bool has_multi_pairs(uint32_t mask) {
+    return (mask & (mask - 1u)) != 0u;
+}
+
+static inline uint32_t utq_fused_cb_mask(uint32_t pair_mask) {
+    uint32_t m = 0u;
+    if (pair_mask & 0x801Fu) m |= 1u; // cb=0: bits 0..4 (1.5..3.5) and bit 15 (1.0)
+    if (pair_mask & 0x03E0u) m |= 2u; // cb=1: bits 5..9 (4.0..6.0)
+    if (pair_mask & 0x7C00u) m |= 4u; // cb=2: bits 10..14 (4.0..6.0)
+    return (m == 1u || m == 2u || m == 4u) ? m : 7u;
 }
 
 static inline int utq_pair_bit(uint32_t cb_id, uint32_t rate_x2) {
+    if (cb_id == 0u && rate_x2 == 2u) return 15;
     if (cb_id == 0u && rate_x2 >= 3u && rate_x2 <= 7u) return int(rate_x2 - 3u);
     if (cb_id == 1u && rate_x2 >= 8u && rate_x2 <= 12u) return int(5u + (rate_x2 - 8u));
     if (cb_id == 2u && rate_x2 >= 8u && rate_x2 <= 12u) return int(10u + (rate_x2 - 8u));
@@ -328,7 +341,8 @@ static inline int utq_pair_bit(uint32_t cb_id, uint32_t rate_x2) {
 }
 
 static inline void utq_pair_from_bit(uint32_t bit, uint32_t& cb_id, uint32_t& rate_x2) {
-    if (bit < 5u) { cb_id = 0u; rate_x2 = 3u + bit; }
+    if (bit == 15u) { cb_id = 0u; rate_x2 = 2u; }
+    else if (bit < 5u) { cb_id = 0u; rate_x2 = 3u + bit; }
     else if (bit < 10u) { cb_id = 1u; rate_x2 = 8u + (bit - 5u); }
     else { cb_id = 2u; rate_x2 = 8u + (bit - 10u); }
 }
@@ -346,6 +360,12 @@ static void free_proj(CudaProj& p) {
     p.h_e_rate_cb.clear();
 }
 
+struct ScopedProjGuard {
+    CudaProj* p = nullptr;
+    ~ScopedProjGuard() { if (p) free_proj(*p); }
+    void release() noexcept { p = nullptr; }
+};
+
 static void free_moe_layer(LoadedCudaMoeLayer& lay) {
     free_proj(lay.gate);
     free_proj(lay.up);
@@ -360,6 +380,7 @@ static bool dispatch_transcode_v1_to_lm_async(uint32_t rate_x2, uint32_t* d_word
     const uint32_t blocks = static_cast<uint32_t>(
         std::min<uint64_t>((n_groups_tot + 3ull) >> 2, 65535ull));
     switch (rate_x2) {
+        case  2: utq_transcode_v1_to_lm_kernel< 2><<<blocks, 128>>>(d_words, n_groups_tot); break;
         case  3: utq_transcode_v1_to_lm_kernel< 3><<<blocks, 128>>>(d_words, n_groups_tot); break;
         case  4: utq_transcode_v1_to_lm_kernel< 4><<<blocks, 128>>>(d_words, n_groups_tot); break;
         case  5: utq_transcode_v1_to_lm_kernel< 5><<<blocks, 128>>>(d_words, n_groups_tot); break;
@@ -380,7 +401,7 @@ static bool dispatch_transcode_v1_to_lm(uint32_t rate_x2, uint32_t* d_words, uin
     return cudaStreamSynchronize(0) == cudaSuccess;
 }
 
-// Template dispatch for decode & prefill across all (CB_ID in 0..2, RATE_X2 in 3..12)
+// Template dispatch for decode & prefill across all (CB_ID in 0..2, RATE_X2 in 2..12)
 template <uint32_t CB_ID, uint32_t R, int B_TOK>
 static void launch_decode_btok_raw(
     cudaStream_t st, const CudaProj& pr,
@@ -466,6 +487,7 @@ static bool dispatch_moe_gu_swiglu_cb_raw(
     };
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: return run(std::integral_constant<uint32_t, 2>{});
             case 3: return run(std::integral_constant<uint32_t, 3>{});
             case 4: return run(std::integral_constant<uint32_t, 4>{});
             case 5: return run(std::integral_constant<uint32_t, 5>{});
@@ -514,7 +536,7 @@ static bool dispatch_moe_gu_swiglu_pair(
 }
 
 static bool dispatch_moe_gu_swiglu(
-    cudaStream_t st, cudaStream_t aux_st, cudaEvent_t ev_fork, cudaEvent_t ev_join,
+    cudaStream_t st,
     const CudaProj& gpr, const CudaProj& upr,
     const __nv_bfloat16* d_xrot, const uint32_t* d_eids,
     float* d_part, float* d_act, const int8_t* const d_li8[3],
@@ -528,44 +550,38 @@ static bool dispatch_moe_gu_swiglu(
                 n_slots, x_div, split_k, act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u)) {
             return false;
         }
-    } else if (has_two_pairs(gpr.pair_mask)) {
-        launch_moe_gu_swiglu_raw<0, 0>(
-            st, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8[0], n_slots, x_div, split_k,
-            act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u, d_li8[1], d_li8[2]);
-    } else {
-        uint32_t m = gpr.pair_mask;
-        if (m == 0u) return false;
-        const bool want_aux = ((m & (m - 1u)) != 0u) && aux_st && ev_fork && ev_join;
-        bool use_aux = false;
-        if (want_aux) {
-            if (cudaEventRecord(ev_fork, st) != cudaSuccess || cudaStreamWaitEvent(aux_st, ev_fork, 0) != cudaSuccess) {
-                return false;
-            }
-            use_aux = true;
-        }
-        bool ok = true;
-        uint32_t idx = 0u;
-        while (m) {
-            const uint32_t bit = utq_ctz32(m);
-            m &= (m - 1u);
-            uint32_t cb = 0u, r = 0u;
-            utq_pair_from_bit(bit, cb, r);
-            cudaStream_t cur_st = (use_aux && (idx & 1u)) ? aux_st : st;
-            const uint32_t oob_z = (idx == 0u) ? 1u : 0u;
-            ++idx;
-            if (!dispatch_moe_gu_swiglu_pair(
-                    cur_st, cb, r, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8,
-                    n_slots, x_div, split_k, act_mode, swiglu_limit, linear_beta, d_xraw, d_su, oob_z)) {
-                ok = false;
+    } else if (has_multi_pairs(gpr.pair_mask)) {
+        switch (utq_fused_cb_mask(gpr.pair_mask)) {
+            case 1u:
+                launch_moe_gu_swiglu_raw<1, 0>(
+                    st, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8[0], n_slots, x_div, split_k,
+                    act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u, d_li8[1], d_li8[2]);
                 break;
-            }
+            case 2u:
+                launch_moe_gu_swiglu_raw<2, 0>(
+                    st, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8[0], n_slots, x_div, split_k,
+                    act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u, d_li8[1], d_li8[2]);
+                break;
+            case 4u:
+                launch_moe_gu_swiglu_raw<4, 0>(
+                    st, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8[0], n_slots, x_div, split_k,
+                    act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u, d_li8[1], d_li8[2]);
+                break;
+            default:
+                launch_moe_gu_swiglu_raw<7, 0>(
+                    st, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8[0], n_slots, x_div, split_k,
+                    act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u, d_li8[1], d_li8[2]);
+                break;
         }
-        if (use_aux) {
-            if (cudaEventRecord(ev_join, aux_st) != cudaSuccess || cudaStreamWaitEvent(st, ev_join, 0) != cudaSuccess) {
-                ok = false;
-            }
+    } else {
+        if (gpr.pair_mask == 0u) return false;
+        uint32_t cb = 0u, r = 0u;
+        utq_pair_from_bit(utq_ctz32(gpr.pair_mask), cb, r);
+        if (!dispatch_moe_gu_swiglu_pair(
+                st, cb, r, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8,
+                n_slots, x_div, split_k, act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u)) {
+            return false;
         }
-        if (!ok) return false;
     }
     if (split_k > 1) {
         utq_moe_splitk_swiglu_reduce_kernel<<<dim3((gpr.N + 255u) / 256u, n_slots, 1), 256, 0, st>>>(
@@ -616,6 +632,7 @@ static bool dispatch_moe_down_cb_raw(
     };
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: return run(std::integral_constant<uint32_t, 2>{});
             case 3: return run(std::integral_constant<uint32_t, 3>{});
             case 4: return run(std::integral_constant<uint32_t, 4>{});
             case 5: return run(std::integral_constant<uint32_t, 5>{});
@@ -662,7 +679,7 @@ static bool dispatch_moe_down_pair(
 }
 
 static bool dispatch_moe_down(
-    cudaStream_t st, cudaStream_t aux_st, cudaEvent_t ev_fork, cudaEvent_t ev_join,
+    cudaStream_t st,
     const CudaProj& pr,
     const __nv_bfloat16* d_drot, const uint32_t* d_eids,
     float* d_part, float* d_sout, const int8_t* const d_li8[3],
@@ -675,44 +692,38 @@ static bool dispatch_moe_down(
                 n_slots, split_k, d_act_f32, d_su, 1u)) {
             return false;
         }
-    } else if (has_two_pairs(pr.pair_mask)) {
-        launch_moe_down_raw<0, 0>(
-            st, pr, d_drot, d_eids, d_part, d_sout, d_li8[0], n_slots, split_k,
-            d_act_f32, d_su, 1u, d_li8[1], d_li8[2]);
-    } else {
-        uint32_t m = pr.pair_mask;
-        if (m == 0u) return false;
-        const bool want_aux = ((m & (m - 1u)) != 0u) && aux_st && ev_fork && ev_join;
-        bool use_aux = false;
-        if (want_aux) {
-            if (cudaEventRecord(ev_fork, st) != cudaSuccess || cudaStreamWaitEvent(aux_st, ev_fork, 0) != cudaSuccess) {
-                return false;
-            }
-            use_aux = true;
-        }
-        bool ok = true;
-        uint32_t idx = 0u;
-        while (m) {
-            const uint32_t bit = utq_ctz32(m);
-            m &= (m - 1u);
-            uint32_t cb = 0u, r = 0u;
-            utq_pair_from_bit(bit, cb, r);
-            cudaStream_t cur_st = (use_aux && (idx & 1u)) ? aux_st : st;
-            const uint32_t oob_z = (idx == 0u) ? 1u : 0u;
-            ++idx;
-            if (!dispatch_moe_down_pair(
-                    cur_st, cb, r, pr, d_drot, d_eids, d_part, d_sout, d_li8,
-                    n_slots, split_k, d_act_f32, d_su, oob_z)) {
-                ok = false;
+    } else if (has_multi_pairs(pr.pair_mask)) {
+        switch (utq_fused_cb_mask(pr.pair_mask)) {
+            case 1u:
+                launch_moe_down_raw<1, 0>(
+                    st, pr, d_drot, d_eids, d_part, d_sout, d_li8[0], n_slots, split_k,
+                    d_act_f32, d_su, 1u, d_li8[1], d_li8[2]);
                 break;
-            }
+            case 2u:
+                launch_moe_down_raw<2, 0>(
+                    st, pr, d_drot, d_eids, d_part, d_sout, d_li8[0], n_slots, split_k,
+                    d_act_f32, d_su, 1u, d_li8[1], d_li8[2]);
+                break;
+            case 4u:
+                launch_moe_down_raw<4, 0>(
+                    st, pr, d_drot, d_eids, d_part, d_sout, d_li8[0], n_slots, split_k,
+                    d_act_f32, d_su, 1u, d_li8[1], d_li8[2]);
+                break;
+            default:
+                launch_moe_down_raw<7, 0>(
+                    st, pr, d_drot, d_eids, d_part, d_sout, d_li8[0], n_slots, split_k,
+                    d_act_f32, d_su, 1u, d_li8[1], d_li8[2]);
+                break;
         }
-        if (use_aux) {
-            if (cudaEventRecord(ev_join, aux_st) != cudaSuccess || cudaStreamWaitEvent(st, ev_join, 0) != cudaSuccess) {
-                ok = false;
-            }
+    } else {
+        if (pr.pair_mask == 0u) return false;
+        uint32_t cb = 0u, r = 0u;
+        utq_pair_from_bit(utq_ctz32(pr.pair_mask), cb, r);
+        if (!dispatch_moe_down_pair(
+                st, cb, r, pr, d_drot, d_eids, d_part, d_sout, d_li8,
+                n_slots, split_k, d_act_f32, d_su, 1u)) {
+            return false;
         }
-        if (!ok) return false;
     }
     if (split_k > 1) {
         utq_moe_splitk_down_reduce_kernel<<<dim3((pr.N + 255u) / 256u, n_slots, 1), 256, 0, st>>>(
@@ -730,6 +741,7 @@ static bool dispatch_decode_cb_raw(
 ) {
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: return launch_decode_raw<CB_ID, 2>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
             case 3: return launch_decode_raw<CB_ID, 3>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
             case 4: return launch_decode_raw<CB_ID, 4>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
             case 5: return launch_decode_raw<CB_ID, 5>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
@@ -767,8 +779,7 @@ static bool dispatch_decode(
     cudaStream_t st, const CudaProj& pr,
     const __nv_bfloat16* d_xrot, const uint32_t* d_eids,
     float* d_part, float* d_y, const uint16_t* const d_lf16[3],
-    int n_groups, int b_actual, int split_k,
-    cudaStream_t aux_st = nullptr, cudaEvent_t ev_fork = nullptr, cudaEvent_t ev_join = nullptr
+    int n_groups, int b_actual, int split_k
 ) {
     if (!pr.d_e_rate_cb) {
         if (!dispatch_decode_pair(
@@ -776,45 +787,53 @@ static bool dispatch_decode(
                 n_groups, b_actual, split_k, 1u)) {
             return false;
         }
-    } else if (b_actual == 1 && has_two_pairs(pr.pair_mask)) {
-        utq_decode_sk_kernel<0, 0, 1><<<dim3(pr.N >> 5, n_groups, split_k), UTQ_DECODE_THREADS, 0, st>>>(
-            pr.d_words, pr.d_srow, d_xrot, d_eids, split_k > 1 ? d_part : d_y, d_lf16[0],
-            int(pr.N), int(pr.K), n_groups, 1, split_k, pr.E, pr.d_e_rate_cb, pr.d_e_word_off,
-            1u, d_lf16[1], d_lf16[2]);
+    } else if (b_actual == 1 && has_multi_pairs(pr.pair_mask)) {
+        const int eff_sk = (split_k > 1) ? split_k : 1;
+        float* dst = (eff_sk > 1) ? d_part : d_y;
+        const dim3 grid(pr.N >> 5, n_groups, eff_sk);
+        switch (utq_fused_cb_mask(pr.pair_mask)) {
+            case 1u:
+                utq_decode_sk_kernel<1, 0, 1><<<grid, UTQ_DECODE_THREADS, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_eids, dst, d_lf16[0],
+                    int(pr.N), int(pr.K), n_groups, 1, eff_sk, pr.E, pr.d_e_rate_cb, pr.d_e_word_off,
+                    1u, d_lf16[1], d_lf16[2]);
+                break;
+            case 2u:
+                utq_decode_sk_kernel<2, 0, 1><<<grid, UTQ_DECODE_THREADS, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_eids, dst, d_lf16[0],
+                    int(pr.N), int(pr.K), n_groups, 1, eff_sk, pr.E, pr.d_e_rate_cb, pr.d_e_word_off,
+                    1u, d_lf16[1], d_lf16[2]);
+                break;
+            case 4u:
+                utq_decode_sk_kernel<4, 0, 1><<<grid, UTQ_DECODE_THREADS, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_eids, dst, d_lf16[0],
+                    int(pr.N), int(pr.K), n_groups, 1, eff_sk, pr.E, pr.d_e_rate_cb, pr.d_e_word_off,
+                    1u, d_lf16[1], d_lf16[2]);
+                break;
+            default:
+                utq_decode_sk_kernel<7, 0, 1><<<grid, UTQ_DECODE_THREADS, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_eids, dst, d_lf16[0],
+                    int(pr.N), int(pr.K), n_groups, 1, eff_sk, pr.E, pr.d_e_rate_cb, pr.d_e_word_off,
+                    1u, d_lf16[1], d_lf16[2]);
+                break;
+        }
     } else {
         uint32_t m = pr.pair_mask;
         if (m == 0u) return false;
-        const bool want_aux = ((m & (m - 1u)) != 0u) && aux_st && ev_fork && ev_join;
-        bool use_aux = false;
-        if (want_aux) {
-            if (cudaEventRecord(ev_fork, st) != cudaSuccess || cudaStreamWaitEvent(aux_st, ev_fork, 0) != cudaSuccess) {
-                return false;
-            }
-            use_aux = true;
-        }
-        bool ok = true;
         uint32_t idx = 0u;
         while (m) {
             const uint32_t bit = utq_ctz32(m);
             m &= (m - 1u);
             uint32_t cb = 0u, r = 0u;
             utq_pair_from_bit(bit, cb, r);
-            cudaStream_t cur_st = (use_aux && (idx & 1u)) ? aux_st : st;
             const uint32_t oob_z = (idx == 0u) ? 1u : 0u;
             ++idx;
             if (!dispatch_decode_pair(
-                    cur_st, cb, r, pr, d_xrot, d_eids, d_part, d_y, d_lf16,
+                    st, cb, r, pr, d_xrot, d_eids, d_part, d_y, d_lf16,
                     n_groups, b_actual, split_k, oob_z)) {
-                ok = false;
-                break;
+                return false;
             }
         }
-        if (use_aux) {
-            if (cudaEventRecord(ev_join, aux_st) != cudaSuccess || cudaStreamWaitEvent(st, ev_join, 0) != cudaSuccess) {
-                ok = false;
-            }
-        }
-        if (!ok) return false;
     }
     if (split_k > 1) {
         utq_splitk_reduce_kernel<<<dim3((pr.N + 255u) / 256u, b_actual, n_groups), 256, 0, st>>>(
@@ -833,6 +852,7 @@ static bool dispatch_prefill_cb_raw(
     dim3 grid(pr.N >> 5, n_tiles);
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: utq_prefill_i8_tc_kernel<CB_ID, 2><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 3: utq_prefill_i8_tc_kernel<CB_ID, 3><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 4: utq_prefill_i8_tc_kernel<CB_ID, 4><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 5: utq_prefill_i8_tc_kernel<CB_ID, 5><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
@@ -870,42 +890,40 @@ static bool dispatch_prefill(
     cudaStream_t st, const CudaProj& pr,
     const int8_t* d_qi8, const float* d_sblk,
     const UtqExpertTile* d_tiles, uint32_t n_tiles,
-    float* d_y, const int8_t* const d_li8[3],
-    cudaStream_t aux_st = nullptr, cudaEvent_t ev_fork = nullptr, cudaEvent_t ev_join = nullptr
+    float* d_y, const int8_t* const d_li8[3]
 ) {
     if (!pr.d_e_rate_cb) {
         return dispatch_prefill_pair(st, pr.cb_id, pr.rate_x2, pr, d_qi8, d_sblk, d_tiles, n_tiles, d_y, d_li8);
     }
-    uint32_t m = pr.pair_mask;
-    if (m == 0u) return false;
-    const bool want_aux = ((m & (m - 1u)) != 0u) && aux_st && ev_fork && ev_join;
-    bool use_aux = false;
-    if (want_aux) {
-        if (cudaEventRecord(ev_fork, st) != cudaSuccess || cudaStreamWaitEvent(aux_st, ev_fork, 0) != cudaSuccess) {
-            return false;
-        }
-        use_aux = true;
-    }
-    bool ok = true;
-    uint32_t idx = 0u;
-    while (m) {
-        const uint32_t bit = utq_ctz32(m);
-        m &= (m - 1u);
-        uint32_t cb = 0u, r = 0u;
-        utq_pair_from_bit(bit, cb, r);
-        cudaStream_t cur_st = (use_aux && (idx & 1u)) ? aux_st : st;
-        ++idx;
-        if (!dispatch_prefill_pair(cur_st, cb, r, pr, d_qi8, d_sblk, d_tiles, n_tiles, d_y, d_li8)) {
-            ok = false;
-            break;
-        }
-    }
-    if (use_aux) {
-        if (cudaEventRecord(ev_join, aux_st) != cudaSuccess || cudaStreamWaitEvent(st, ev_join, 0) != cudaSuccess) {
-            ok = false;
+    if (has_multi_pairs(pr.pair_mask)) {
+        const dim3 grid(pr.N >> 5, n_tiles);
+        switch (utq_fused_cb_mask(pr.pair_mask)) {
+            case 1u:
+                utq_prefill_i8_tc_kernel<1, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_li8[1], d_li8[2]);
+                return true;
+            case 2u:
+                utq_prefill_i8_tc_kernel<2, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_li8[1], d_li8[2]);
+                return true;
+            case 4u:
+                utq_prefill_i8_tc_kernel<4, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_li8[1], d_li8[2]);
+                return true;
+            default:
+                utq_prefill_i8_tc_kernel<7, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_li8[1], d_li8[2]);
+                return true;
         }
     }
-    return ok;
+    if (pr.pair_mask == 0u) return false;
+    uint32_t cb = 0u, r = 0u;
+    utq_pair_from_bit(utq_ctz32(pr.pair_mask), cb, r);
+    return dispatch_prefill_pair(st, cb, r, pr, d_qi8, d_sblk, d_tiles, n_tiles, d_y, d_li8);
 }
 
 template <uint32_t CB_ID>
@@ -918,6 +936,7 @@ static bool dispatch_prefill_bf16_cb_raw(
     dim3 grid(pr.N >> 5, n_tiles);
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: utq_prefill_bf16_tc_kernel<CB_ID, 2><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 3: utq_prefill_bf16_tc_kernel<CB_ID, 3><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 4: utq_prefill_bf16_tc_kernel<CB_ID, 4><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 5: utq_prefill_bf16_tc_kernel<CB_ID, 5><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
@@ -955,45 +974,43 @@ static bool dispatch_prefill_bf16(
     cudaStream_t st, const CudaProj& pr,
     const __nv_bfloat16* d_xrot,
     const UtqExpertTile* d_tiles, uint32_t n_tiles,
-    float* d_y, const uint16_t* const d_lbf16[3],
-    cudaStream_t aux_st = nullptr, cudaEvent_t ev_fork = nullptr, cudaEvent_t ev_join = nullptr
+    float* d_y, const uint16_t* const d_lbf16[3]
 ) {
     if (!pr.d_e_rate_cb) {
         return dispatch_prefill_bf16_pair(st, pr.cb_id, pr.rate_x2, pr, d_xrot, d_tiles, n_tiles, d_y, d_lbf16);
     }
-    uint32_t m = pr.pair_mask;
-    if (m == 0u) return false;
-    const bool want_aux = ((m & (m - 1u)) != 0u) && aux_st && ev_fork && ev_join;
-    bool use_aux = false;
-    if (want_aux) {
-        if (cudaEventRecord(ev_fork, st) != cudaSuccess || cudaStreamWaitEvent(aux_st, ev_fork, 0) != cudaSuccess) {
-            return false;
-        }
-        use_aux = true;
-    }
-    bool ok = true;
-    uint32_t idx = 0u;
-    while (m) {
-        const uint32_t bit = utq_ctz32(m);
-        m &= (m - 1u);
-        uint32_t cb = 0u, r = 0u;
-        utq_pair_from_bit(bit, cb, r);
-        cudaStream_t cur_st = (use_aux && (idx & 1u)) ? aux_st : st;
-        ++idx;
-        if (!dispatch_prefill_bf16_pair(cur_st, cb, r, pr, d_xrot, d_tiles, n_tiles, d_y, d_lbf16)) {
-            ok = false;
-            break;
-        }
-    }
-    if (use_aux) {
-        if (cudaEventRecord(ev_join, aux_st) != cudaSuccess || cudaStreamWaitEvent(st, ev_join, 0) != cudaSuccess) {
-            ok = false;
+    if (has_multi_pairs(pr.pair_mask)) {
+        const dim3 grid(pr.N >> 5, n_tiles);
+        switch (utq_fused_cb_mask(pr.pair_mask)) {
+            case 1u:
+                utq_prefill_bf16_tc_kernel<1, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
+            case 2u:
+                utq_prefill_bf16_tc_kernel<2, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
+            case 4u:
+                utq_prefill_bf16_tc_kernel<4, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
+            default:
+                utq_prefill_bf16_tc_kernel<7, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
         }
     }
-    return ok;
+    if (pr.pair_mask == 0u) return false;
+    uint32_t cb = 0u, r = 0u;
+    utq_pair_from_bit(utq_ctz32(pr.pair_mask), cb, r);
+    return dispatch_prefill_bf16_pair(st, cb, r, pr, d_xrot, d_tiles, n_tiles, d_y, d_lbf16);
 }
 
-// Roofline Dense Dequant-to-BF16 Dispatcher (15 valid utq.v1 (cb, rate) pairs)
+// Roofline Dense Dequant-to-BF16 Dispatcher (16 valid utq.v1 (cb, rate) pairs)
 template <uint32_t CB_ID>
 static bool dispatch_dequant_dense_bf16_cb(
     cudaStream_t st, const CudaProj& pr,
@@ -1004,6 +1021,7 @@ static bool dispatch_dequant_dense_bf16_cb(
     const float* sr_ptr = apply_srow ? pr.d_srow : nullptr;
     if constexpr (CB_ID == 0u) {
         switch (pr.rate_x2) {
+            case 2: utq_dequant_dense_bf16_kernel<CB_ID, 2><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
             case 3: utq_dequant_dense_bf16_kernel<CB_ID, 3><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
             case 4: utq_dequant_dense_bf16_kernel<CB_ID, 4><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
             case 5: utq_dequant_dense_bf16_kernel<CB_ID, 5><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
@@ -1036,7 +1054,148 @@ static bool dispatch_dequant_dense_bf16(
     }
 }
 
-// Chunked MoE Dequant-to-BF16 Dispatcher (15 valid utq.v1 (cb, rate) pairs, K=1 uniform & K=2 per_expert_bpw)
+template <uint32_t CB_ID>
+static bool dispatch_dequant_canonical_bf16_cb(
+    cudaStream_t st, uint32_t rate_x2, uint32_t grid_x,
+    const uint32_t* d_tw, const float* d_sr, const uint32_t* d_su, const int8_t* d_li8,
+    uint16_t* d_out, uint32_t pad_n, uint32_t pad_k, uint32_t orig_n, uint32_t orig_k
+) {
+    if constexpr (CB_ID == 0u) {
+        switch (rate_x2) {
+            case 2: utq_dequant_canonical_bf16_kernel<CB_ID, 2><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 3: utq_dequant_canonical_bf16_kernel<CB_ID, 3><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 4: utq_dequant_canonical_bf16_kernel<CB_ID, 4><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 5: utq_dequant_canonical_bf16_kernel<CB_ID, 5><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 6: utq_dequant_canonical_bf16_kernel<CB_ID, 6><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 7: utq_dequant_canonical_bf16_kernel<CB_ID, 7><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            default: return false;
+        }
+    } else {
+        switch (rate_x2) {
+            case  8: utq_dequant_canonical_bf16_kernel<CB_ID,  8><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case  9: utq_dequant_canonical_bf16_kernel<CB_ID,  9><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 10: utq_dequant_canonical_bf16_kernel<CB_ID, 10><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 11: utq_dequant_canonical_bf16_kernel<CB_ID, 11><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 12: utq_dequant_canonical_bf16_kernel<CB_ID, 12><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            default: return false;
+        }
+    }
+}
+
+// Roofline Dense Dequant-to-FP8-E4M3 Dispatcher (16 valid utq.v1 (cb, rate) pairs)
+template <uint32_t CB_ID>
+static bool dispatch_dequant_dense_e4m3_cb(
+    cudaStream_t st, const CudaProj& pr,
+    uint32_t rt_start, uint32_t row_count,
+    uint8_t* d_w_e4m3, const uint8_t* d_le4m3
+) {
+    const dim3 grid(pr.K >> 7, (row_count + 31u) >> 5);
+    if constexpr (CB_ID == 0u) {
+        switch (pr.rate_x2) {
+            case 2: utq_dequant_dense_e4m3_kernel<CB_ID, 2><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 3: utq_dequant_dense_e4m3_kernel<CB_ID, 3><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 4: utq_dequant_dense_e4m3_kernel<CB_ID, 4><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 5: utq_dequant_dense_e4m3_kernel<CB_ID, 5><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 6: utq_dequant_dense_e4m3_kernel<CB_ID, 6><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 7: utq_dequant_dense_e4m3_kernel<CB_ID, 7><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            default: return false;
+        }
+    } else {
+        switch (pr.rate_x2) {
+            case  8: utq_dequant_dense_e4m3_kernel<CB_ID,  8><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case  9: utq_dequant_dense_e4m3_kernel<CB_ID,  9><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 10: utq_dequant_dense_e4m3_kernel<CB_ID, 10><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 11: utq_dequant_dense_e4m3_kernel<CB_ID, 11><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 12: utq_dequant_dense_e4m3_kernel<CB_ID, 12><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            default: return false;
+        }
+    }
+}
+
+static bool dispatch_dequant_dense_e4m3(
+    cudaStream_t st, const CudaProj& pr,
+    uint32_t rt_start, uint32_t row_count,
+    uint8_t* d_w_e4m3, const uint8_t* const d_le4m3[3]
+) {
+    switch (pr.cb_id) {
+        case 0: return dispatch_dequant_dense_e4m3_cb<0>(st, pr, rt_start, row_count, d_w_e4m3, d_le4m3[0]);
+        case 1: return dispatch_dequant_dense_e4m3_cb<1>(st, pr, rt_start, row_count, d_w_e4m3, d_le4m3[1]);
+        case 2: return dispatch_dequant_dense_e4m3_cb<2>(st, pr, rt_start, row_count, d_w_e4m3, d_le4m3[2]);
+        default: return false;
+    }
+}
+
+// Fast rank-1 epilogue for FP8 cublasLtMatmul: d_y[tok, y_col + n0 + col] = raw[tok, col] * s_row[n0 + col] * x_sc[tok]
+static __global__ void __launch_bounds__(256) utq_scale_dense_fp8_out_kernel(
+    const void*  __restrict__ d_raw,       // [sub_tok, n_pad] (BF16 if raw_is_bf16 else F32)
+    uint32_t                  n_pad,
+    uint32_t                  raw_is_bf16,
+    const float* __restrict__ s_row_off,   // s_row + n0
+    const float* __restrict__ x_sc,        // [sub_tok]
+    void*        __restrict__ d_y_off,     // d_y + tok0 * y_ld
+    uint32_t                  y_ld,
+    uint32_t                  y_col_off,   // y_col + n0
+    uint32_t                  y_is_f32,
+    uint32_t                  sub_tok,
+    uint32_t                  n_cur
+) {
+    const uint32_t tok = blockIdx.y;
+    const uint32_t j0  = (blockIdx.x * blockDim.x + threadIdx.x) * 2u;
+    if (tok >= sub_tok || j0 >= n_cur) return;
+    const float xs = __ldg(x_sc + tok);
+    const size_t src_idx = static_cast<size_t>(tok) * n_pad + j0;
+    const size_t dst_idx = static_cast<size_t>(tok) * y_ld + y_col_off + j0;
+
+    float v0, v1 = 0.0f;
+    const bool has1 = (j0 + 1u) < n_cur;
+    if (raw_is_bf16) {
+        const uint16_t* src16 = static_cast<const uint16_t*>(d_raw);
+        if (has1) {
+            const uint32_t p = __ldg(reinterpret_cast<const uint32_t*>(src16 + src_idx));
+            v0 = __uint_as_float(p << 16);
+            v1 = __uint_as_float(p & 0xFFFF0000u);
+        } else {
+            v0 = __uint_as_float(static_cast<uint32_t>(__ldg(src16 + src_idx)) << 16);
+        }
+    } else {
+        const float* src32 = static_cast<const float*>(d_raw);
+        if (has1) {
+            const float2 f2 = __ldg(reinterpret_cast<const float2*>(src32 + src_idx));
+            v0 = f2.x; v1 = f2.y;
+        } else {
+            v0 = __ldg(src32 + src_idx);
+        }
+    }
+
+    const float sr0 = __ldg(s_row_off + j0);
+    const float out0 = v0 * (sr0 * xs);
+    const float out1 = has1 ? (v1 * (__ldg(s_row_off + j0 + 1u) * xs)) : 0.0f;
+
+    if (y_is_f32) {
+        float* dst32 = static_cast<float*>(d_y_off);
+        dst32[dst_idx] = out0;
+        if (has1) dst32[dst_idx + 1u] = out1;
+    } else {
+        uint16_t* dst16 = static_cast<uint16_t*>(d_y_off);
+        if (has1 && ((reinterpret_cast<uintptr_t>(dst16 + dst_idx) & 3u) == 0u)) {
+            const __nv_bfloat162 b2 = __floats2bfloat162_rn(out0, out1);
+            uint32_t packed;
+            memcpy(&packed, &b2, 4);
+            *reinterpret_cast<uint32_t*>(dst16 + dst_idx) = packed;
+        } else {
+            __nv_bfloat16 b0 = __float2bfloat16_rn(out0);
+            uint16_t u0; memcpy(&u0, &b0, 2);
+            dst16[dst_idx] = u0;
+            if (has1) {
+                __nv_bfloat16 b1 = __float2bfloat16_rn(out1);
+                uint16_t u1; memcpy(&u1, &b1, 2);
+                dst16[dst_idx + 1u] = u1;
+            }
+        }
+    }
+}
+
+// Chunked MoE Dequant-to-BF16 Dispatcher (16 valid utq.v1 (cb, rate) pairs, single-launch K>=2 per_expert_bpw)
 template <uint32_t CB_ID>
 static bool dispatch_dequant_moe_bf16_cb(
     cudaStream_t st, uint32_t rate_x2, const CudaProj& pr,
@@ -1048,6 +1207,7 @@ static bool dispatch_dequant_moe_bf16_cb(
     const uint64_t* ewo = pr.d_e_word_off;
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: utq_dequant_moe_bf16_kernel<CB_ID, 2><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
             case 3: utq_dequant_moe_bf16_kernel<CB_ID, 3><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
             case 4: utq_dequant_moe_bf16_kernel<CB_ID, 4><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
             case 5: utq_dequant_moe_bf16_kernel<CB_ID, 5><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
@@ -1083,43 +1243,41 @@ static bool dispatch_dequant_moe_bf16_pair(
 static bool dispatch_dequant_moe_bf16(
     cudaStream_t st, const CudaProj& pr,
     const uint32_t* d_chunk_eids, uint32_t n_chunk,
-    uint16_t* d_w_bf16, const uint16_t* const d_lbf16[3],
-    cudaStream_t aux_st = nullptr, cudaEvent_t ev_fork = nullptr, cudaEvent_t ev_join = nullptr
+    uint16_t* d_w_bf16, const uint16_t* const d_lbf16[3]
 ) {
     if (n_chunk == 0u) return true;
     if (!pr.d_e_rate_cb) {
         return dispatch_dequant_moe_bf16_pair(st, pr.cb_id, pr.rate_x2, pr, d_chunk_eids, n_chunk, d_w_bf16, d_lbf16);
     }
-    uint32_t m = pr.pair_mask;
-    if (m == 0u) return false;
-    const bool want_aux = ((m & (m - 1u)) != 0u) && aux_st && ev_fork && ev_join;
-    bool use_aux = false;
-    if (want_aux) {
-        if (cudaEventRecord(ev_fork, st) != cudaSuccess || cudaStreamWaitEvent(aux_st, ev_fork, 0) != cudaSuccess) {
-            return false;
-        }
-        use_aux = true;
-    }
-    bool ok = true;
-    uint32_t idx = 0u;
-    while (m) {
-        const uint32_t bit = utq_ctz32(m);
-        m &= (m - 1u);
-        uint32_t cb = 0u, r = 0u;
-        utq_pair_from_bit(bit, cb, r);
-        cudaStream_t cur_st = (use_aux && (idx & 1u)) ? aux_st : st;
-        ++idx;
-        if (!dispatch_dequant_moe_bf16_pair(cur_st, cb, r, pr, d_chunk_eids, n_chunk, d_w_bf16, d_lbf16)) {
-            ok = false;
-            break;
-        }
-    }
-    if (use_aux) {
-        if (cudaEventRecord(ev_join, aux_st) != cudaSuccess || cudaStreamWaitEvent(st, ev_join, 0) != cudaSuccess) {
-            ok = false;
+    if (has_multi_pairs(pr.pair_mask)) {
+        const dim3 grid(pr.K >> 7, pr.N >> 5, n_chunk);
+        switch (utq_fused_cb_mask(pr.pair_mask)) {
+            case 1u:
+                utq_dequant_moe_bf16_kernel<1, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, d_lbf16[0], d_chunk_eids, d_w_bf16, pr.N, pr.K,
+                    pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
+            case 2u:
+                utq_dequant_moe_bf16_kernel<2, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, d_lbf16[0], d_chunk_eids, d_w_bf16, pr.N, pr.K,
+                    pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
+            case 4u:
+                utq_dequant_moe_bf16_kernel<4, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, d_lbf16[0], d_chunk_eids, d_w_bf16, pr.N, pr.K,
+                    pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
+            default:
+                utq_dequant_moe_bf16_kernel<7, 0><<<grid, 128, 0, st>>>(
+                    pr.d_words, d_lbf16[0], d_chunk_eids, d_w_bf16, pr.N, pr.K,
+                    pr.d_e_rate_cb, pr.d_e_word_off, d_lbf16[1], d_lbf16[2]);
+                return true;
         }
     }
-    return ok;
+    if (pr.pair_mask == 0u) return false;
+    uint32_t cb = 0u, r = 0u;
+    utq_pair_from_bit(utq_ctz32(pr.pair_mask), cb, r);
+    return dispatch_dequant_moe_bf16_pair(st, cb, r, pr, d_chunk_eids, n_chunk, d_w_bf16, d_lbf16);
 }
 
 // Roofline Fused Dense Decode Dispatcher:
@@ -1227,6 +1385,7 @@ static bool dispatch_dense_decode_bf16_cb(
     };
     if constexpr (CB_ID == 0u) {
         switch (rate_x2) {
+            case 2: return run(std::integral_constant<uint32_t, 2>{});
             case 3: return run(std::integral_constant<uint32_t, 3>{});
             case 4: return run(std::integral_constant<uint32_t, 4>{});
             case 5: return run(std::integral_constant<uint32_t, 5>{});
@@ -1295,6 +1454,7 @@ static bool dispatch_embed_lookup_bf16_cb(
 ) {
     if constexpr (CB_ID == 0u) {
         switch (pr.rate_x2) {
+            case 2: launch_embed_lookup_bf16_impl<CB_ID, 2>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
             case 3: launch_embed_lookup_bf16_impl<CB_ID, 3>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
             case 4: launch_embed_lookup_bf16_impl<CB_ID, 4>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
             case 5: launch_embed_lookup_bf16_impl<CB_ID, 5>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
@@ -1349,8 +1509,16 @@ struct MappedShard {
     uint32_t meta_cb = 0xFFFFFFFFu;
 
     ~MappedShard() {
-        if (map != MAP_FAILED) munmap(map, fsize);
-        if (fd >= 0) close(fd);
+        if (map != MAP_FAILED) {
+            madvise(map, fsize, MADV_DONTNEED);
+            munmap(map, fsize);
+        }
+        if (fd >= 0) {
+#if defined(POSIX_FADV_DONTNEED)
+            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            close(fd);
+        }
     }
 
     bool open_and_validate(const char* path, char* err_buf, size_t err_cap) {
@@ -1406,7 +1574,8 @@ struct MappedShard {
                 } else if (item.str != "lsb_ring" &&
                            item.str != "packed_1bit_u32_signs" &&
                            item.str != "embedding" &&
-                           item.str != "tied_weights") {
+                           item.str != "tied_weights" &&
+                           item.str != "rate_1p0") {
                     set_err(err_buf, err_cap, "Unsupported mandatory feature in required_features_json");
                     return false;
                 }
@@ -1474,8 +1643,8 @@ struct MappedShard {
             return false;
         }
         if (const JVal* mr = meta->get("bpw_x2")) {
-            if (!parse_u32_jval(mr, &meta_rate) || meta_rate < 3u || meta_rate > 12u) {
-                set_err(err_buf, err_cap, "Invalid bpw_x2 in shard metadata (expected 3..12)");
+            if (!parse_u32_jval(mr, &meta_rate) || meta_rate < 2u || meta_rate > 12u) {
+                set_err(err_buf, err_cap, "Invalid bpw_x2 in shard metadata (expected 2..12)");
                 return false;
             }
         }
@@ -1514,7 +1683,7 @@ struct MappedShard {
             }
             for (const auto& kv : rate_map.obj) {
                 uint32_t rv = 0u;
-                if (!parse_u32_jval(&kv.second, &rv) || rv < 3u || rv > 12u) {
+                if (!parse_u32_jval(&kv.second, &rv) || rv < 2u || rv > 12u) {
                     set_err(err_buf, err_cap, "Invalid entry in bpw_x2_map_json");
                     return false;
                 }
@@ -1709,7 +1878,32 @@ struct DenseScratch {
     float*         d_x_slots        = nullptr;
     int8_t*        d_qi8            = nullptr;
     float*         d_sblk           = nullptr;
-    size_t cap_K = 0, cap_part_floats = 0, cap_i8_K = 0;
+    float*         d_y_tmp          = nullptr;
+    uint8_t*       d_xe4m3          = nullptr;
+    float*         d_xsc            = nullptr;
+    uint16_t*      d_w_bf16         = nullptr;
+    void*          cublas_handle    = nullptr;
+    void*          cublaslt_handle  = nullptr;
+    cudaStream_t   graph_stream     = nullptr;
+    cudaEvent_t    ev_sync          = nullptr;
+    bool           ev_recorded      = false;
+    bool           fence_poisoned   = false;
+    struct LtAlgoKey {
+        uint32_t n_pad, m_pad, k, d_type;
+        bool operator==(const LtAlgoKey& o) const {
+            return n_pad == o.n_pad && m_pad == o.m_pad && k == o.k && d_type == o.d_type;
+        }
+    };
+    struct LtAlgoKeyHash {
+        size_t operator()(const LtAlgoKey& x) const {
+            uint64_t h = 14695981039346656037ull;
+            for (uint32_t v : {x.n_pad, x.m_pad, x.k, x.d_type}) { h ^= v; h *= 1099511628211ull; }
+            return static_cast<size_t>(h);
+        }
+    };
+    struct LtAlgoEntry { uint64_t data[8]; };
+    std::unordered_map<LtAlgoKey, LtAlgoEntry, LtAlgoKeyHash> lt_algo_cache;
+    size_t cap_K = 0, cap_part_floats = 0, cap_i8_K = 0, cap_y_floats = 0, cap_fp8_K = 0, cap_fp8_tok = 0, cap_w_elems = 0, cap_xrot_elems = 0, cap_tiles = 0;
 };
 
 struct HostIoScratch {
@@ -1720,12 +1914,105 @@ struct HostIoScratch {
     size_t cap_tok = 0, cap_slots = 0, cap_KH = 0;
 };
 
+// Dynamic cuBLASLt loader for FP8 E4M3 Tensor Core dense prefill (zero DT_NEEDED dependency).
+struct UtqCublasLtApi {
+    static constexpr int OP_N        = 0;  // CUBLAS_OP_N
+    static constexpr int OP_T        = 1;  // CUBLAS_OP_T
+    static constexpr int TYPE_F32    = 0;  // CUDA_R_32F
+    static constexpr int TYPE_BF16   = 14; // CUDA_R_16BF
+    static constexpr int TYPE_E4M3   = 28; // CUDA_R_8F_E4M3
+    static constexpr int COMPUTE_32F = 68; // CUBLAS_COMPUTE_32F
+    static constexpr int DESC_TRANSA = 3;  // CUBLASLT_MATMUL_DESC_TRANSA
+    static constexpr int DESC_TRANSB = 4;  // CUBLASLT_MATMUL_DESC_TRANSB
+    static constexpr int PREF_MAX_WS = 1;  // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
+
+    struct Algo { uint64_t data[8]; };
+    struct HeuristicResult {
+        Algo   algo;
+        size_t workspaceSize;
+        int    state;
+        float  wavesCount;
+        int    reserved[4];
+    };
+
+    using CreateFn       = int (*)(void**);
+    using DestroyFn      = int (*)(void*);
+    using DescCreateFn   = int (*)(void**, int, int);
+    using DescDestroyFn  = int (*)(void*);
+    using DescSetAttrFn  = int (*)(void*, int, const void*, size_t);
+    using LayCreateFn    = int (*)(void**, int, uint64_t, uint64_t, int64_t);
+    using LayDestroyFn   = int (*)(void*);
+    using PrefCreateFn   = int (*)(void**);
+    using PrefDestroyFn  = int (*)(void*);
+    using PrefSetAttrFn  = int (*)(void*, int, const void*, size_t);
+    using GetHeurFn      = int (*)(void*, void*, void*, void*, void*, void*, void*, int, HeuristicResult*, int*);
+    using MatmulFn       = int (*)(void*, void*, const void*, const void*, void*, const void*, void*,
+                                   const void*, const void*, void*, void*, void*,
+                                   const Algo*, void*, size_t, cudaStream_t);
+
+    CreateFn      create        = nullptr;
+    DestroyFn     destroy       = nullptr;
+    DescCreateFn  desc_create   = nullptr;
+    DescDestroyFn desc_destroy  = nullptr;
+    DescSetAttrFn desc_set_attr = nullptr;
+    LayCreateFn   lay_create    = nullptr;
+    LayDestroyFn  lay_destroy   = nullptr;
+    PrefCreateFn  pref_create   = nullptr;
+    PrefDestroyFn pref_destroy  = nullptr;
+    PrefSetAttrFn pref_set_attr = nullptr;
+    GetHeurFn     get_heuristic = nullptr;
+    MatmulFn      matmul        = nullptr;
+    bool          loaded        = false;
+
+    static const UtqCublasLtApi& get() {
+        static const UtqCublasLtApi api = []() {
+            UtqCublasLtApi a{};
+            static const char* const kNames[] = {
+                "libcublasLt.so.13",
+                "libcublasLt.so.12",
+                "libcublasLt.so",
+                nullptr,
+            };
+            for (const char* name : kNames) {
+                void* dl = name ? dlopen(name, RTLD_LAZY | RTLD_LOCAL) : RTLD_DEFAULT;
+                if (!dl && name) continue;
+                a.create        = reinterpret_cast<CreateFn>(dlsym(dl, "cublasLtCreate"));
+                a.destroy       = reinterpret_cast<DestroyFn>(dlsym(dl, "cublasLtDestroy"));
+                a.desc_create   = reinterpret_cast<DescCreateFn>(dlsym(dl, "cublasLtMatmulDescCreate"));
+                a.desc_destroy  = reinterpret_cast<DescDestroyFn>(dlsym(dl, "cublasLtMatmulDescDestroy"));
+                a.desc_set_attr = reinterpret_cast<DescSetAttrFn>(dlsym(dl, "cublasLtMatmulDescSetAttribute"));
+                a.lay_create    = reinterpret_cast<LayCreateFn>(dlsym(dl, "cublasLtMatrixLayoutCreate"));
+                a.lay_destroy   = reinterpret_cast<LayDestroyFn>(dlsym(dl, "cublasLtMatrixLayoutDestroy"));
+                a.pref_create   = reinterpret_cast<PrefCreateFn>(dlsym(dl, "cublasLtMatmulPreferenceCreate"));
+                a.pref_destroy  = reinterpret_cast<PrefDestroyFn>(dlsym(dl, "cublasLtMatmulPreferenceDestroy"));
+                a.pref_set_attr = reinterpret_cast<PrefSetAttrFn>(dlsym(dl, "cublasLtMatmulPreferenceSetAttribute"));
+                a.get_heuristic = reinterpret_cast<GetHeurFn>(dlsym(dl, "cublasLtMatmulAlgoGetHeuristic"));
+                a.matmul        = reinterpret_cast<MatmulFn>(dlsym(dl, "cublasLtMatmul"));
+                if (a.create && a.destroy && a.desc_create && a.desc_destroy && a.desc_set_attr &&
+                    a.lay_create && a.lay_destroy && a.pref_create && a.pref_destroy && a.pref_set_attr &&
+                    a.get_heuristic && a.matmul) {
+                    a.loaded = true;
+                    break;
+                }
+                if (name && dl) {
+                    dlclose(dl);
+                }
+                a = UtqCublasLtApi{};
+            }
+            return a;
+        }();
+        return api;
+    }
+};
+
 // Dynamic cuBLAS loader (zero DT_NEEDED dependency; supports both CUDA 12 libcublas.so.12 and CUDA 13 libcublas.so.13).
 struct UtqCublasApi {
     static constexpr int OP_N        = 0;  // CUBLAS_OP_N
     static constexpr int OP_T        = 1;  // CUBLAS_OP_T
+    static constexpr int TYPE_F32    = 0;  // CUDA_R_32F
     static constexpr int TYPE_BF16   = 14; // CUDA_R_16BF
     static constexpr int COMPUTE_32F = 68; // CUBLAS_COMPUTE_32F
+    static constexpr int GEMM_TC     = 99; // CUBLAS_GEMM_DEFAULT_TENSOR_OP
 
     using CreateFn = int (*)(void**);
     using DestroyFn = int (*)(void*);
@@ -1737,11 +2024,19 @@ struct UtqCublasApi {
         const void*, void* const*, int, const int*,
         int, const int*, int
     );
+    using GemmExFn = int (*)(
+        void*, int, int, int, int, int,
+        const void*, const void*, int, int,
+        const void*, int, int,
+        const void*, void*, int, int,
+        int, int
+    );
 
     CreateFn               create                  = nullptr;
     DestroyFn              destroy                 = nullptr;
     SetStreamFn            set_stream              = nullptr;
     GemmGroupedBatchedExFn gemm_grouped_batched_ex = nullptr;
+    GemmExFn               gemm_ex                 = nullptr;
     bool                   loaded                  = false;
 
     static const UtqCublasApi& get() {
@@ -1760,11 +2055,13 @@ struct UtqCublasApi {
                 auto fn_destroy = reinterpret_cast<DestroyFn>(dlsym(dl, "cublasDestroy_v2"));
                 auto fn_stream  = reinterpret_cast<SetStreamFn>(dlsym(dl, "cublasSetStream_v2"));
                 auto fn_grouped = reinterpret_cast<GemmGroupedBatchedExFn>(dlsym(dl, "cublasGemmGroupedBatchedEx"));
+                auto fn_gemmex  = reinterpret_cast<GemmExFn>(dlsym(dl, "cublasGemmEx"));
                 if (fn_create && fn_destroy && fn_stream && fn_grouped) {
                     a.create                  = fn_create;
                     a.destroy                 = fn_destroy;
                     a.set_stream              = fn_stream;
                     a.gemm_grouped_batched_ex = fn_grouped;
+                    a.gemm_ex                 = fn_gemmex;
                     a.loaded                  = true;
                     break;
                 }
@@ -1804,14 +2101,18 @@ struct UtqCudaCtx {
     mutable std::mutex mu;
     int device_id = 0;
     int sm_count = 1;
+    int sm_arch = 80;
+    bool fp8_mma_compiled = false;
     uint32_t decode_sk_override = 0; // 0 = auto adaptive, 1..DENSE_ROOFLINE_MAX_SK (12) = fixed override
     std::string dev_name;
     uint16_t* d_lut_f16[3]  = {nullptr, nullptr, nullptr};
     uint16_t* d_lut_bf16[3] = {nullptr, nullptr, nullptr};
     int8_t*   d_lut_i8[3]   = {nullptr, nullptr, nullptr};
+    uint8_t*  d_lut_e4m3[3] = {nullptr, nullptr, nullptr};
 
     std::map<uint32_t, LoadedCudaMoeLayer> moe_layers;
     std::vector<CudaProj> dense_projs;
+    std::unordered_map<std::string, int> dense_name_to_handle;
     std::vector<SuPoolEntry> su_pool;
     uint64_t vram_bytes = 0;
     uint64_t limit_bytes = 0;
@@ -1822,12 +2123,6 @@ struct UtqCudaCtx {
     DenseScratch     dense;
     HostIoScratch    host_io;
     CublasMoeScratch cublas_moe;
-
-    // Auxiliary non-blocking stream + timing-disabled events for Graph-safe overlap of
-    // ragged per-expert multi-bucket launches (K >= 2 distinct (cb_id, rate_x2) pairs).
-    cudaStream_t  aux_stream = nullptr;
-    cudaEvent_t   ev_fork    = nullptr;
-    cudaEvent_t   ev_join    = nullptr;
 
     // Latched once a CUDA Graph captures pointers into the corresponding scratch pool.
     // Once set, any growth that would cudaFree/reallocate captured pointers fails closed (-1).
@@ -2035,6 +2330,68 @@ static uint32_t dense_dec_chunk_for_n(uint32_t N) {
     return (N > 32768u) ? 4u : DEC_DENSE_CHUNK_TOK;
 }
 
+struct DenseScratchScope {
+    UtqCudaCtx*  ctx       = nullptr;
+    cudaStream_t st        = nullptr;
+    bool         capturing = false;
+    bool         entered   = false;
+    bool         finished  = false;
+
+    int enter() {
+        DenseScratch& ds = ctx->dense;
+        if (!ds.ev_sync || ds.fence_poisoned) return -4;
+        if (capturing) {
+            if (ctx->dense_graph_captured && ds.graph_stream != st) return -1;
+            if (ds.ev_recorded) {
+                cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+                if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) return -4;
+                const cudaError_t q = cudaEventQuery(ds.ev_sync);
+                const cudaError_t r = cudaThreadExchangeStreamCaptureMode(&mode);
+                if (r != cudaSuccess) return -4;
+                if (q != cudaSuccess) return -1;
+                ds.ev_recorded = false;
+            }
+            ds.graph_stream = st;
+            ctx->dense_graph_captured = true;
+            entered = true;
+            return 0;
+        }
+        if (ctx->dense_graph_captured && st != ds.graph_stream) return -1;
+        if (ds.ev_recorded) {
+            if (cudaStreamWaitEvent(st, ds.ev_sync, 0) != cudaSuccess) return -4;
+        }
+        entered = true;
+        return 0;
+    }
+
+    int finish(int rc = 0) {
+        if (!entered || finished) return rc;
+        finished = true;
+        int out_rc = rc;
+        if (out_rc == 0 && cudaGetLastError() != cudaSuccess) out_rc = -4;
+        if (!capturing) {
+            DenseScratch& ds = ctx->dense;
+            if (!ds.ev_sync || cudaEventRecord(ds.ev_sync, st) != cudaSuccess) {
+                ds.fence_poisoned = true;
+                return -4;
+            }
+            ds.ev_recorded = true;
+        }
+        return out_rc;
+    }
+
+    ~DenseScratchScope() {
+        if (entered && !finished && !capturing) {
+            DenseScratch& ds = ctx->dense;
+            if (!ds.ev_sync || cudaEventRecord(ds.ev_sync, st) != cudaSuccess) {
+                ds.fence_poisoned = true;
+            } else {
+                ds.ev_recorded = true;
+            }
+        }
+    }
+};
+
 static int ensure_dense_scratch(UtqCudaCtx* ctx, size_t K, size_t N, bool need_i8, bool capturing = false) {
     DenseScratch& ds = ctx->dense;
     const size_t max_tok = std::max<size_t>(DEC_DENSE_CHUNK_TOK, PRE_DENSE_CHUNK_TOK);
@@ -2050,8 +2407,10 @@ static int ensure_dense_scratch(UtqCudaCtx* ctx, size_t K, size_t N, bool need_i
 
     if (grow_xrot) {
         const size_t new_K = std::max(K, ds.cap_K);
-        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_xrot), max_tok * new_K * sizeof(uint16_t))) return -2;
+        const size_t need_elems = std::max(max_tok * new_K, ds.cap_xrot_elems);
+        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_xrot), need_elems * sizeof(uint16_t))) return -2;
         ds.cap_K = new_K;
+        ds.cap_xrot_elems = need_elems;
     }
     if (grow_part) {
         if (!realloc_buf(reinterpret_cast<void**>(&ds.d_part), need_part * sizeof(float))) return -2;
@@ -2062,8 +2421,9 @@ static int ensure_dense_scratch(UtqCudaCtx* ctx, size_t K, size_t N, bool need_i
         if (cudaMemset(ds.d_dense_eid_zero, 0, size_t(DEC_DENSE_CHUNK_TOK) * sizeof(uint32_t)) != cudaSuccess) return -2;
     }
     if (grow_tiles) {
-        const size_t n_tiles = (PRE_DENSE_CHUNK_TOK + 31u) / 32u;
+        const size_t n_tiles = std::max<size_t>((PRE_DENSE_CHUNK_TOK + 31u) / 32u, ds.cap_tiles);
         if (!realloc_buf(reinterpret_cast<void**>(&ds.d_tiles), n_tiles * sizeof(UtqExpertTile))) return -2;
+        ds.cap_tiles = n_tiles;
     }
     if (grow_i8) {
         const size_t new_K = std::max(K, ds.cap_i8_K);
@@ -2295,7 +2655,7 @@ static bool run_moe_proj_cublas(
         const uint32_t n_ch = std::min(e_chunk, active_cnt - c0);
         if (!dispatch_dequant_moe_bf16(
                 st, pr, cm.d_active_eids + c0, n_ch, cm.d_w_bf16,
-                ctx->d_lut_bf16, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) {
+                ctx->d_lut_bf16)) {
             return false;
         }
         for (uint32_t j = 0u; j < n_ch; ++j) {
@@ -2323,12 +2683,19 @@ extern "C" UTQ_API uint64_t utq_cuda_moe_cublas_proj_count(const UtqCudaCtx* ctx
     return ctx->cublas_moe.cublas_proj_calls;
 }
 
+struct SliceRange {
+    uint32_t row_lo  = 0u;
+    uint32_t row_len = 0u; // 0 => full [0, N)
+    uint32_t col_lo  = 0u;
+    uint32_t col_len = 0u; // 0 => full [0, K)
+};
+
 // Per-expert ragged MoE projection loader (`utq.v1` + required feature `"per_expert_bpw"`).
 static bool upload_ragged_moe_proj_from_shard(
     const MappedShard& sh, const std::string& pfx, const std::string& su_key,
     uint32_t req_rate_x2, uint32_t req_cb_id,
     const std::string* alias_owner_pfx, const CudaProj* alias_owner_proj,
-    uint32_t tp_rank, uint32_t tp_world, int tp_slice_mode,
+    const SliceRange& sr_range,
     CudaProj& out, char* err_buf, size_t err_cap
 ) {
     if (!sh.has_per_expert_feature) {
@@ -2388,17 +2755,21 @@ static bool upload_ragged_moe_proj_from_shard(
         set_err(err_buf, err_cap, "K must be multiple of 128 and E/N/K <= INT_MAX");
         return false;
     }
-    if (tp_world > 1u && tp_slice_mode == 1) {
-        if ((N % tp_world) != 0u || ((N / tp_world) % HADAMARD_BLOCK) != 0u) {
-            set_err(err_buf, err_cap, "TP row-slice requires I % tp_world == 0 and (I / tp_world) % 128 == 0");
-            return false;
-        }
-    } else if (tp_world > 1u && tp_slice_mode == 2) {
-        if ((K % tp_world) != 0u || ((K / tp_world) % HADAMARD_BLOCK) != 0u) {
-            set_err(err_buf, err_cap, "TP col-slice requires I % tp_world == 0 and (I / tp_world) % 128 == 0");
-            return false;
-        }
+
+    const uint32_t row_lo  = sr_range.row_lo;
+    const uint32_t row_len = sr_range.row_len ? sr_range.row_len : N;
+    const uint32_t col_lo  = sr_range.col_lo;
+    const uint32_t col_len = sr_range.col_len ? sr_range.col_len : K;
+    if ((sr_range.row_len == 0u && row_lo != 0u) || (sr_range.col_len == 0u && col_lo != 0u) ||
+        (row_lo % TILE_ROWS) != 0u || row_len < TILE_ROWS || (row_len % TILE_ROWS) != 0u ||
+        uint64_t(row_lo) + uint64_t(row_len) > uint64_t(N) ||
+        (col_lo % HADAMARD_BLOCK) != 0u || col_len < HADAMARD_BLOCK || (col_len % HADAMARD_BLOCK) != 0u ||
+        uint64_t(col_lo) + uint64_t(col_len) > uint64_t(K)) {
+        set_err(err_buf, err_cap, ("Invalid tile-aligned slice range on per-expert projection " + pfx).c_str());
+        return false;
     }
+    const bool row_sliced = (row_lo != 0u || row_len != N);
+    const bool col_sliced = (col_lo != 0u || col_len != K);
 
     uint32_t parsed_orig_N = N, parsed_orig_K = K;
     if (sh.has_orig_shape_map) {
@@ -2414,6 +2785,10 @@ static bool upload_ragged_moe_proj_from_shard(
             parsed_orig_N = static_cast<uint32_t>(os->arr[1].i64);
             parsed_orig_K = static_cast<uint32_t>(os->arr[2].i64);
         }
+    }
+    if ((row_sliced && row_lo >= parsed_orig_N) || (col_sliced && col_lo >= parsed_orig_K)) {
+        set_err(err_buf, err_cap, ("Slice offset exceeds orig_shape on per-expert projection " + pfx).c_str());
+        return false;
     }
 
     const uint64_t total_words = uint64_t(tw_sh[0]);
@@ -2461,14 +2836,19 @@ static bool upload_ragged_moe_proj_from_shard(
         return false;
     }
 
-    const bool alias_reuse = (alias_owner_pfx && alias_owner_proj && alias_owner_proj->d_su && su_key == (*alias_owner_pfx + ".signs"));
-    uint32_t N_out = N, K_out = K;
+    const bool alias_reuse = (!col_sliced && alias_owner_pfx && alias_owner_proj && alias_owner_proj->d_su && su_key == (*alias_owner_pfx + ".signs"));
+    const uint32_t N_out = row_len;
+    const uint32_t K_out = col_len;
     uint64_t tw_dst_words = total_words;
-    uint64_t sr_dst_len = sr_len;
-    uint64_t su_dst_len = su_len;
+    uint64_t sr_dst_len = uint64_t(E) * N_out * 4ull;
+    const uint32_t su_w_full = K >> 5;
+    const uint32_t su_w_out  = K_out >> 5;
+    uint64_t su_dst_len = uint64_t(su_shared ? 1u : E) * su_w_out * 4ull;
     std::vector<uint64_t> h_dst_off(E);
 
-    if (tp_world == 1u || tp_slice_mode == 0) {
+    ScopedProjGuard out_guard{&out};
+    out.su_owned = !alias_reuse;
+    if (!row_sliced && !col_sliced) {
         h_dst_off = h_src_off;
         if (cudaMalloc(&out.d_words, size_t(tw_dst_words * 4ull)) != cudaSuccess ||
             cudaMalloc(&out.d_srow,  size_t(sr_dst_len)) != cudaSuccess ||
@@ -2484,73 +2864,50 @@ static bool upload_ragged_moe_proj_from_shard(
             set_err(err_buf, err_cap, "cudaMemcpy H2D failed for per-expert UTQ projection");
             return false;
         }
-    } else if (tp_slice_mode == 1) {
-        N_out = N / tp_world;
+    } else {
         const uint32_t n_rt_out = N_out / TILE_ROWS;
-        const uint32_t rt0      = tp_rank * n_rt_out;
-        const uint32_t n0       = tp_rank * N_out;
+        const uint32_t rt0      = row_lo / TILE_ROWS;
+        const uint32_t n_cb_out = K_out / TILE_COLS;
+        const uint32_t cb0      = col_lo / TILE_COLS;
+        const uint32_t su0      = col_lo >> 5;
         tw_dst_words = 0ull;
         for (uint32_t e = 0u; e < E; ++e) {
             h_dst_off[e] = tw_dst_words;
-            tw_dst_words += uint64_t(n_rt_out) * n_cb * (4ull * h_rate[e]);
+            tw_dst_words += uint64_t(n_rt_out) * n_cb_out * (4ull * h_rate[e]);
         }
-        sr_dst_len = uint64_t(E) * N_out * 4ull;
-        std::vector<uint8_t> h_tw(static_cast<size_t>(tw_dst_words * 4ull));
-        std::vector<uint8_t> h_sr(static_cast<size_t>(sr_dst_len));
-        for (uint32_t e = 0u; e < E; ++e) {
-            const uint64_t nw = 4ull * h_rate[e];
-            const uint64_t rt_words = uint64_t(n_cb) * nw;
-            const uint64_t copy_bytes = uint64_t(n_rt_out) * rt_words * 4ull;
-            memcpy(h_tw.data() + size_t(h_dst_off[e] * 4ull),
-                   payload + tw_off + size_t((h_src_off[e] + uint64_t(rt0) * rt_words) * 4ull),
-                   size_t(copy_bytes));
-            memcpy(h_sr.data() + size_t(e) * N_out * 4u,
-                   payload + sr_off + (size_t(e) * N + n0) * 4u,
-                   size_t(N_out) * 4u);
-        }
-        if (cudaMalloc(&out.d_words, size_t(tw_dst_words * 4ull)) != cudaSuccess ||
-            cudaMalloc(&out.d_srow,  size_t(sr_dst_len)) != cudaSuccess ||
-            (!alias_reuse && cudaMalloc(&out.d_su, size_t(su_dst_len)) != cudaSuccess)) {
-            free_proj(out);
-            set_err(err_buf, err_cap, "cudaMalloc failed for TP row-sliced per-expert UTQ projection");
-            return false;
-        }
-        if (cudaMemcpy(out.d_words, h_tw.data(), size_t(tw_dst_words * 4ull), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(out.d_srow,  h_sr.data(), size_t(sr_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
-            (!alias_reuse && cudaMemcpy(out.d_su, payload + su_off, size_t(su_dst_len), cudaMemcpyHostToDevice) != cudaSuccess)) {
-            free_proj(out);
-            set_err(err_buf, err_cap, "cudaMemcpy H2D failed for TP row-sliced per-expert UTQ projection");
-            return false;
-        }
-    } else if (tp_slice_mode == 2) {
-        K_out = K / tp_world;
-        const uint32_t n_cb_out  = K_out / TILE_COLS;
-        const uint32_t cb0       = tp_rank * n_cb_out;
-        const uint32_t su_w_full = K >> 5;
-        const uint32_t su_w_out  = K_out >> 5;
-        const uint32_t su0       = tp_rank * su_w_out;
-        tw_dst_words = 0ull;
-        for (uint32_t e = 0u; e < E; ++e) {
-            h_dst_off[e] = tw_dst_words;
-            tw_dst_words += uint64_t(n_rt) * n_cb_out * (4ull * h_rate[e]);
-        }
-        su_dst_len = uint64_t(su_shared ? 1u : E) * su_w_out * 4ull;
         std::vector<uint8_t> h_tw(static_cast<size_t>(tw_dst_words * 4ull));
         for (uint32_t e = 0u; e < E; ++e) {
             const uint64_t nw = 4ull * h_rate[e];
             const uint64_t src_rt_w = uint64_t(n_cb) * nw;
             const uint64_t dst_rt_w = uint64_t(n_cb_out) * nw;
-            const uint64_t cb0_w    = uint64_t(cb0) * nw;
-            for (uint32_t rt = 0u; rt < n_rt; ++rt) {
-                memcpy(h_tw.data() + size_t((h_dst_off[e] + uint64_t(rt) * dst_rt_w) * 4ull),
-                       payload + tw_off + size_t((h_src_off[e] + uint64_t(rt) * src_rt_w + cb0_w) * 4ull),
-                       size_t(dst_rt_w * 4ull));
+            if (!col_sliced) {
+                memcpy(h_tw.data() + size_t(h_dst_off[e] * 4ull),
+                       payload + tw_off + size_t((h_src_off[e] + uint64_t(rt0) * src_rt_w) * 4ull),
+                       size_t(uint64_t(n_rt_out) * src_rt_w * 4ull));
+            } else {
+                const uint64_t cb0_w = uint64_t(cb0) * nw;
+                for (uint32_t rt = 0u; rt < n_rt_out; ++rt) {
+                    memcpy(h_tw.data() + size_t((h_dst_off[e] + uint64_t(rt) * dst_rt_w) * 4ull),
+                           payload + tw_off + size_t((h_src_off[e] + uint64_t(rt0 + rt) * src_rt_w + cb0_w) * 4ull),
+                           size_t(dst_rt_w * 4ull));
+                }
             }
+        }
+        std::vector<uint8_t> h_sr;
+        const uint8_t* sr_src_ptr = payload + sr_off;
+        if (row_sliced) {
+            h_sr.resize(static_cast<size_t>(sr_dst_len));
+            for (uint32_t e = 0u; e < E; ++e) {
+                memcpy(h_sr.data() + size_t(e) * N_out * 4u,
+                       payload + sr_off + (size_t(e) * N + row_lo) * 4u,
+                       size_t(N_out) * 4u);
+            }
+            sr_src_ptr = h_sr.data();
         }
         std::vector<uint8_t> h_su;
         const uint8_t* su_src_ptr = payload + su_off + size_t(su0) * 4u;
-        if (!alias_reuse && su_shared == 0u) {
-            h_su.resize(size_t(su_dst_len));
+        if (!alias_reuse && col_sliced && su_shared == 0u) {
+            h_su.resize(static_cast<size_t>(su_dst_len));
             for (uint32_t e = 0u; e < E; ++e) {
                 memcpy(h_su.data() + size_t(e) * su_w_out * 4u,
                        payload + su_off + (size_t(e) * su_w_full + su0) * 4u,
@@ -2562,19 +2919,16 @@ static bool upload_ragged_moe_proj_from_shard(
             cudaMalloc(&out.d_srow,  size_t(sr_dst_len)) != cudaSuccess ||
             (!alias_reuse && cudaMalloc(&out.d_su, size_t(su_dst_len)) != cudaSuccess)) {
             free_proj(out);
-            set_err(err_buf, err_cap, "cudaMalloc failed for TP col-sliced per-expert UTQ projection");
+            set_err(err_buf, err_cap, "cudaMalloc failed for sliced per-expert UTQ projection");
             return false;
         }
         if (cudaMemcpy(out.d_words, h_tw.data(), size_t(tw_dst_words * 4ull), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(out.d_srow,  payload + sr_off, size_t(sr_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(out.d_srow,  sr_src_ptr,  size_t(sr_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
             (!alias_reuse && cudaMemcpy(out.d_su, su_src_ptr, size_t(su_dst_len), cudaMemcpyHostToDevice) != cudaSuccess)) {
             free_proj(out);
-            set_err(err_buf, err_cap, "cudaMemcpy H2D failed for TP col-sliced per-expert UTQ projection");
+            set_err(err_buf, err_cap, "cudaMemcpy H2D failed for sliced per-expert UTQ projection");
             return false;
         }
-    } else {
-        set_err(err_buf, err_cap, "Invalid tp_slice_mode");
-        return false;
     }
 
     if (cudaMalloc(&out.d_e_rate_cb,  size_t(E)) != cudaSuccess ||
@@ -2614,31 +2968,30 @@ static bool upload_ragged_moe_proj_from_shard(
 
     out.bytes = size_t(tw_dst_words * 4ull + sr_dst_len + (alias_reuse ? 0ull : su_dst_len) + E + uint64_t(E) * sizeof(uint64_t));
     out.E = E; out.N = N_out; out.K = K_out;
-    out.orig_N = (tp_world == 1u) ? parsed_orig_N : N_out;
-    out.orig_K = (tp_world == 1u) ? parsed_orig_K : K_out;
+    out.orig_N = row_sliced ? std::min(N_out, parsed_orig_N - row_lo) : parsed_orig_N;
+    out.orig_K = col_sliced ? std::min(K_out, parsed_orig_K - col_lo) : parsed_orig_K;
+    out.full_N = N; out.full_K = K;
+    out.full_orig_N = parsed_orig_N; out.full_orig_K = parsed_orig_K;
     out.su_shared = su_shared;
     out.rate_x2 = 0u;
     out.cb_id = 0xFFFFFFFFu;
     out.pair_mask = pair_mask;
     out.h_e_rate_cb = std::move(h_rate_cb);
+    out_guard.release();
     return true;
 }
 
-// `tp_slice_mode`: 0 = full projection, 1 = row-slice output N (gate/up), 2 = col-slice input K (down).
+// Tile-aligned projection loader supporting full or sliced `[row_lo, row_lo+row_len) x [col_lo, col_lo+col_len)`.
 static bool upload_proj_from_shard(
     const MappedShard& sh, const std::string& pfx, bool expect_moe,
     uint32_t req_rate_x2, uint32_t req_cb_id,
     const std::string* alias_owner_pfx, const CudaProj* alias_owner_proj,
-    uint32_t tp_rank, uint32_t tp_world, int tp_slice_mode,
+    const SliceRange& sr_range,
     CudaProj& out, char* err_buf, size_t err_cap,
     const std::vector<SuPoolEntry>* su_pool = nullptr,
     std::vector<uint8_t>* out_su_bytes = nullptr,
     uint64_t* out_su_hash = nullptr
 ) {
-    if (tp_world == 0u || tp_rank >= tp_world) {
-        set_err(err_buf, err_cap, "Invalid tp_rank/tp_world");
-        return false;
-    }
     // Resolve same-shard signs or signs_alias_json (strictly fail-closed per SPEC §2.1)
     std::string su_key = pfx + ".signs";
     const bool has_direct_su = (sh.root.get(su_key) != nullptr);
@@ -2671,7 +3024,7 @@ static bool upload_proj_from_shard(
         return upload_ragged_moe_proj_from_shard(
             sh, pfx, su_key, req_rate_x2, req_cb_id,
             alias_owner_pfx, alias_owner_proj,
-            tp_rank, tp_world, tp_slice_mode, out, err_buf, err_cap);
+            sr_range, out, err_buf, err_cap);
     }
     std::vector<uint32_t> tw_sh, sr_sh, su_sh;
     uint64_t tw_off = 0, tw_len = 0, sr_off = 0, sr_len = 0, su_off = 0, su_len = 0;
@@ -2704,20 +3057,24 @@ static bool upload_proj_from_shard(
         set_err(err_buf, err_cap, "K must be multiple of 128");
         return false;
     }
-    if (tp_world > 1u && tp_slice_mode == 1) {
-        if ((N % (HADAMARD_BLOCK * tp_world)) != 0u) {
-            set_err(err_buf, err_cap, "TP row-slice requires I % (128 * tp_world) == 0");
-            return false;
-        }
-    } else if (tp_world > 1u && tp_slice_mode == 2) {
-        if ((K % (HADAMARD_BLOCK * tp_world)) != 0u) {
-            set_err(err_buf, err_cap, "TP col-slice requires I % (128 * tp_world) == 0");
-            return false;
-        }
+    const uint32_t row_lo  = sr_range.row_lo;
+    const uint32_t row_len = sr_range.row_len ? sr_range.row_len : N;
+    const uint32_t col_lo  = sr_range.col_lo;
+    const uint32_t col_len = sr_range.col_len ? sr_range.col_len : K;
+    if ((sr_range.row_len == 0u && row_lo != 0u) || (sr_range.col_len == 0u && col_lo != 0u) ||
+        (row_lo % TILE_ROWS) != 0u || row_len < TILE_ROWS || (row_len % TILE_ROWS) != 0u ||
+        uint64_t(row_lo) + uint64_t(row_len) > uint64_t(N) ||
+        (col_lo % HADAMARD_BLOCK) != 0u || col_len < HADAMARD_BLOCK || (col_len % HADAMARD_BLOCK) != 0u ||
+        uint64_t(col_lo) + uint64_t(col_len) > uint64_t(K)) {
+        set_err(err_buf, err_cap, ("Invalid tile-aligned slice range for " + pfx).c_str());
+        return false;
     }
+    const bool row_sliced = (row_lo != 0u || row_len != N);
+    const bool col_sliced = (col_lo != 0u || col_len != K);
+
     const uint32_t inf_rate = nwords / 4u;
-    if (inf_rate < 3u || inf_rate > 12u) {
-        set_err(err_buf, err_cap, "Unsupported rate_x2 (must be 3..12)");
+    if (inf_rate < 2u || inf_rate > 12u) {
+        set_err(err_buf, err_cap, "Unsupported rate_x2 (must be 2..12)");
         return false;
     }
     if (req_rate_x2 != 0u && req_rate_x2 != inf_rate) {
@@ -2809,6 +3166,10 @@ static bool upload_proj_from_shard(
             }
         }
     }
+    if ((row_sliced && row_lo >= parsed_orig_N) || (col_sliced && col_lo >= parsed_orig_K)) {
+        set_err(err_buf, err_cap, ("Slice offset exceeds orig_shape for " + pfx).c_str());
+        return false;
+    }
 
     // Validate s_row_eff & s_u shapes + byte lengths
     uint32_t su_shared = 1u;
@@ -2855,28 +3216,48 @@ static bool upload_proj_from_shard(
     }
 
     const uint8_t* payload = static_cast<const uint8_t*>(sh.map) + sh.data_start;
+    const uint32_t N_out = row_len;
+    const uint32_t K_out = col_len;
+    const uint32_t n_rt_out = N_out / TILE_ROWS;
+    const uint32_t rt0      = row_lo / TILE_ROWS;
+    const uint32_t n_cb_out = K_out / TILE_COLS;
+    const uint32_t cb0      = col_lo / TILE_COLS;
+    const uint32_t su_w_full = K >> 5;
+    const uint32_t su_w_out  = K_out >> 5;
+    const uint32_t su0       = col_lo >> 5;
+
+    uint64_t tw_dst_len = 0ull, sr_dst_len = 0ull, su_dst_len = 0ull;
+    if (!checked_mul_u64(uint64_t(E), uint64_t(n_rt_out), &tmp_u64) ||
+        !checked_mul_u64(tmp_u64, uint64_t(n_cb_out), &tmp_u64) ||
+        !checked_mul_u64(tmp_u64, uint64_t(nwords), &tmp_u64) ||
+        !checked_mul_u64(tmp_u64, 4ull, &tw_dst_len) ||
+        !checked_mul_u64(uint64_t(E), uint64_t(N_out), &tmp_u64) ||
+        !checked_mul_u64(tmp_u64, 4ull, &sr_dst_len) ||
+        !checked_mul_u64(uint64_t(su_shared ? 1u : E), uint64_t(su_w_out), &tmp_u64) ||
+        !checked_mul_u64(tmp_u64, 4ull, &su_dst_len)) {
+        set_err(err_buf, err_cap, "Sliced tensor byte size overflow");
+        return false;
+    }
+
+    const uint8_t* su_dense_ptr = payload + su_off + size_t(su0) * 4u;
     uint32_t* pooled_su = nullptr;
     uint64_t su_h = 0xCBF29CE484222325ull;
-    if (!expect_moe && su_pool && (tp_world == 1u || tp_slice_mode == 0)) {
-        su_h = fnv1a_update(su_h, payload + su_off, size_t(su_len));
+    if (!expect_moe && su_pool) {
+        su_h = fnv1a_update(su_h, su_dense_ptr, size_t(su_dst_len));
         for (const auto& ent : *su_pool) {
-            if (ent.hash == su_h && ent.bytes.size() == size_t(su_len) &&
-                memcmp(ent.bytes.data(), payload + su_off, size_t(su_len)) == 0) {
+            if (ent.hash == su_h && ent.bytes.size() == size_t(su_dst_len) &&
+                memcmp(ent.bytes.data(), su_dense_ptr, size_t(su_dst_len)) == 0) {
                 pooled_su = ent.d_su;
                 break;
             }
         }
     }
-    const bool alias_reuse = (alias_owner_pfx && alias_owner_proj && alias_owner_proj->d_su && su_key == (*alias_owner_pfx + ".signs"));
+    const bool alias_reuse = (!col_sliced && alias_owner_pfx && alias_owner_proj && alias_owner_proj->d_su && su_key == (*alias_owner_pfx + ".signs"));
     const bool reuse_su = alias_reuse || (pooled_su != nullptr);
 
-    uint32_t N_out = N;
-    uint32_t K_out = K;
-    uint64_t tw_dst_len = tw_len;
-    uint64_t sr_dst_len = sr_len;
-    uint64_t su_dst_len = su_len;
-
-    if (tp_world == 1u || tp_slice_mode == 0) {
+    ScopedProjGuard out_guard{&out};
+    out.su_owned = !reuse_su;
+    if (!row_sliced && !col_sliced) {
         if (cudaMalloc(&out.d_words, size_t(tw_dst_len)) != cudaSuccess ||
             cudaMalloc(&out.d_srow,  size_t(sr_dst_len)) != cudaSuccess ||
             (!reuse_su && cudaMalloc(&out.d_su, size_t(su_dst_len)) != cudaSuccess)) {
@@ -2891,93 +3272,56 @@ static bool upload_proj_from_shard(
             set_err(err_buf, err_cap, "cudaMemcpy H2D failed for UTQ projection");
             return false;
         }
-    } else if (tp_slice_mode == 1) {
-        // Gate/Up (w1/w3): slice output row-tiles [rt0..rt1) and s_row [n0..n1), replicate s_u
-        N_out = N / tp_world;
-        const uint32_t n_rt_out = N_out / TILE_ROWS;
-        const uint32_t rt0      = tp_rank * n_rt_out;
-        const uint32_t n0       = tp_rank * N_out;
-        uint64_t tw_src_exp_u64 = 0ull, tw_dst_exp_u64 = 0ull, tw_rt0_u64 = 0ull;
-        uint64_t sr_src_exp_u64 = 0ull, sr_dst_exp_u64 = 0ull, sr_n0_u64 = 0ull;
-        if (!checked_mul_u64(uint64_t(n_cb), uint64_t(nwords), &tmp_u64) ||
-            !checked_mul_u64(tmp_u64, 4ull, &tmp_u64) ||
-            !checked_mul_u64(uint64_t(n_rt), tmp_u64, &tw_src_exp_u64) ||
-            !checked_mul_u64(uint64_t(n_rt_out), tmp_u64, &tw_dst_exp_u64) ||
-            !checked_mul_u64(uint64_t(rt0), tmp_u64, &tw_rt0_u64) ||
-            !checked_mul_u64(uint64_t(E), tw_dst_exp_u64, &tw_dst_len) ||
-            !checked_mul_u64(uint64_t(N), 4ull, &sr_src_exp_u64) ||
-            !checked_mul_u64(uint64_t(N_out), 4ull, &sr_dst_exp_u64) ||
-            !checked_mul_u64(uint64_t(n0), 4ull, &sr_n0_u64) ||
-            !checked_mul_u64(uint64_t(E), sr_dst_exp_u64, &sr_dst_len)) {
-            set_err(err_buf, err_cap, "TP row-slice byte size overflow");
-            return false;
+    } else {
+        const size_t tw_src_rt_bytes  = size_t(n_cb) * size_t(nwords) * 4u;
+        const size_t tw_dst_rt_bytes  = size_t(n_cb_out) * size_t(nwords) * 4u;
+        const size_t tw_cb0_bytes     = size_t(cb0) * size_t(nwords) * 4u;
+        const size_t tw_src_exp_bytes = size_t(n_rt) * tw_src_rt_bytes;
+        const size_t tw_dst_exp_bytes = size_t(n_rt_out) * tw_dst_rt_bytes;
+
+        const uint8_t* tw_src_ptr = nullptr;
+        std::vector<uint8_t> h_tw;
+        if (!col_sliced && E == 1u) {
+            // Contiguous row-slice of a 2D dense projection: zero host copy!
+            tw_src_ptr = payload + tw_off + size_t(rt0) * tw_src_rt_bytes;
+        } else {
+            h_tw.resize(static_cast<size_t>(tw_dst_len));
+            for (uint32_t e = 0u; e < E; ++e) {
+                if (!col_sliced) {
+                    memcpy(h_tw.data() + size_t(e) * tw_dst_exp_bytes,
+                           payload + tw_off + size_t(e) * tw_src_exp_bytes + size_t(rt0) * tw_src_rt_bytes,
+                           tw_dst_exp_bytes);
+                } else {
+                    for (uint32_t rt = 0u; rt < n_rt_out; ++rt) {
+                        memcpy(h_tw.data() + size_t(e) * tw_dst_exp_bytes + size_t(rt) * tw_dst_rt_bytes,
+                               payload + tw_off + size_t(e) * tw_src_exp_bytes + size_t(rt0 + rt) * tw_src_rt_bytes + tw_cb0_bytes,
+                               tw_dst_rt_bytes);
+                    }
+                }
+            }
+            tw_src_ptr = h_tw.data();
         }
 
-        std::vector<uint8_t> h_tw(static_cast<size_t>(tw_dst_len));
-        std::vector<uint8_t> h_sr(static_cast<size_t>(sr_dst_len));
-        const size_t tw_src_exp_stride = static_cast<size_t>(tw_src_exp_u64);
-        const size_t tw_dst_exp_bytes  = static_cast<size_t>(tw_dst_exp_u64);
-        const size_t tw_rt0_bytes      = static_cast<size_t>(tw_rt0_u64);
-        const size_t sr_src_exp_stride = static_cast<size_t>(sr_src_exp_u64);
-        const size_t sr_dst_exp_bytes  = static_cast<size_t>(sr_dst_exp_u64);
-        const size_t sr_n0_bytes       = static_cast<size_t>(sr_n0_u64);
-        for (uint32_t e = 0u; e < E; ++e) {
-            memcpy(h_tw.data() + size_t(e) * tw_dst_exp_bytes,
-                   payload + tw_off + size_t(e) * tw_src_exp_stride + tw_rt0_bytes,
-                   tw_dst_exp_bytes);
-            memcpy(h_sr.data() + size_t(e) * sr_dst_exp_bytes,
-                   payload + sr_off + size_t(e) * sr_src_exp_stride + sr_n0_bytes,
-                   sr_dst_exp_bytes);
-        }
-        if (cudaMalloc(&out.d_words, size_t(tw_dst_len)) != cudaSuccess ||
-            cudaMalloc(&out.d_srow,  size_t(sr_dst_len)) != cudaSuccess ||
-            (!reuse_su && cudaMalloc(&out.d_su, size_t(su_dst_len)) != cudaSuccess)) {
-            free_proj(out);
-            set_err(err_buf, err_cap, "cudaMalloc failed for TP row-sliced UTQ projection");
-            return false;
-        }
-        if (cudaMemcpy(out.d_words, h_tw.data(), size_t(tw_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(out.d_srow,  h_sr.data(), size_t(sr_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
-            (!reuse_su && cudaMemcpy(out.d_su, payload + su_off, size_t(su_dst_len), cudaMemcpyHostToDevice) != cudaSuccess)) {
-            free_proj(out);
-            set_err(err_buf, err_cap, "cudaMemcpy H2D failed for TP row-sliced UTQ projection");
-            return false;
-        }
-    } else if (tp_slice_mode == 2) {
-        // Down (w2): slice input col-tiles [cb0..cb1) per (e, rt) and s_u [su0..su1), replicate s_row
-        K_out = K / tp_world;
-        const uint32_t n_cb_out    = K_out / TILE_COLS;
-        const uint32_t cb0         = tp_rank * n_cb_out;
-        const uint32_t su_w_full   = K >> 5;
-        const uint32_t su_w_out    = K_out >> 5;
-        const uint32_t su0         = tp_rank * su_w_out;
-        uint64_t total_rt_u64 = 0ull, tw_src_rt_u64 = 0ull, tw_dst_rt_u64 = 0ull, tw_cb0_u64 = 0ull;
-        if (!checked_mul_u64(uint64_t(E), uint64_t(n_rt), &total_rt_u64) ||
-            !checked_mul_u64(uint64_t(nwords), 4ull, &tmp_u64) ||
-            !checked_mul_u64(uint64_t(n_cb), tmp_u64, &tw_src_rt_u64) ||
-            !checked_mul_u64(uint64_t(n_cb_out), tmp_u64, &tw_dst_rt_u64) ||
-            !checked_mul_u64(uint64_t(cb0), tmp_u64, &tw_cb0_u64) ||
-            !checked_mul_u64(total_rt_u64, tw_dst_rt_u64, &tw_dst_len) ||
-            !checked_mul_u64(uint64_t(su_shared ? 1u : E), uint64_t(su_w_out), &tmp_u64) ||
-            !checked_mul_u64(tmp_u64, 4ull, &su_dst_len)) {
-            set_err(err_buf, err_cap, "TP col-slice byte size overflow");
-            return false;
+        const uint8_t* sr_src_ptr = payload + sr_off;
+        std::vector<uint8_t> h_sr;
+        if (row_sliced) {
+            if (E == 1u) {
+                sr_src_ptr = payload + sr_off + size_t(row_lo) * 4u;
+            } else {
+                h_sr.resize(static_cast<size_t>(sr_dst_len));
+                for (uint32_t e = 0u; e < E; ++e) {
+                    memcpy(h_sr.data() + size_t(e) * N_out * 4u,
+                           payload + sr_off + (size_t(e) * N + row_lo) * 4u,
+                           size_t(N_out) * 4u);
+                }
+                sr_src_ptr = h_sr.data();
+            }
         }
 
-        std::vector<uint8_t> h_tw(static_cast<size_t>(tw_dst_len));
-        const size_t total_rt        = static_cast<size_t>(total_rt_u64);
-        const size_t tw_src_rt_bytes = static_cast<size_t>(tw_src_rt_u64);
-        const size_t tw_dst_rt_bytes = static_cast<size_t>(tw_dst_rt_u64);
-        const size_t tw_cb0_bytes    = static_cast<size_t>(tw_cb0_u64);
-        for (size_t rt_i = 0u; rt_i < total_rt; ++rt_i) {
-            memcpy(h_tw.data() + rt_i * tw_dst_rt_bytes,
-                   payload + tw_off + rt_i * tw_src_rt_bytes + tw_cb0_bytes,
-                   tw_dst_rt_bytes);
-        }
+        const uint8_t* su_src_ptr = su_dense_ptr;
         std::vector<uint8_t> h_su;
-        const uint8_t* su_src_ptr = payload + su_off + size_t(su0) * 4u;
-        if (!reuse_su && su_shared == 0u) {
-            h_su.resize(size_t(su_dst_len));
+        if (!reuse_su && col_sliced && su_shared == 0u) {
+            h_su.resize(static_cast<size_t>(su_dst_len));
             for (uint32_t e = 0u; e < E; ++e) {
                 memcpy(h_su.data() + size_t(e) * su_w_out * 4u,
                        payload + su_off + (size_t(e) * su_w_full + su0) * 4u,
@@ -2985,27 +3329,25 @@ static bool upload_proj_from_shard(
             }
             su_src_ptr = h_su.data();
         }
+
         if (cudaMalloc(&out.d_words, size_t(tw_dst_len)) != cudaSuccess ||
             cudaMalloc(&out.d_srow,  size_t(sr_dst_len)) != cudaSuccess ||
             (!reuse_su && cudaMalloc(&out.d_su, size_t(su_dst_len)) != cudaSuccess)) {
             free_proj(out);
-            set_err(err_buf, err_cap, "cudaMalloc failed for TP col-sliced UTQ projection");
+            set_err(err_buf, err_cap, "cudaMalloc failed for sliced UTQ projection");
             return false;
         }
-        if (cudaMemcpy(out.d_words, h_tw.data(), size_t(tw_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(out.d_srow,  payload + sr_off, size_t(sr_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
+        if (cudaMemcpy(out.d_words, tw_src_ptr, size_t(tw_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(out.d_srow,  sr_src_ptr, size_t(sr_dst_len), cudaMemcpyHostToDevice) != cudaSuccess ||
             (!reuse_su && cudaMemcpy(out.d_su, su_src_ptr, size_t(su_dst_len), cudaMemcpyHostToDevice) != cudaSuccess)) {
             free_proj(out);
-            set_err(err_buf, err_cap, "cudaMemcpy H2D failed for TP col-sliced UTQ projection");
+            set_err(err_buf, err_cap, "cudaMemcpy H2D failed for sliced UTQ projection");
             return false;
         }
-    } else {
-        set_err(err_buf, err_cap, "Invalid tp_slice_mode");
-        return false;
     }
 
     uint64_t n_grp_tot = 0ull;
-    if (!checked_mul_u64(uint64_t(E), uint64_t(N_out / TILE_ROWS), &tmp_u64) ||
+    if (!checked_mul_u64(uint64_t(E), uint64_t(n_rt_out), &tmp_u64) ||
         !checked_mul_u64(tmp_u64, uint64_t(K_out >> 6), &n_grp_tot)) {
         free_proj(out);
         set_err(err_buf, err_cap, "Transcode group count overflow for UTQ projection");
@@ -3025,25 +3367,32 @@ static bool upload_proj_from_shard(
         out.su_owned = false;
     } else {
         out.su_owned = true;
-        if (out_su_bytes && !expect_moe && (tp_world == 1u || tp_slice_mode == 0)) {
-            out_su_bytes->assign(payload + su_off, payload + su_off + size_t(su_dst_len));
+        if (out_su_bytes && !expect_moe) {
+            out_su_bytes->assign(su_dense_ptr, su_dense_ptr + size_t(su_dst_len));
             if (out_su_hash) *out_su_hash = su_h;
         }
     }
 
     out.bytes = size_t(tw_dst_len + sr_dst_len + (reuse_su ? 0ull : su_dst_len));
     out.E = E; out.N = N_out; out.K = K_out;
-    out.orig_N = (tp_world == 1u) ? parsed_orig_N : N_out;
-    out.orig_K = (tp_world == 1u) ? parsed_orig_K : K_out;
+    out.orig_N = row_sliced ? std::min(N_out, parsed_orig_N - row_lo) : parsed_orig_N;
+    out.orig_K = col_sliced ? std::min(K_out, parsed_orig_K - col_lo) : parsed_orig_K;
+    out.full_N = N; out.full_K = K;
+    out.full_orig_N = parsed_orig_N; out.full_orig_K = parsed_orig_K;
     out.su_shared = su_shared;
     out.rate_x2 = inf_rate;
     out.cb_id = cb_id;
+    out_guard.release();
     return true;
 }
 
 // ============================================================================
 // Public C ABI Implementation
 // ============================================================================
+extern "C" uint32_t utq_cuda_abi_version(void) {
+    return UTQ_CUDA_ABI_VERSION;
+}
+
 extern "C" UtqCudaCtx* utq_cuda_init(int device_id, char* err_buf, size_t err_cap) {
     CudaDeviceGuard dg(device_id);
     if (!dg.ok) {
@@ -3094,7 +3443,25 @@ extern "C" UtqCudaCtx* utq_cuda_init(int device_id, char* err_buf, size_t err_ca
     auto* ctx = new UtqCudaCtx();
     ctx->device_id = device_id;
     ctx->sm_count = std::max(1, prop.multiProcessorCount);
+    ctx->sm_arch = prop.major * 10 + prop.minor;
     ctx->dev_name = prop.name;
+    // Probe whether the selected PTX/CUBIN image was compiled with __CUDA_ARCH__ >= 890 (e4m3 mma.m16n8k32).
+    if (ctx->sm_arch >= 89) {
+        int* d_probe = nullptr;
+        if (cudaMalloc(&d_probe, sizeof(int)) == cudaSuccess) {
+            int h_probe = 0;
+            utq_fp8_probe_arch_kernel<<<1, 1>>>(d_probe);
+            if (cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(&h_probe, d_probe, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                ctx->fp8_mma_compiled = (h_probe == 1);
+            } else {
+                (void)cudaGetLastError();
+            }
+            cudaFree(d_probe);
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
     if (const char* env_sk = getenv("UTQ_CUDA_DECODE_SPLIT_K")) {
         char* endp = nullptr;
         long v = strtol(env_sk, &endp, 10);
@@ -3106,25 +3473,27 @@ extern "C" UtqCudaCtx* utq_cuda_init(int device_id, char* err_buf, size_t err_ca
     int8_t h_li8[1024];
     uint16_t h_lf16[1024];
     uint16_t h_lbf16[1024];
+    uint8_t h_le4m3[1024];
     for (uint32_t cid = 0; cid <= 2u; ++cid) {
         build_signed_luts(cid, h_li8, h_lf16, h_lbf16);
         const uint32_t full = codebook_full_size(cid);
+        utq_build_lut_e4m3_from_i8(h_le4m3, h_li8, full);
         if (cudaMalloc(&ctx->d_lut_i8[cid], full) != cudaSuccess ||
             cudaMalloc(&ctx->d_lut_f16[cid], full * 2u) != cudaSuccess ||
             cudaMalloc(&ctx->d_lut_bf16[cid], full * 2u) != cudaSuccess ||
+            cudaMalloc(&ctx->d_lut_e4m3[cid], full) != cudaSuccess ||
             cudaMemcpy(ctx->d_lut_i8[cid], h_li8, full, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(ctx->d_lut_f16[cid], h_lf16, full * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(ctx->d_lut_bf16[cid], h_lbf16, full * 2u, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaMemcpy(ctx->d_lut_bf16[cid], h_lbf16, full * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ctx->d_lut_e4m3[cid], h_le4m3, full, cudaMemcpyHostToDevice) != cudaSuccess) {
             utq_cuda_destroy(ctx);
             set_err(err_buf, err_cap, "Failed allocating UTQ LUTs in VRAM");
             return nullptr;
         }
     }
-    if (cudaStreamCreateWithFlags(&ctx->aux_stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ctx->ev_fork, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ctx->ev_join, cudaEventDisableTiming) != cudaSuccess) {
+    if (cudaEventCreateWithFlags(&ctx->dense.ev_sync, cudaEventDisableTiming) != cudaSuccess) {
         utq_cuda_destroy(ctx);
-        set_err(err_buf, err_cap, "Failed creating UTQ auxiliary overlap stream/events");
+        set_err(err_buf, err_cap, "Failed creating UTQ dense sync event");
         return nullptr;
     }
     return ctx;
@@ -3133,9 +3502,6 @@ extern "C" UtqCudaCtx* utq_cuda_init(int device_id, char* err_buf, size_t err_ca
 extern "C" void utq_cuda_destroy(UtqCudaCtx* ctx) {
     if (!ctx) return;
     CudaDeviceGuard dg(ctx->device_id);
-    if (ctx->ev_fork)    { cudaEventDestroy(ctx->ev_fork);    ctx->ev_fork    = nullptr; }
-    if (ctx->ev_join)    { cudaEventDestroy(ctx->ev_join);    ctx->ev_join    = nullptr; }
-    if (ctx->aux_stream) { cudaStreamDestroy(ctx->aux_stream); ctx->aux_stream = nullptr; }
     for (auto& kv : ctx->moe_layers) free_moe_layer(kv.second);
     for (auto& dp : ctx->dense_projs) free_proj(dp);
     for (auto& sp : ctx->su_pool) {
@@ -3145,6 +3511,7 @@ extern "C" void utq_cuda_destroy(UtqCudaCtx* ctx) {
         if (ctx->d_lut_f16[i])  cudaFree(ctx->d_lut_f16[i]);
         if (ctx->d_lut_bf16[i]) cudaFree(ctx->d_lut_bf16[i]);
         if (ctx->d_lut_i8[i])   cudaFree(ctx->d_lut_i8[i]);
+        if (ctx->d_lut_e4m3[i]) cudaFree(ctx->d_lut_e4m3[i]);
     }
     auto cf = [](void* p) { if (p) cudaFree(p); };
     cf(ctx->dec.d_x_slots); cf(ctx->dec.d_xrot); cf(ctx->dec.d_part);
@@ -3156,6 +3523,19 @@ extern "C" void utq_cuda_destroy(UtqCudaCtx* ctx) {
     cf(ctx->pre.d_src_tok); cf(ctx->pre.d_eid); cf(ctx->pre.d_smap); cf(ctx->pre.d_tiles);
     cf(ctx->pre.d_counts); cf(ctx->pre.d_offsets); cf(ctx->pre.d_tile_offsets); cf(ctx->pre.d_write_pos);
     cf(ctx->dense.d_xrot); cf(ctx->dense.d_part); cf(ctx->dense.d_dense_eid_zero); cf(ctx->dense.d_tiles);
+    cf(ctx->dense.d_y_tmp); cf(ctx->dense.d_xe4m3); cf(ctx->dense.d_xsc); cf(ctx->dense.d_w_bf16);
+    if (ctx->dense.cublas_handle && UtqCublasApi::get().destroy) {
+        UtqCublasApi::get().destroy(ctx->dense.cublas_handle);
+        ctx->dense.cublas_handle = nullptr;
+    }
+    if (ctx->dense.cublaslt_handle && UtqCublasLtApi::get().destroy) {
+        UtqCublasLtApi::get().destroy(ctx->dense.cublaslt_handle);
+        ctx->dense.cublaslt_handle = nullptr;
+    }
+    if (ctx->dense.ev_sync) {
+        cudaEventDestroy(ctx->dense.ev_sync);
+        ctx->dense.ev_sync = nullptr;
+    }
     cf(ctx->dense.d_x_slots); cf(ctx->dense.d_qi8); cf(ctx->dense.d_sblk);
     cf(ctx->host_io.d_x_in); cf(ctx->host_io.d_y_out); cf(ctx->host_io.d_eid); cf(ctx->host_io.d_wt);
     if (ctx->cublas_moe.handle) {
@@ -3214,6 +3594,25 @@ extern "C" int utq_cuda_layer_dims(
     return 0;
 }
 
+extern "C" int utq_cuda_layer_dims_ex(
+    const UtqCudaCtx* ctx, uint32_t layer_idx,
+    uint32_t* out_experts, uint32_t* out_hidden, uint32_t* out_inter,
+    uint32_t* out_orig_hidden, uint32_t* out_orig_inter, uint32_t* out_full_inter
+) {
+    if (!ctx) return -1;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    auto it = ctx->moe_layers.find(layer_idx);
+    if (it == ctx->moe_layers.end() || !it->second.loaded) return -2;
+    const LoadedCudaMoeLayer& lay = it->second;
+    if (out_experts)     *out_experts     = lay.gate.E;
+    if (out_hidden)      *out_hidden      = lay.gate.K;
+    if (out_inter)       *out_inter       = lay.gate.N;
+    if (out_orig_hidden) *out_orig_hidden = lay.gate.orig_K;
+    if (out_orig_inter)  *out_orig_inter  = lay.gate.orig_N;
+    if (out_full_inter)  *out_full_inter  = lay.full_I;
+    return 0;
+}
+
 extern "C" int utq_cuda_layer_can_fuse_gu(const UtqCudaCtx* ctx, uint32_t layer_idx) {
     if (!ctx) return -1;
     std::lock_guard<std::mutex> lk(ctx->mu);
@@ -3234,13 +3633,18 @@ extern "C" int utq_cuda_layer_is_per_expert(const UtqCudaCtx* ctx, uint32_t laye
     return pe ? 1 : 0;
 }
 
-extern "C" int utq_cuda_load_moe_shard_tp(
+static int load_moe_shard_impl(
     UtqCudaCtx* ctx, uint32_t layer_idx, const char* shard_path,
-    uint32_t tp_rank, uint32_t tp_world,
+    bool use_tp, uint32_t tp_rank, uint32_t tp_world,
+    uint32_t req_i_lo, uint32_t req_i_len,
     uint32_t req_rate_x2, uint32_t req_cb_id, char* err_buf, size_t err_cap
 ) {
-    if (!ctx || !shard_path || tp_world == 0u || tp_rank >= tp_world) {
+    if (!ctx || !shard_path || (use_tp && (tp_world == 0u || tp_rank >= tp_world))) {
         set_err(err_buf, err_cap, "Invalid args");
+        return -1;
+    }
+    if (!use_tp && req_i_len == 0u && req_i_lo != 0u) {
+        set_err(err_buf, err_cap, "Invalid slice args: i_lo must be 0 when i_len == 0");
         return -1;
     }
     std::lock_guard<std::mutex> lk(ctx->mu);
@@ -3259,7 +3663,8 @@ extern "C" int utq_cuda_load_moe_shard_tp(
         MappedShard sh;
         if (!sh.open_and_validate(shard_path, err_buf, err_cap)) return -2;
 
-        if (tp_world == 1u && ctx->limit_bytes > 0u && (ctx->vram_bytes + sh.payload_len) > ctx->limit_bytes) {
+        const bool full_shard = use_tp ? (tp_world == 1u) : (req_i_lo == 0u && req_i_len == 0u);
+        if (full_shard && ctx->limit_bytes > 0u && (ctx->vram_bytes + sh.payload_len) > ctx->limit_bytes) {
             set_err(err_buf, err_cap, "VRAM limit exceeded");
             return -6;
         }
@@ -3302,9 +3707,44 @@ extern "C" int utq_cuda_load_moe_shard_tp(
             return -5;
         }
 
-        if (!upload_proj_from_shard(sh, hit->g, true, req_rate_x2, req_cb_id, nullptr, nullptr, tp_rank, tp_world, 1, lay.gate, err_buf, err_cap) ||
-            !upload_proj_from_shard(sh, hit->u, true, req_rate_x2, req_cb_id, &hit->g, &lay.gate, tp_rank, tp_world, 1, lay.up, err_buf, err_cap) ||
-            !upload_proj_from_shard(sh, hit->d, true, req_rate_x2, req_cb_id, nullptr, nullptr, tp_rank, tp_world, 2, lay.down, err_buf, err_cap)) {
+        // Resolve exact intermediate slice [i_lo, i_lo + i_len) on 128-wide FWHT boundaries
+        uint32_t i_lo = req_i_lo;
+        uint32_t i_len = req_i_len;
+        uint32_t full_I = 0u;
+        {
+            std::vector<uint32_t> g_sr_sh;
+            uint64_t g_sr_off = 0, g_sr_len = 0;
+            if (!sh.get_tensor_slice(hit->g + ".scales", "F32", g_sr_sh, g_sr_off, g_sr_len) || g_sr_sh.size() != 2) {
+                set_err(err_buf, err_cap, "Missing or invalid MoE gate scales tensor");
+                return -5;
+            }
+            full_I = g_sr_sh[1];
+            if (use_tp) {
+                if (tp_world > 1u) {
+                    if ((full_I % (HADAMARD_BLOCK * tp_world)) != 0u) {
+                        set_err(err_buf, err_cap, "TP MoE slice requires I % (128 * tp_world) == 0");
+                        return -5;
+                    }
+                    i_len = full_I / tp_world;
+                    i_lo  = tp_rank * i_len;
+                } else {
+                    i_lo  = 0u;
+                    i_len = 0u;
+                }
+            } else if (i_len != 0u) {
+                if ((i_lo % HADAMARD_BLOCK) != 0u || i_len < HADAMARD_BLOCK || (i_len % HADAMARD_BLOCK) != 0u ||
+                    uint64_t(i_lo) + uint64_t(i_len) > uint64_t(full_I)) {
+                    set_err(err_buf, err_cap, "MoE slice requires 128-aligned [i_lo, i_lo + i_len) <= I");
+                    return -5;
+                }
+            }
+        }
+
+        const SliceRange gu_slice{i_lo, i_len, 0u, 0u};
+        const SliceRange dn_slice{0u, 0u, i_lo, i_len};
+        if (!upload_proj_from_shard(sh, hit->g, true, req_rate_x2, req_cb_id, nullptr, nullptr, gu_slice, lay.gate, err_buf, err_cap) ||
+            !upload_proj_from_shard(sh, hit->u, true, req_rate_x2, req_cb_id, &hit->g, &lay.gate, gu_slice, lay.up, err_buf, err_cap) ||
+            !upload_proj_from_shard(sh, hit->d, true, req_rate_x2, req_cb_id, nullptr, nullptr, dn_slice, lay.down, err_buf, err_cap)) {
             free_moe_layer(lay);
             return -5;
         }
@@ -3312,13 +3752,18 @@ extern "C" int utq_cuda_load_moe_shard_tp(
             lay.gate.K != lay.up.K || lay.gate.N != lay.up.N ||
             lay.down.K != lay.gate.N || lay.down.N != lay.gate.K ||
             lay.gate.orig_N != lay.up.orig_N || lay.gate.orig_K != lay.up.orig_K ||
-            lay.down.orig_N != lay.gate.orig_K || lay.down.orig_K != lay.gate.orig_N) {
+            lay.down.orig_N != lay.gate.orig_K || lay.down.orig_K != lay.gate.orig_N ||
+            lay.gate.full_N != full_I || lay.up.full_N != full_I || lay.down.full_K != full_I ||
+            lay.gate.full_K != lay.up.full_K || lay.down.full_N != lay.gate.full_K ||
+            lay.gate.full_orig_N != lay.up.full_orig_N || lay.down.full_orig_K != lay.gate.full_orig_N ||
+            lay.gate.full_orig_K != lay.up.full_orig_K || lay.down.full_orig_N != lay.gate.full_orig_K) {
             free_moe_layer(lay);
             set_err(err_buf, err_cap, "Inconsistent gate/up/down MoE dimensions");
             return -5;
         }
 
         lay.total_bytes = lay.gate.bytes + lay.up.bytes + lay.down.bytes;
+        lay.full_I = full_I;
         if (ctx->limit_bytes > 0u && (ctx->vram_bytes + lay.total_bytes) > ctx->limit_bytes) {
             free_moe_layer(lay);
             set_err(err_buf, err_cap, "VRAM limit exceeded");
@@ -3355,19 +3800,38 @@ extern "C" int utq_cuda_load_moe_shard_tp(
             next_fp = fnv1a_update(next_fp, lay.up.h_e_rate_cb.data(), lay.up.h_e_rate_cb.size());
         if (!lay.down.h_e_rate_cb.empty())
             next_fp = fnv1a_update(next_fp, lay.down.h_e_rate_cb.data(), lay.down.h_e_rate_cb.size());
-        if (tp_world > 1u) {
+        if (use_tp && tp_world > 1u) {
             next_fp = fnv1a_update(next_fp, &tp_rank, sizeof(tp_rank));
             next_fp = fnv1a_update(next_fp, &tp_world, sizeof(tp_world));
+        } else if (!use_tp && (i_lo != 0u || (i_len != 0u && i_len != full_I))) {
+            next_fp = fnv1a_update(next_fp, &i_lo, sizeof(i_lo));
+            next_fp = fnv1a_update(next_fp, &i_len, sizeof(i_len));
         }
         ctx->moe_layers.emplace(layer_idx, std::move(lay));
         ctx->vram_bytes += added_bytes;
         ctx->fingerprint = next_fp;
         return 0;
-    } catch (const std::bad_alloc&) {
+    } catch (const std::exception&) {
         free_moe_layer(lay);
-        set_err(err_buf, err_cap, "Host out-of-memory while loading MoE shard");
+        set_err(err_buf, err_cap, "Host allocation failed while loading MoE shard");
         return -6;
     }
+}
+
+extern "C" int utq_cuda_load_moe_shard_tp(
+    UtqCudaCtx* ctx, uint32_t layer_idx, const char* shard_path,
+    uint32_t tp_rank, uint32_t tp_world,
+    uint32_t req_rate_x2, uint32_t req_cb_id, char* err_buf, size_t err_cap
+) {
+    return load_moe_shard_impl(ctx, layer_idx, shard_path, true, tp_rank, tp_world, 0u, 0u, req_rate_x2, req_cb_id, err_buf, err_cap);
+}
+
+extern "C" int utq_cuda_load_moe_shard_slice(
+    UtqCudaCtx* ctx, uint32_t layer_idx, const char* shard_path,
+    uint32_t i_lo, uint32_t i_len,
+    uint32_t req_rate_x2, uint32_t req_cb_id, char* err_buf, size_t err_cap
+) {
+    return load_moe_shard_impl(ctx, layer_idx, shard_path, false, 0u, 1u, i_lo, i_len, req_rate_x2, req_cb_id, err_buf, err_cap);
 }
 
 extern "C" int utq_cuda_load_moe_shard(
@@ -3388,36 +3852,42 @@ extern "C" int utq_cuda_load_dense_proj(
         set_err(err_buf, err_cap, "cudaSetDevice failed");
         return -1;
     }
-    MappedShard sh;
-    if (!sh.open_and_validate(shard_path, err_buf, err_cap)) return -2;
+    try {
+        MappedShard sh;
+        if (!sh.open_and_validate(shard_path, err_buf, err_cap)) return -2;
 
-    CudaProj pr;
-    std::vector<uint8_t> su_bytes;
-    uint64_t su_hash = 0;
-    if (!upload_proj_from_shard(sh, proj_prefix, false, req_rate_x2, req_cb_id, nullptr, nullptr, 0u, 1u, 0, pr, err_buf, err_cap,
-                                &ctx->su_pool, &su_bytes, &su_hash)) {
-        return -5;
+        CudaProj pr;
+        ScopedProjGuard pr_guard{&pr};
+        std::vector<uint8_t> su_bytes;
+        uint64_t su_hash = 0;
+        if (!upload_proj_from_shard(sh, proj_prefix, false, req_rate_x2, req_cb_id, nullptr, nullptr, SliceRange{}, pr, err_buf, err_cap,
+                                    &ctx->su_pool, &su_bytes, &su_hash)) {
+            return -5;
+        }
+        if (ctx->limit_bytes > 0u && (ctx->vram_bytes + pr.bytes) > ctx->limit_bytes) {
+            set_err(err_buf, err_cap, "VRAM limit exceeded");
+            return -6;
+        }
+        if (ensure_dense_scratch(ctx, pr.K, pr.N, false, false) != 0) {
+            set_err(err_buf, err_cap, "Failed pre-allocating UTQ dense scratch buffers");
+            return -6;
+        }
+        ctx->dense_projs.reserve(ctx->dense_projs.size() + 1u);
+        if (pr.su_owned && pr.d_su && !su_bytes.empty()) {
+            ctx->su_pool.push_back(SuPoolEntry{su_hash, std::move(su_bytes), pr.d_su});
+            pr.su_owned = false;
+        }
+        ctx->vram_bytes += pr.bytes;
+        ctx->fingerprint = fnv1a_update(ctx->fingerprint, proj_prefix, strlen(proj_prefix));
+        ctx->fingerprint = fnv1a_update(ctx->fingerprint, &pr.bytes, sizeof(pr.bytes));
+        const int handle = static_cast<int>(ctx->dense_projs.size());
+        ctx->dense_projs.push_back(std::move(pr));
+        pr_guard.release();
+        return handle;
+    } catch (const std::exception&) {
+        set_err(err_buf, err_cap, "Host allocation failed while loading dense projection");
+        return -2;
     }
-    if (ctx->limit_bytes > 0u && (ctx->vram_bytes + pr.bytes) > ctx->limit_bytes) {
-        free_proj(pr);
-        set_err(err_buf, err_cap, "VRAM limit exceeded");
-        return -6;
-    }
-    if (ensure_dense_scratch(ctx, pr.K, pr.N, false, false) != 0) {
-        free_proj(pr);
-        set_err(err_buf, err_cap, "Failed pre-allocating UTQ dense scratch buffers");
-        return -6;
-    }
-    if (pr.su_owned && pr.d_su && !su_bytes.empty()) {
-        ctx->su_pool.push_back(SuPoolEntry{su_hash, std::move(su_bytes), pr.d_su});
-        pr.su_owned = false;
-    }
-    ctx->vram_bytes += pr.bytes;
-    ctx->fingerprint = fnv1a_update(ctx->fingerprint, proj_prefix, strlen(proj_prefix));
-    ctx->fingerprint = fnv1a_update(ctx->fingerprint, &pr.bytes, sizeof(pr.bytes));
-    int handle = static_cast<int>(ctx->dense_projs.size());
-    ctx->dense_projs.push_back(pr);
-    return handle;
 }
 
 extern "C" int utq_cuda_dense_dims(
@@ -3435,6 +3905,25 @@ extern "C" int utq_cuda_dense_dims(
     return 0;
 }
 
+extern "C" int utq_cuda_dense_dims_ex(
+    const UtqCudaCtx* ctx, int proj_handle,
+    uint32_t* out_n, uint32_t* out_k,
+    uint32_t* out_orig_n, uint32_t* out_orig_k,
+    uint32_t* out_full_n, uint32_t* out_full_k
+) {
+    if (!ctx) return -1;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    if (proj_handle < 0 || size_t(proj_handle) >= ctx->dense_projs.size()) return -1;
+    const CudaProj& pr = ctx->dense_projs[size_t(proj_handle)];
+    if (out_n)      *out_n      = pr.N;
+    if (out_k)      *out_k      = pr.K;
+    if (out_orig_n) *out_orig_n = pr.orig_N;
+    if (out_orig_k) *out_orig_k = pr.orig_K;
+    if (out_full_n) *out_full_n = pr.full_N;
+    if (out_full_k) *out_full_k = pr.full_K;
+    return 0;
+}
+
 static int select_moe_decode_sk(const UtqCudaCtx* ctx, uint32_t ctas_xy, uint32_t k_dim) {
     const uint32_t n_cb = k_dim >> 3;
     const uint32_t max_k_sk = std::max(1u, std::min(MOE_DECODE_MAX_SK, n_cb >> 7)); // >= 128 col-blocks (1024 K) per split
@@ -3447,11 +3936,76 @@ static int select_moe_decode_sk(const UtqCudaCtx* ctx, uint32_t ctas_xy, uint32_
     return int(std::max(1u, std::min(sk, max_k_sk)));
 }
 
+static bool launch_prefill_fp8_one(
+    cudaStream_t st, const CudaProj& pr,
+    const uint8_t* d_xe4m3, const float* d_xsc,
+    const uint4* d_tiles, uint32_t max_tiles,
+    float* d_y_f32, uint8_t* const d_lut_e4m3[3],
+    uint32_t rate_x2, uint32_t cb_id,
+    const uint8_t* d_rcb, const uint64_t* d_woff
+) {
+    dim3 grid((pr.N + 127u) / 128u, max_tiles);
+    const uint8_t* lut = d_lut_e4m3[cb_id];
+#define UTQ_FP8_CASE(RX2, CB) \
+    if (rate_x2 == (RX2) && cb_id == (CB)) { \
+        utq_prefill_fp8_bm64_kernel<(RX2), (CB)><<<grid, 128, 0, st>>>( \
+            pr.d_words, pr.d_srow, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, lut, int(pr.N), int(pr.K), d_rcb, d_woff); \
+        return true; \
+    }
+    UTQ_FP8_CASE(2, 0); UTQ_FP8_CASE(3, 0); UTQ_FP8_CASE(4, 0); UTQ_FP8_CASE(5, 0); UTQ_FP8_CASE(6, 0); UTQ_FP8_CASE(7, 0);
+    UTQ_FP8_CASE(8, 1); UTQ_FP8_CASE(9, 1); UTQ_FP8_CASE(10, 1); UTQ_FP8_CASE(11, 1); UTQ_FP8_CASE(12, 1);
+    UTQ_FP8_CASE(8, 2); UTQ_FP8_CASE(9, 2); UTQ_FP8_CASE(10, 2); UTQ_FP8_CASE(11, 2); UTQ_FP8_CASE(12, 2);
+#undef UTQ_FP8_CASE
+    return false;
+}
+
+static bool dispatch_prefill_fp8(
+    cudaStream_t st, const CudaProj& pr,
+    const uint8_t* d_xe4m3, const float* d_xsc,
+    const utq::UtqExpertTile* d_tiles_raw, uint32_t max_tiles,
+    float* d_y_f32, uint8_t* const d_lut_e4m3[3]
+) {
+    const uint4* d_tiles = reinterpret_cast<const uint4*>(d_tiles_raw);
+    if (!pr.d_e_rate_cb) {
+        return launch_prefill_fp8_one(st, pr, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, d_lut_e4m3, pr.rate_x2, pr.cb_id, nullptr, nullptr);
+    }
+    if (has_multi_pairs(pr.pair_mask)) {
+        const dim3 grid((pr.N + 127u) / 128u, max_tiles);
+        switch (utq_fused_cb_mask(pr.pair_mask)) {
+            case 1u:
+                utq_prefill_fp8_bm64_kernel<0, 1><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, d_lut_e4m3[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lut_e4m3[1], d_lut_e4m3[2]);
+                return true;
+            case 2u:
+                utq_prefill_fp8_bm64_kernel<0, 2><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, d_lut_e4m3[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lut_e4m3[1], d_lut_e4m3[2]);
+                return true;
+            case 4u:
+                utq_prefill_fp8_bm64_kernel<0, 4><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, d_lut_e4m3[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lut_e4m3[1], d_lut_e4m3[2]);
+                return true;
+            default:
+                utq_prefill_fp8_bm64_kernel<0, 7><<<grid, 128, 0, st>>>(
+                    pr.d_words, pr.d_srow, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, d_lut_e4m3[0],
+                    int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off, d_lut_e4m3[1], d_lut_e4m3[2]);
+                return true;
+        }
+    }
+    if (pr.pair_mask == 0u) return false;
+    uint32_t cb = 0u, r = 0u;
+    utq_pair_from_bit(utq_ctz32(pr.pair_mask), cb, r);
+    return launch_prefill_fp8_one(st, pr, d_xe4m3, d_xsc, d_tiles, max_tiles, d_y_f32, d_lut_e4m3, r, cb, pr.d_e_rate_cb, pr.d_e_word_off);
+}
+
 static inline bool valid_moe_exec_mode(uint32_t execution_mode) {
     return execution_mode == UTQ_EXEC_DECODE ||
            execution_mode == UTQ_CUDA_MOE_PREFILL_INT8 ||
            execution_mode == UTQ_CUDA_MOE_PREFILL_BF16 ||
-           execution_mode == UTQ_CUDA_MOE_DECODE_EXACT;
+           execution_mode == UTQ_CUDA_MOE_DECODE_EXACT ||
+           execution_mode == UTQ_CUDA_MOE_PREFILL_FP8;
 }
 
 static inline bool valid_dense_exec_mode(uint32_t execution_mode) {
@@ -3530,7 +4084,7 @@ static int run_moe_dev_impl(
                 }
                 // 2. Fused gate + up + SwiGLU epilogue (1 kernel at SK=1, optional in-CTA prep!)
                 if (!dispatch_moe_gu_swiglu(
-                        st, ctx->aux_stream, ctx->ev_fork, ctx->ev_join,
+                        st,
                         lay.gate, lay.up, d.d_xrot, sub_eids, d.d_part, d.d_act, ctx->d_lut_i8,
                         int(sub_slots), int(topk), sk_gu, act_mode, swiglu_limit, linear_beta,
                         fuse_gu_prep ? reinterpret_cast<const uint16_t*>(sub_xbf16) : nullptr,
@@ -3551,7 +4105,7 @@ static int run_moe_dev_impl(
                 const int sk_fb = select_moe_decode_sk(ctx, (I >> 5) * sk_slots, H);
                 if (!dispatch_decode(
                         st, lay.gate, d.d_xrot, sub_eids, d.d_part, d.d_gate, ctx->d_lut_f16,
-                        int(sub_slots), 1, sk_fb, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) {
+                        int(sub_slots), 1, sk_fb)) {
                     return -3;
                 }
                 if (lay.up.d_su != lay.gate.d_su) {
@@ -3561,7 +4115,7 @@ static int run_moe_dev_impl(
                 }
                 if (!dispatch_decode(
                         st, lay.up, d.d_xrot, sub_eids, d.d_part, d.d_up, ctx->d_lut_f16,
-                        int(sub_slots), 1, sk_fb, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) {
+                        int(sub_slots), 1, sk_fb)) {
                     return -3;
                 }
                 const uint32_t act_n = sub_slots * I;
@@ -3579,7 +4133,7 @@ static int run_moe_dev_impl(
                     d.d_drot, int(I), int(sub_slots), int(lay.down.su_shared), E);
             }
             if (!dispatch_moe_down(
-                    st, ctx->aux_stream, ctx->ev_fork, ctx->ev_join,
+                    st,
                     lay.down, d.d_drot, sub_eids, d.d_part, d.d_sout, ctx->d_lut_i8, int(sub_slots), sk_dn,
                     fuse_dn_prep ? d.d_act : nullptr, fuse_dn_prep ? lay.down.d_su : nullptr)) {
                 return -3;
@@ -3603,10 +4157,18 @@ static int run_moe_dev_impl(
     // syncs, bounded VRAM for any M. On 96 GiB GPUs, runs up to 4096 tokens
     // (32768 slots) in 1 chunk so UTQ MoE weights are read once instead of 8x.
     // ========================================================================
-    const bool need_i8 = (execution_mode == UTQ_CUDA_MOE_PREFILL_INT8);
-    const bool fused_bf16_gather_prep = (!need_i8 && d_x_bf16 != nullptr);
+    uint32_t eff_mode = execution_mode;
+    if (eff_mode == UTQ_CUDA_MOE_PREFILL_FP8 &&
+        (!ctx->fp8_mma_compiled || size_t(std::max(H, I)) * sizeof(__nv_bfloat16) > UTQ_FP8_PREP_MAX_DYN_SMEM)) {
+        eff_mode = UTQ_CUDA_MOE_PREFILL_BF16;
+    }
+    const bool need_i8 = (eff_mode == UTQ_CUDA_MOE_PREFILL_INT8 || eff_mode == UTQ_CUDA_MOE_PREFILL_FP8);
+    const bool fused_bf16_gather_prep = ((eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 || eff_mode == UTQ_CUDA_MOE_PREFILL_FP8) && d_x_bf16 != nullptr);
     const bool need_x_slots = !fused_bf16_gather_prep;
     const uint32_t env_cap_slots = query_pre_chunk_slots_override(topk);
+    const int cublas_mode = (allow_cublas && eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 && !capturing)
+        ? query_moe_cublas_mode() : -1;
+    const uint32_t cublas_min_m_per_e = (cublas_mode == 0) ? query_moe_cublas_min_m_per_e() : 0u;
     const uint32_t alloc_want_slots = (capturing || ctx->pre_graph_captured)
         ? std::max(1u, topk)
         : choose_pre_chunk_slots(ctx, n_tokens * topk, topk, H, I, need_x_slots, need_i8);
@@ -3618,10 +4180,7 @@ static int run_moe_dev_impl(
     if (env_cap_slots > 0u) exec_cap_slots = std::min(exec_cap_slots, env_cap_slots);
     const uint32_t chunk_tok = std::max(1u, std::min<uint32_t>(exec_cap_slots / topk, 65535u));
 
-    const uint32_t tile_m_shift = (execution_mode == UTQ_CUDA_MOE_PREFILL_BF16) ? 6u : 5u;
-    const int cublas_mode = (allow_cublas && execution_mode == UTQ_CUDA_MOE_PREFILL_BF16 && !capturing)
-        ? query_moe_cublas_mode() : -1;
-    const uint32_t cublas_min_m_per_e = (cublas_mode == 0) ? query_moe_cublas_min_m_per_e() : 0u;
+    const uint32_t tile_m_shift = (eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 || eff_mode == UTQ_CUDA_MOE_PREFILL_FP8) ? 6u : 5u;
     const size_t max_exp_bytes = std::max(
         size_t(lay.gate.N) * size_t(lay.gate.K),
         size_t(lay.down.N) * size_t(lay.down.K)
@@ -3645,15 +4204,15 @@ static int run_moe_dev_impl(
             p.d_counts, p.d_offsets, p.d_tile_offsets, p.d_write_pos,
             p.d_tiles, p.d_src_tok, p.d_eid, p.d_smap, tile_m_shift);
 
-        // 1 & 2. Grouped Prefill Gate & Up (`UTQ_CUDA_MOE_PREFILL_INT8` = 1, `UTQ_CUDA_MOE_PREFILL_BF16` = 2)
-        if (execution_mode == UTQ_CUDA_MOE_PREFILL_BF16) {
+        // 1 & 2. Grouped Prefill Gate & Up (`INT8` = 1, `BF16` = 2, `FP8` = 4)
+        if (eff_mode == UTQ_CUDA_MOE_PREFILL_BF16) {
             uint32_t e_chunk = 0u;
             const bool want_cublas =
                 allow_cublas &&
                 ((cublas_mode == 1) ||
                  (cublas_mode == 0 &&
                   uint64_t(sub_slots) >= uint64_t(E) * uint64_t(cublas_min_m_per_e)));
-            bool try_cublas = want_cublas && ensure_cublas_moe_ready(ctx, E, max_exp_bytes, &e_chunk);
+            bool try_cublas = !capturing && want_cublas && ensure_cublas_moe_ready(ctx, E, max_exp_bytes, &e_chunk);
             CublasMoeScratch& cm = ctx->cublas_moe;
 
             if (try_cublas) {
@@ -3750,7 +4309,7 @@ static int run_moe_dev_impl(
             }
 
             if (!cublas_done) {
-                if (!dispatch_prefill_bf16(st, lay.gate, p.d_xrot, p.d_tiles, max_tiles, p.d_gate, ctx->d_lut_bf16, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) return -3;
+                if (!dispatch_prefill_bf16(st, lay.gate, p.d_xrot, p.d_tiles, max_tiles, p.d_gate, ctx->d_lut_bf16)) return -3;
 
                 if (lay.up.d_su != lay.gate.d_su) {
                     if (fused_bf16_gather_prep) {
@@ -3763,7 +4322,7 @@ static int run_moe_dev_impl(
                             p.d_xrot, int(H), int(sub_slots), int(lay.up.su_shared), E);
                     }
                 }
-                if (!dispatch_prefill_bf16(st, lay.up, p.d_xrot, p.d_tiles, max_tiles, p.d_up, ctx->d_lut_bf16, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) return -3;
+                if (!dispatch_prefill_bf16(st, lay.up, p.d_xrot, p.d_tiles, max_tiles, p.d_up, ctx->d_lut_bf16)) return -3;
 
                 // 3. SwiGLU / SiTU-GLU
                 const uint32_t act_n = sub_slots * I;
@@ -3774,9 +4333,48 @@ static int run_moe_dev_impl(
                 utq_prep_bf16_su_kernel<<<dim3(I >> 7, (sub_slots + 3u) / 4u), 128, 0, st>>>(
                     reinterpret_cast<const float4*>(p.d_act), lay.down.d_su, p.d_eid,
                     p.d_drot, int(I), int(sub_slots), int(lay.down.su_shared), E);
-                if (!dispatch_prefill_bf16(st, lay.down, p.d_drot, p.d_tiles, max_tiles, p.d_sout, ctx->d_lut_bf16, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) return -3;
+                if (!dispatch_prefill_bf16(st, lay.down, p.d_drot, p.d_tiles, max_tiles, p.d_sout, ctx->d_lut_bf16)) return -3;
             }
-        } else if (execution_mode == UTQ_CUDA_MOE_PREFILL_INT8) {
+        } else if (eff_mode == UTQ_CUDA_MOE_PREFILL_FP8) {
+            const size_t smem_h = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
+            const size_t smem_i = static_cast<size_t>(I) * sizeof(__nv_bfloat16);
+            if (sub_xbf16) {
+                utq_prep_e4m3_from_bf16_su_kernel<<<sub_slots, 256, smem_h, st>>>(
+                    reinterpret_cast<const uint16_t*>(sub_xbf16), H, lay.gate.d_su, p.d_eid,
+                    reinterpret_cast<uint8_t*>(p.d_qi8), p.d_sblk, int(H), int(sub_slots),
+                    int(lay.gate.su_shared), p.d_src_tok, E);
+            } else {
+                dim3 g_exp((H + 255u) / 256u, sub_slots);
+                utq_gather_x_f32_kernel<<<g_exp, 256, 0, st>>>(sub_xf32, p.d_src_tok, p.d_x_slots, sub_slots, topk, H);
+                utq_prep_e4m3_from_f32_su_kernel<<<sub_slots, 256, smem_h, st>>>(
+                    reinterpret_cast<const float4*>(p.d_x_slots), lay.gate.d_su, p.d_eid,
+                    reinterpret_cast<uint8_t*>(p.d_qi8), p.d_sblk, int(H), int(sub_slots),
+                    int(lay.gate.su_shared), E);
+            }
+            if (!dispatch_prefill_fp8(st, lay.gate, reinterpret_cast<const uint8_t*>(p.d_qi8), p.d_sblk, p.d_tiles, max_tiles, p.d_gate, ctx->d_lut_e4m3)) return -3;
+            if (lay.up.d_su != lay.gate.d_su) {
+                if (sub_xbf16) {
+                    utq_prep_e4m3_from_bf16_su_kernel<<<sub_slots, 256, smem_h, st>>>(
+                        reinterpret_cast<const uint16_t*>(sub_xbf16), H, lay.up.d_su, p.d_eid,
+                        reinterpret_cast<uint8_t*>(p.d_qi8), p.d_sblk, int(H), int(sub_slots),
+                        int(lay.up.su_shared), p.d_src_tok, E);
+                } else {
+                    utq_prep_e4m3_from_f32_su_kernel<<<sub_slots, 256, smem_h, st>>>(
+                        reinterpret_cast<const float4*>(p.d_x_slots), lay.up.d_su, p.d_eid,
+                        reinterpret_cast<uint8_t*>(p.d_qi8), p.d_sblk, int(H), int(sub_slots),
+                        int(lay.up.su_shared), E);
+                }
+            }
+            if (!dispatch_prefill_fp8(st, lay.up, reinterpret_cast<const uint8_t*>(p.d_qi8), p.d_sblk, p.d_tiles, max_tiles, p.d_up, ctx->d_lut_e4m3)) return -3;
+            const uint32_t act_n = sub_slots * I;
+            utq_swiglu_kernel<<<(act_n + 255u) / 256u, 256, 0, st>>>(
+                p.d_gate, p.d_up, p.d_act, act_n, act_mode, swiglu_limit, linear_beta);
+            utq_prep_e4m3_from_f32_su_kernel<<<sub_slots, 256, smem_i, st>>>(
+                reinterpret_cast<const float4*>(p.d_act), lay.down.d_su, p.d_eid,
+                reinterpret_cast<uint8_t*>(p.d_dqi8), p.d_dsblk, int(I), int(sub_slots),
+                int(lay.down.su_shared), E);
+            if (!dispatch_prefill_fp8(st, lay.down, reinterpret_cast<const uint8_t*>(p.d_dqi8), p.d_dsblk, p.d_tiles, max_tiles, p.d_sout, ctx->d_lut_e4m3)) return -3;
+        } else if (eff_mode == UTQ_CUDA_MOE_PREFILL_INT8) {
             dim3 g_exp((H + 255u) / 256u, sub_slots);
             if (sub_xf32) {
                 utq_gather_x_f32_kernel<<<g_exp, 256, 0, st>>>(sub_xf32, p.d_src_tok, p.d_x_slots, sub_slots, topk, H);
@@ -3786,14 +4384,14 @@ static int run_moe_dev_impl(
             utq_prep_i8_su_kernel<<<dim3(H >> 7, (sub_slots + 3u) / 4u), 128, 0, st>>>(
                 reinterpret_cast<const float4*>(p.d_x_slots), lay.gate.d_su, p.d_eid,
                 reinterpret_cast<char4*>(p.d_qi8), p.d_sblk, int(H), int(sub_slots), int(lay.gate.su_shared));
-            if (!dispatch_prefill(st, lay.gate, p.d_qi8, p.d_sblk, p.d_tiles, max_tiles, p.d_gate, ctx->d_lut_i8, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) return -3;
+            if (!dispatch_prefill(st, lay.gate, p.d_qi8, p.d_sblk, p.d_tiles, max_tiles, p.d_gate, ctx->d_lut_i8)) return -3;
 
             if (lay.up.d_su != lay.gate.d_su) {
                 utq_prep_i8_su_kernel<<<dim3(H >> 7, (sub_slots + 3u) / 4u), 128, 0, st>>>(
                     reinterpret_cast<const float4*>(p.d_x_slots), lay.up.d_su, p.d_eid,
                     reinterpret_cast<char4*>(p.d_qi8), p.d_sblk, int(H), int(sub_slots), int(lay.up.su_shared));
             }
-            if (!dispatch_prefill(st, lay.up, p.d_qi8, p.d_sblk, p.d_tiles, max_tiles, p.d_up, ctx->d_lut_i8, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) return -3;
+            if (!dispatch_prefill(st, lay.up, p.d_qi8, p.d_sblk, p.d_tiles, max_tiles, p.d_up, ctx->d_lut_i8)) return -3;
 
             // 3. SwiGLU / SiTU-GLU
             const uint32_t act_n = sub_slots * I;
@@ -3804,7 +4402,7 @@ static int run_moe_dev_impl(
             utq_prep_i8_su_kernel<<<dim3(I >> 7, (sub_slots + 3u) / 4u), 128, 0, st>>>(
                 reinterpret_cast<const float4*>(p.d_act), lay.down.d_su, p.d_eid,
                 reinterpret_cast<char4*>(p.d_dqi8), p.d_dsblk, int(I), int(sub_slots), int(lay.down.su_shared));
-            if (!dispatch_prefill(st, lay.down, p.d_dqi8, p.d_dsblk, p.d_tiles, max_tiles, p.d_sout, ctx->d_lut_i8, ctx->aux_stream, ctx->ev_fork, ctx->ev_join)) return -3;
+            if (!dispatch_prefill(st, lay.down, p.d_dqi8, p.d_dsblk, p.d_tiles, max_tiles, p.d_sout, ctx->d_lut_i8)) return -3;
         } else {
             return -1;
         }
@@ -3983,7 +4581,9 @@ static int run_dense_dev_impl(
     if (execution_mode == UTQ_EXEC_DECODE) {
         const int ds_rc = ensure_dense_scratch(ctx, pr.K, pr.N, false, capturing);
         if (ds_rc != 0) return ds_rc;
-        if (capturing) ctx->dense_graph_captured = true;
+        DenseScratchScope ds_scope{ctx, st, capturing};
+        const int sync_rc = ds_scope.enter();
+        if (sync_rc != 0) return sync_rc;
         DenseScratch& ds = ctx->dense;
         const int sk = select_dense_decode_sk(ctx, pr.N, pr.K, n_tokens);
         // When split_k == 1, d_part is unused so up to DEC_DENSE_CHUNK_TOK tokens can be prepped
@@ -4009,16 +4609,18 @@ static int run_dense_dev_impl(
                                      ds.d_dense_eid_zero, ds.d_part,
                                      d_y_f32 + static_cast<size_t>(tok0 + b0) * pr.N,
                                      ctx->d_lut_f16, 1, int(b_cur), sk)) {
-                    return -3;
+                    return ds_scope.finish(-3);
                 }
             }
         }
-        return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
+        return ds_scope.finish(0);
     }
 
     const int ds_rc = ensure_dense_scratch(ctx, pr.K, pr.N, execution_mode == UTQ_CUDA_DENSE_PREFILL_INT8, capturing);
     if (ds_rc != 0) return ds_rc;
-    if (capturing) ctx->dense_graph_captured = true;
+    DenseScratchScope ds_scope{ctx, st, capturing};
+    const int sync_rc = ds_scope.enter();
+    if (sync_rc != 0) return sync_rc;
     DenseScratch& ds = ctx->dense;
     const uint32_t chunk_tok = PRE_DENSE_CHUNK_TOK;
     for (uint32_t tok0 = 0u; tok0 < n_tokens; tok0 += chunk_tok) {
@@ -4058,10 +4660,10 @@ static int run_dense_dev_impl(
                 ds.d_xrot, int(pr.K), int(sub_tok), 1);
         }
         if (!dispatch_prefill_bf16(st, pr, ds.d_xrot, ds.d_tiles, n_tiles, sub_y, ctx->d_lut_bf16)) {
-            return -3;
+            return ds_scope.finish(-3);
         }
     }
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
+    return ds_scope.finish(0);
 }
 
 extern "C" int utq_cuda_dense_forward_dev_f32(
@@ -4220,6 +4822,44 @@ extern "C" int utq_cuda_dequant_dense_bf16(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
 }
 
+extern "C" int utq_cuda_dequant_trellis_to_bf16(
+    UtqCudaCtx* ctx, void* cuda_stream,
+    const uint32_t* d_trellis_u32, const float* d_srow_f32, const uint32_t* d_su_u32,
+    uint32_t cb_id, uint32_t rate_x2,
+    uint32_t pad_n, uint32_t pad_k, uint32_t orig_n, uint32_t orig_k,
+    uint16_t* d_out_bf16
+) {
+    if (!ctx || !d_trellis_u32 || !d_srow_f32 || !d_su_u32 || !d_out_bf16) return -1;
+    if ((reinterpret_cast<uintptr_t>(d_trellis_u32) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_srow_f32) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_su_u32) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_out_bf16) & 1u) != 0u) {
+        return -1;
+    }
+    if (pad_n < 32u || (pad_n & 31u) != 0u || pad_k < 128u || (pad_k & 127u) != 0u) return -1;
+    if (orig_n == 0u || orig_n > pad_n || orig_k == 0u || orig_k > pad_k) return -1;
+    const bool valid_pair = (cb_id == 0u && rate_x2 >= 2u && rate_x2 <= 7u) ||
+                            ((cb_id == 1u || cb_id == 2u) && rate_x2 >= 8u && rate_x2 <= 12u);
+    if (!valid_pair) return -1;
+    const uint64_t grid_x64 = (uint64_t(orig_n) * uint64_t(pad_k >> 7) + 3ull) >> 2;
+    if (grid_x64 == 0ull || grid_x64 > 0x7FFFFFFFull) return -1;
+    const uint32_t grid_x = static_cast<uint32_t>(grid_x64);
+
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    CudaDeviceGuard dg(ctx->device_id);
+    if (!dg.ok) return -1;
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    bool ok = false;
+    switch (cb_id) {
+        case 0: ok = dispatch_dequant_canonical_bf16_cb<0>(st, rate_x2, grid_x, d_trellis_u32, d_srow_f32, d_su_u32, ctx->d_lut_i8[0], d_out_bf16, pad_n, pad_k, orig_n, orig_k); break;
+        case 1: ok = dispatch_dequant_canonical_bf16_cb<1>(st, rate_x2, grid_x, d_trellis_u32, d_srow_f32, d_su_u32, ctx->d_lut_i8[1], d_out_bf16, pad_n, pad_k, orig_n, orig_k); break;
+        case 2: ok = dispatch_dequant_canonical_bf16_cb<2>(st, rate_x2, grid_x, d_trellis_u32, d_srow_f32, d_su_u32, ctx->d_lut_i8[2], d_out_bf16, pad_n, pad_k, orig_n, orig_k); break;
+        default: ok = false; break;
+    }
+    if (!ok) return -3;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
+}
+
 extern "C" int utq_cuda_dense_multi_decode_dev_bf16_ex(
     UtqCudaCtx* ctx, void* cuda_stream,
     const int* proj_handles, const uint32_t* col_offsets, const uint32_t* orig_ns,
@@ -4268,7 +4908,10 @@ extern "C" int utq_cuda_dense_multi_decode_dev_bf16_ex(
     cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
     const int cap_state = stream_is_capturing(st);
     if (cap_state < 0) return -1;
-    if (cap_state != 0) ctx->dense_graph_captured = true;
+    const bool capturing = (cap_state != 0);
+    DenseScratchScope ds_scope{ctx, st, capturing};
+    const int sync_rc = ds_scope.enter();
+    if (sync_rc != 0) return sync_rc;
     const bool solo_exact = (exact_solo_order != 0u);
 
     for (uint32_t tok0 = 0u; tok0 < n_tokens; tok0 += DEC_DENSE_CHUNK_TOK) {
@@ -4385,7 +5028,7 @@ extern "C" int utq_cuda_dense_multi_decode_dev_bf16_ex(
             }
         }
     }
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
+    return ds_scope.finish(0);
 }
 
 extern "C" int utq_cuda_dense_multi_decode_dev_bf16(
@@ -4438,5 +5081,769 @@ extern "C" int utq_cuda_embed_lookup_bf16(
             return -3;
         }
     }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
+}
+
+// ============================================================================
+// External Runtime Helpers (residual add, scratch pre-warm, dense bundles)
+// ============================================================================
+static __global__ void __launch_bounds__(256) utq_add_bf16_into_f32_kernel(
+    const __nv_bfloat16* __restrict__ add_bf16, float* __restrict__ dst_f32, uint64_t n
+) {
+    const uint64_t i = uint64_t(blockIdx.x) * 256ull + threadIdx.x;
+    if (i < n) dst_f32[i] += __bfloat162float(add_bf16[i]);
+}
+
+static __global__ void __launch_bounds__(256) utq_add_bf16_into_bf16_kernel(
+    const __nv_bfloat16* __restrict__ add_bf16, __nv_bfloat16* __restrict__ dst_bf16, uint64_t n
+) {
+    const uint64_t i = uint64_t(blockIdx.x) * 256ull + threadIdx.x;
+    if (i < n) {
+        dst_bf16[i] = __float2bfloat16_rn(__bfloat162float(dst_bf16[i]) + __bfloat162float(add_bf16[i]));
+    }
+}
+
+extern "C" int utq_cuda_add_bf16_into_dev(
+    void* cuda_stream, const uint16_t* d_add_bf16, void* d_dst, uint32_t dst_is_bf16, uint64_t n
+) {
+    if (!d_add_bf16 || !d_dst) return -1;
+    if (n == 0ull) return 0;
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    const uint32_t blocks = uint32_t((n + 255ull) / 256ull);
+    if (dst_is_bf16) {
+        utq_add_bf16_into_bf16_kernel<<<blocks, 256, 0, st>>>(
+            reinterpret_cast<const __nv_bfloat16*>(d_add_bf16),
+            reinterpret_cast<__nv_bfloat16*>(d_dst), n);
+    } else {
+        utq_add_bf16_into_f32_kernel<<<blocks, 256, 0, st>>>(
+            reinterpret_cast<const __nv_bfloat16*>(d_add_bf16),
+            reinterpret_cast<float*>(d_dst), n);
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
+}
+
+extern "C" int utq_cuda_warm_decode_scratch(
+    UtqCudaCtx* ctx, uint32_t max_tokens, uint32_t topk, uint32_t H, uint32_t I
+) {
+    if (!ctx || max_tokens == 0u || topk == 0u || H == 0u || I == 0u) return -1;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    CudaDeviceGuard dg(ctx->device_id);
+    if (!dg.ok) return -1;
+    const size_t min_slots = size_t(max_tokens) * size_t(topk);
+    int rc = ensure_dec_scratch(ctx, min_slots, H, I, false);
+    if (rc != 0) return rc;
+    size_t max_E = 1u;
+    for (const auto& kv : ctx->moe_layers) {
+        if (kv.second.loaded) max_E = std::max<size_t>(max_E, kv.second.gate.E);
+    }
+    const size_t pre_slots = std::max<size_t>(PRE_CHUNK_SLOTS, min_slots);
+    return ensure_pre_scratch(ctx, pre_slots, H, I, max_E, false, ctx->fp8_mma_compiled, false);
+}
+
+extern "C" int utq_cuda_has_layer(const UtqCudaCtx* ctx, uint32_t layer_idx) {
+    if (!ctx) return 0;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    auto it = ctx->moe_layers.find(layer_idx);
+    return (it != ctx->moe_layers.end() && it->second.loaded) ? 1 : 0;
+}
+
+static bool finalize_dense_bundle_scratch(
+    UtqCudaCtx* ctx, size_t max_K, size_t max_N, size_t max_prefill_N,
+    char* err_buf, size_t err_cap
+) {
+    if (max_K == 0u || max_N == 0u) return true;
+    if (ctx->dense_graph_captured) {
+        set_err(err_buf, err_cap, "Cannot grow DenseScratch after CUDA Graph capture");
+        return false;
+    }
+    if (ensure_dense_scratch(ctx, max_K, max_N, false, false) != 0) {
+        set_err(err_buf, err_cap, "Failed pre-allocating DenseScratch base buffers");
+        return false;
+    }
+    DenseScratch& ds = ctx->dense;
+    const size_t eff_K = std::max(max_K, ds.cap_K);
+    constexpr size_t FP8_DENSE_MAX_TOK = 2048u;
+    const size_t need_y = std::max<size_t>(size_t(2048u) * 8192u,
+                          std::max<size_t>(size_t(PRE_DENSE_CHUNK_TOK) * std::max<size_t>(max_prefill_N, 1u),
+                                           size_t(16u) * max_N));
+    if (!ds.d_y_tmp || need_y > ds.cap_y_floats) {
+        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_y_tmp), need_y * sizeof(float))) {
+            set_err(err_buf, err_cap, "Failed allocating DenseScratch d_y_tmp");
+            return false;
+        }
+        ds.cap_y_floats = need_y;
+    }
+    if (!ds.d_xe4m3 || eff_K > ds.cap_fp8_K || ds.cap_fp8_tok < FP8_DENSE_MAX_TOK) {
+        const size_t new_K = std::max(eff_K, ds.cap_fp8_K);
+        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_xe4m3), FP8_DENSE_MAX_TOK * new_K * sizeof(uint8_t)) ||
+            !realloc_buf(reinterpret_cast<void**>(&ds.d_xsc),   FP8_DENSE_MAX_TOK * sizeof(float))) {
+            set_err(err_buf, err_cap, "Failed allocating DenseScratch FP8 buffers");
+            return false;
+        }
+        ds.cap_fp8_K = new_K;
+        ds.cap_fp8_tok = FP8_DENSE_MAX_TOK;
+    }
+    if (!ds.d_tiles || ds.cap_tiles < 64u) {
+        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_tiles), size_t(64u) * sizeof(UtqExpertTile))) {
+            set_err(err_buf, err_cap, "Failed allocating DenseScratch d_tiles(64)");
+            return false;
+        }
+        ds.cap_tiles = 64u;
+    }
+    // Pre-allocate 80 MiB reusable BF16 weight dequant scratch + 2048-row xrot scratch + cuBLAS handle.
+    constexpr size_t W_BF16_ELEMS = size_t(32768u) * 1280u;
+    if (!ds.d_w_bf16 || ds.cap_w_elems < W_BF16_ELEMS) {
+        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_w_bf16), W_BF16_ELEMS * sizeof(uint16_t))) {
+            set_err(err_buf, err_cap, "Failed allocating DenseScratch d_w_bf16");
+            return false;
+        }
+        ds.cap_w_elems = W_BF16_ELEMS;
+    }
+    const size_t need_xrot = size_t(2048u) * eff_K;
+    if (ds.cap_xrot_elems < need_xrot) {
+        if (!realloc_buf(reinterpret_cast<void**>(&ds.d_xrot), need_xrot * sizeof(uint16_t))) {
+            set_err(err_buf, err_cap, "Failed growing DenseScratch d_xrot to 2048 rows");
+            return false;
+        }
+        ds.cap_xrot_elems = need_xrot;
+        ds.cap_K = eff_K;
+    }
+    const UtqCublasApi& cb = UtqCublasApi::get();
+    if (cb.loaded && cb.gemm_ex && !ds.cublas_handle) {
+        if (cb.create(&ds.cublas_handle) != 0) ds.cublas_handle = nullptr;
+    }
+    const UtqCublasLtApi& lt = UtqCublasLtApi::get();
+    if (lt.loaded && !ds.cublaslt_handle) {
+        if (lt.create(&ds.cublaslt_handle) != 0) ds.cublaslt_handle = nullptr;
+    }
+    return true;
+}
+
+extern "C" int utq_cuda_load_dense_bundle(
+    UtqCudaCtx* ctx, const char* bundle_path,
+    char* err_buf, size_t err_cap
+) {
+    if (!ctx || !bundle_path) { set_err(err_buf, err_cap, "Invalid args"); return -1; }
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    CudaDeviceGuard dg(ctx->device_id);
+    if (!dg.ok) { set_err(err_buf, err_cap, "cudaSetDevice failed"); return -1; }
+
+    const size_t su_pool_base = ctx->su_pool.size();
+    struct StagedDense { std::string pfx; CudaProj pr; };
+    std::vector<StagedDense> staged;
+    auto rollback = [&]() {
+        for (auto& item : staged) free_proj(item.pr);
+        staged.clear();
+        for (size_t k = su_pool_base; k < ctx->su_pool.size(); ++k) {
+            if (ctx->su_pool[k].d_su) cudaFree(ctx->su_pool[k].d_su);
+        }
+        ctx->su_pool.resize(su_pool_base);
+    };
+
+    try {
+        MappedShard sh;
+        if (!sh.open_and_validate(bundle_path, err_buf, err_cap)) return -2;
+
+        std::vector<std::string> prefixes;
+        static const std::string kTrellis = ".trellis";
+        for (const auto& kv : sh.root.obj) {
+            if (kv.first.size() > kTrellis.size() &&
+                kv.first.compare(kv.first.size() - kTrellis.size(), kTrellis.size(), kTrellis) == 0) {
+                prefixes.push_back(kv.first.substr(0, kv.first.size() - kTrellis.size()));
+            }
+        }
+        if (prefixes.empty()) { set_err(err_buf, err_cap, "No *.trellis dense projections found in bundle"); return -3; }
+
+        size_t max_K = 0, max_N = 0, max_prefill_N = 0;
+        uint64_t pending_vram = ctx->vram_bytes;
+        uint64_t next_fp = ctx->fingerprint;
+        staged.reserve(prefixes.size());
+
+        for (const std::string& pfx : prefixes) {
+            CudaProj pr;
+            ScopedProjGuard pr_guard{&pr};
+            std::vector<uint8_t> su_bytes;
+            uint64_t su_hash = 0;
+            if (!upload_proj_from_shard(sh, pfx, false, UTQ_BPW_X2_AUTO, UTQ_CODEBOOK_AUTO, nullptr, nullptr, SliceRange{}, pr, err_buf, err_cap,
+                                        &ctx->su_pool, &su_bytes, &su_hash)) {
+                rollback();
+                return -5;
+            }
+            if (ctx->limit_bytes > 0u && (pending_vram + pr.bytes) > ctx->limit_bytes) {
+                rollback();
+                set_err(err_buf, err_cap, "VRAM limit exceeded while loading dense bundle");
+                return -6;
+            }
+            std::string pfx_copy = pfx;
+            if (pr.su_owned && pr.d_su && !su_bytes.empty()) {
+                ctx->su_pool.push_back(SuPoolEntry{su_hash, std::move(su_bytes), pr.d_su});
+                pr.su_owned = false;
+            }
+            max_K = std::max<size_t>(max_K, pr.K);
+            max_N = std::max<size_t>(max_N, pr.N);
+            if (pr.N <= 32768u) max_prefill_N = std::max<size_t>(max_prefill_N, pr.N);
+            pending_vram += pr.bytes;
+            next_fp = fnv1a_update(next_fp, pfx_copy.data(), pfx_copy.size());
+            next_fp = fnv1a_update(next_fp, &pr.bytes, sizeof(pr.bytes));
+            staged.push_back(StagedDense{std::move(pfx_copy), std::move(pr)});
+            pr_guard.release();
+        }
+
+        if (!finalize_dense_bundle_scratch(ctx, max_K, max_N, max_prefill_N, err_buf, err_cap)) {
+            rollback();
+            return -6;
+        }
+
+        const size_t base_handle = ctx->dense_projs.size();
+        std::unordered_map<std::string, int> next_map = ctx->dense_name_to_handle;
+        next_map.reserve(next_map.size() + staged.size());
+        for (size_t k = 0; k < staged.size(); ++k) {
+            next_map[staged[k].pfx] = static_cast<int>(base_handle + k);
+        }
+        ctx->dense_projs.reserve(base_handle + staged.size());
+        // Everything from here is noexcept (moves within reserved capacity + map swap).
+        const int loaded = static_cast<int>(staged.size());
+        for (size_t k = 0; k < staged.size(); ++k) {
+            ctx->dense_projs.push_back(std::move(staged[k].pr));
+        }
+        ctx->dense_name_to_handle.swap(next_map);
+        ctx->vram_bytes = pending_vram;
+        ctx->fingerprint = next_fp;
+        staged.clear();
+        return loaded;
+    } catch (const std::exception&) {
+        rollback();
+        set_err(err_buf, err_cap, "Host allocation failed while loading dense bundle");
+        return -2;
+    }
+}
+
+extern "C" int utq_cuda_load_dense_bundle_slices(
+    UtqCudaCtx* ctx, const char* bundle_path,
+    const UtqDenseSliceSpec* specs, uint32_t num_specs, int* out_handles,
+    char* err_buf, size_t err_cap
+) {
+    if (!ctx || !bundle_path || (num_specs > 0u && (!specs || !out_handles))) {
+        set_err(err_buf, err_cap, "Invalid args");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    CudaDeviceGuard dg(ctx->device_id);
+    if (!dg.ok) { set_err(err_buf, err_cap, "cudaSetDevice failed"); return -1; }
+
+    for (uint32_t i = 0u; i < num_specs; ++i) out_handles[i] = -1;
+    const size_t su_pool_base = ctx->su_pool.size();
+    struct StagedSlice { uint32_t spec_idx; std::string pfx; bool full; CudaProj pr; };
+    std::vector<StagedSlice> staged;
+    auto rollback = [&]() {
+        for (auto& item : staged) free_proj(item.pr);
+        staged.clear();
+        for (size_t k = su_pool_base; k < ctx->su_pool.size(); ++k) {
+            if (ctx->su_pool[k].d_su) cudaFree(ctx->su_pool[k].d_su);
+        }
+        ctx->su_pool.resize(su_pool_base);
+        for (uint32_t i = 0u; i < num_specs; ++i) out_handles[i] = -1;
+    };
+
+    try {
+        MappedShard sh;
+        if (!sh.open_and_validate(bundle_path, err_buf, err_cap)) return -2;
+
+        size_t max_K = 0, max_N = 0, max_prefill_N = 0;
+        uint64_t pending_vram = ctx->vram_bytes;
+        uint64_t next_fp = ctx->fingerprint;
+        staged.reserve(num_specs);
+
+        for (uint32_t i = 0u; i < num_specs; ++i) {
+            const UtqDenseSliceSpec& sp = specs[i];
+            if (!sp.proj_name || sp.proj_name[0] == '\0') {
+                rollback();
+                set_err(err_buf, err_cap, "Empty proj_name in UtqDenseSliceSpec");
+                return -1;
+            }
+            std::string pfx(sp.proj_name);
+            if (sh.root.get(pfx + ".trellis") == nullptr) {
+                continue;
+            }
+            CudaProj pr;
+            ScopedProjGuard pr_guard{&pr};
+            std::vector<uint8_t> su_bytes;
+            uint64_t su_hash = 0;
+            const SliceRange sr{sp.row_lo, sp.row_len, sp.col_lo, sp.col_len};
+            if (!upload_proj_from_shard(sh, pfx, false, UTQ_BPW_X2_AUTO, UTQ_CODEBOOK_AUTO, nullptr, nullptr, sr, pr, err_buf, err_cap,
+                                        &ctx->su_pool, &su_bytes, &su_hash)) {
+                rollback();
+                return -5;
+            }
+            if (ctx->limit_bytes > 0u && (pending_vram + pr.bytes) > ctx->limit_bytes) {
+                rollback();
+                set_err(err_buf, err_cap, "VRAM limit exceeded while loading dense bundle slices");
+                return -6;
+            }
+            if (pr.su_owned && pr.d_su && !su_bytes.empty()) {
+                ctx->su_pool.push_back(SuPoolEntry{su_hash, std::move(su_bytes), pr.d_su});
+                pr.su_owned = false;
+            }
+            max_K = std::max<size_t>(max_K, pr.K);
+            max_N = std::max<size_t>(max_N, pr.N);
+            if (pr.N <= 32768u) max_prefill_N = std::max<size_t>(max_prefill_N, pr.N);
+            pending_vram += pr.bytes;
+            next_fp = fnv1a_update(next_fp, pfx.data(), pfx.size());
+            next_fp = fnv1a_update(next_fp, &pr.bytes, sizeof(pr.bytes));
+            const bool is_full = (sp.row_lo == 0u && sp.row_len == 0u && sp.col_lo == 0u && sp.col_len == 0u);
+            if (!is_full) {
+                next_fp = fnv1a_update(next_fp, &sp.row_lo, sizeof(sp.row_lo));
+                next_fp = fnv1a_update(next_fp, &sp.row_len, sizeof(sp.row_len));
+                next_fp = fnv1a_update(next_fp, &sp.col_lo, sizeof(sp.col_lo));
+                next_fp = fnv1a_update(next_fp, &sp.col_len, sizeof(sp.col_len));
+            }
+            staged.push_back(StagedSlice{i, std::move(pfx), is_full, std::move(pr)});
+            pr_guard.release();
+        }
+
+        if (!staged.empty() && !finalize_dense_bundle_scratch(ctx, max_K, max_N, max_prefill_N, err_buf, err_cap)) {
+            rollback();
+            return -6;
+        }
+
+        const size_t base_handle = ctx->dense_projs.size();
+        std::unordered_map<std::string, int> next_map = ctx->dense_name_to_handle;
+        next_map.reserve(next_map.size() + staged.size());
+        for (size_t k = 0; k < staged.size(); ++k) {
+            const int handle = static_cast<int>(base_handle + k);
+            if (staged[k].full || next_map.find(staged[k].pfx) == next_map.end()) {
+                next_map[staged[k].pfx] = handle;
+            }
+        }
+        ctx->dense_projs.reserve(base_handle + staged.size());
+        // Everything from here is noexcept (moves within reserved capacity + map swap).
+        const int loaded = static_cast<int>(staged.size());
+        for (size_t k = 0; k < staged.size(); ++k) {
+            const int handle = static_cast<int>(base_handle + k);
+            ctx->dense_projs.push_back(std::move(staged[k].pr));
+            out_handles[staged[k].spec_idx] = handle;
+        }
+        ctx->dense_name_to_handle.swap(next_map);
+        ctx->vram_bytes = pending_vram;
+        ctx->fingerprint = next_fp;
+        staged.clear();
+        return loaded;
+    } catch (const std::exception&) {
+        rollback();
+        set_err(err_buf, err_cap, "Host allocation failed while loading dense bundle slices");
+        return -2;
+    }
+}
+
+extern "C" int utq_cuda_dense_handle(const UtqCudaCtx* ctx, const char* proj_name) {
+    if (!ctx || !proj_name) return -1;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    auto it = ctx->dense_name_to_handle.find(proj_name);
+    return (it == ctx->dense_name_to_handle.end()) ? -1 : it->second;
+}
+
+extern "C" int utq_cuda_dense_linear_dev(
+    UtqCudaCtx* ctx, void* cuda_stream, int proj_handle,
+    const uint16_t* d_x_bf16, uint32_t x_ld,
+    void* d_y, uint32_t y_ld, uint32_t y_col, uint32_t y_is_f32,
+    uint32_t m, uint32_t orig_k, uint32_t orig_n,
+    uint32_t prefill_mode
+) {
+    if (!ctx || !d_x_bf16 || !d_y || m == 0u) return -1;
+    if (prefill_mode != UTQ_EXEC_DECODE &&
+        prefill_mode != UTQ_CUDA_DENSE_PREFILL_BF16 &&
+        prefill_mode != UTQ_CUDA_DENSE_DECODE_EXACT &&
+        prefill_mode != UTQ_CUDA_DENSE_PREFILL_FP8) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    CudaDeviceGuard dg(ctx->device_id);
+    if (!dg.ok) return -1;
+    if (proj_handle < 0 || size_t(proj_handle) >= ctx->dense_projs.size()) return -1;
+    const CudaProj& pr = ctx->dense_projs[size_t(proj_handle)];
+    if (orig_k != pr.K || orig_n > pr.N || x_ld < pr.K || uint64_t(y_col) + uint64_t(orig_n) > uint64_t(y_ld)) {
+        return -1;
+    }
+    // Reject overlapping input/output ranges across the full call (multi-chunk & fallback-restart safe).
+    const size_t y_elem_bytes = y_is_f32 ? sizeof(float) : sizeof(uint16_t);
+    const uintptr_t x_lo = reinterpret_cast<uintptr_t>(d_x_bf16);
+    const uintptr_t y_lo = reinterpret_cast<uintptr_t>(d_y);
+    const uint64_t x_elems = uint64_t(m) * uint64_t(x_ld);
+    const uint64_t y_elems = uint64_t(m) * uint64_t(y_ld);
+    if ((x_lo & 1u) != 0u || (y_lo & (y_elem_bytes - 1u)) != 0u ||
+        x_elems > (UINTPTR_MAX - x_lo) / sizeof(uint16_t) ||
+        y_elems > (UINTPTR_MAX - y_lo) / y_elem_bytes) {
+        return -1;
+    }
+    const uintptr_t x_hi = x_lo + static_cast<uintptr_t>(x_elems * sizeof(uint16_t));
+    const uintptr_t y_hi = y_lo + static_cast<uintptr_t>(y_elems * y_elem_bytes);
+    if ((x_lo < y_hi) && (y_lo < x_hi)) return -1;
+
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    const int cap_state = stream_is_capturing(st);
+    if (cap_state < 0) return -1;
+    const bool capturing = (cap_state == 1);
+    const bool exact_dense = (prefill_mode == UTQ_CUDA_DENSE_DECODE_EXACT);
+    const bool decode_or_exact = (m <= 64u || prefill_mode == UTQ_EXEC_DECODE || exact_dense);
+    if (capturing && !decode_or_exact) return -1;
+
+    DenseScratchScope ds_scope{ctx, st, capturing};
+    const int sync_rc = ds_scope.enter();
+    if (sync_rc != 0) return sync_rc;
+
+    DenseScratch& ds = ctx->dense;
+    const bool direct_f32 = (y_is_f32 != 0u && y_col == 0u && y_ld == pr.N && orig_n == pr.N);
+
+    // Fast single-pass BF16 dense decode / speculative verify (B=1..64, 100% CUDA-Graph-safe, zero d_y_tmp).
+    // Note: eager and CUDA Graph capture select the exact same kernel (no capture-only algorithm override).
+    if (y_is_f32 == 0u && decode_or_exact) {
+        const uint32_t active_rt = (orig_n + 31u) >> 5;
+        if (active_rt == 0u) return ds_scope.finish(0);
+        if (!ds.d_xrot || ds.cap_xrot_elems < pr.K || !ds.d_part) return -2;
+        UtqFusedDenseDesc desc{};
+        desc.words[0]   = pr.d_words;
+        desc.s_row[0]   = pr.d_srow;
+        desc.rt_end[0]  = active_rt;
+        desc.col_off[0] = y_col;
+        desc.orig_n[0]  = orig_n;
+        desc.num_projs  = 1u;
+        desc.total_n_rt = active_rt;
+        desc.K          = pr.K;
+        desc.out_stride = y_ld;
+
+        const uint32_t max_tok_xrot = std::max<uint32_t>(1u, static_cast<uint32_t>(ds.cap_xrot_elems / pr.K));
+        uint32_t exact_sk = 1u;
+        uint32_t tok_step = std::min<uint32_t>(32u, max_tok_xrot);
+        if (exact_dense) {
+            // Pin Split-K to M=1 and chunk <= 8 so scalar exact reduction order never shifts with batch size.
+            exact_sk = choose_dense_decode_sk(
+                ctx->sm_count, ctx->decode_sk_override,
+                desc.total_n_rt, desc.K, 1u, ds.cap_part_floats, true);
+            const uint64_t per_tok_part = uint64_t(exact_sk) * uint64_t(active_rt) * 32ull;
+            const uint32_t max_tok_part = (exact_sk <= 1u || per_tok_part == 0ull)
+                ? 8u
+                : std::max<uint32_t>(1u, static_cast<uint32_t>(ds.cap_part_floats / per_tok_part));
+            tok_step = std::min<uint32_t>(8u, std::min(max_tok_xrot, max_tok_part));
+        }
+        uint16_t* y_bf16 = static_cast<uint16_t*>(d_y);
+
+        for (uint32_t tok0 = 0u; tok0 < m; tok0 += tok_step) {
+            const uint32_t sub_tok = std::min(tok_step, m - tok0);
+            const uint16_t* sub_x  = d_x_bf16 + static_cast<size_t>(tok0) * x_ld;
+            uint16_t*       sub_y  = y_bf16 + static_cast<size_t>(tok0) * y_ld;
+            const bool contiguous_x = (x_ld == pr.K);
+            const bool fuse_m1 = (!exact_dense && contiguous_x && sub_tok == 1u && pr.K <= 4096u && active_rt <= 512u);
+            const bool fuse_tc = (!exact_dense && contiguous_x && sub_tok >= 3u && sub_tok <= 8u
+                                  && uint64_t(sub_tok) * uint64_t(pr.K) <= 2048ull && active_rt <= 128u);
+            const bool fuse_prep = fuse_m1 || fuse_tc;
+            if (!fuse_prep) {
+                utq_prep_bf16_strided_su_kernel<<<dim3(pr.K >> 7, (sub_tok + 3u) / 4u), 128, 0, st>>>(
+                    sub_x, x_ld, pr.d_su, ds.d_xrot, int(pr.K), int(sub_tok));
+            }
+            const uint32_t sk = exact_dense ? exact_sk : choose_dense_decode_sk(
+                ctx->sm_count, ctx->decode_sk_override,
+                desc.total_n_rt, desc.K, sub_tok, ds.cap_part_floats, false);
+            if (!dispatch_dense_decode_bf16(
+                    st, pr.cb_id, pr.rate_x2, desc,
+                    ds.d_xrot, ds.d_part, sub_y,
+                    ctx->d_lut_i8, ctx->d_lut_bf16, int(sub_tok), int(sk),
+                    fuse_prep ? sub_x : nullptr,
+                    fuse_prep ? pr.d_su : nullptr,
+                    fuse_prep ? pr.K : 0u,
+                    exact_dense)) {
+                return -3;
+            }
+        }
+        return ds_scope.finish(0);
+    }
+
+    if (decode_or_exact) {
+        if (!ds.d_xrot || ds.cap_xrot_elems < pr.K || !ds.d_part || !ds.d_dense_eid_zero) return -2;
+        if (!direct_f32 && (!ds.d_y_tmp || ds.cap_y_floats < pr.N)) return -2;
+        const int sk = select_dense_decode_sk(ctx, pr.N, pr.K, exact_dense ? 1u : m);
+        const uint32_t dec_chunk = (sk <= 1) ? DEC_DENSE_CHUNK_TOK : dense_dec_chunk_for_n(pr.N);
+        const uint32_t max_b_tok = exact_dense ? 1u : ((sk <= 1) ? 4u : std::min(4u, dec_chunk));
+        const uint32_t xrot_chunk = std::max<uint32_t>(1u, static_cast<uint32_t>(ds.cap_xrot_elems / pr.K));
+        const uint32_t base_chunk = std::min(dec_chunk, xrot_chunk);
+        const uint32_t safe_chunk = direct_f32 ? base_chunk : std::min<uint32_t>(base_chunk, static_cast<uint32_t>(ds.cap_y_floats / pr.N));
+        if (safe_chunk == 0u) return -2;
+
+        for (uint32_t tok0 = 0u; tok0 < m; tok0 += safe_chunk) {
+            const uint32_t sub_tok = std::min(safe_chunk, m - tok0);
+            utq_prep_bf16_strided_su_kernel<<<dim3(pr.K >> 7, (sub_tok + 3u) / 4u), 128, 0, st>>>(
+                d_x_bf16 + static_cast<size_t>(tok0) * x_ld, x_ld,
+                pr.d_su, ds.d_xrot, int(pr.K), int(sub_tok));
+            float* dst_f32 = direct_f32
+                ? (static_cast<float*>(d_y) + static_cast<size_t>(tok0) * pr.N)
+                : ds.d_y_tmp;
+            for (uint32_t b0 = 0u; b0 < sub_tok; b0 += max_b_tok) {
+                const uint32_t b_cur = std::min(max_b_tok, sub_tok - b0);
+                if (!dispatch_decode(st, pr,
+                                     ds.d_xrot + static_cast<size_t>(b0) * pr.K,
+                                     ds.d_dense_eid_zero, ds.d_part,
+                                     dst_f32 + static_cast<size_t>(b0) * pr.N,
+                                     ctx->d_lut_f16, 1, int(b_cur), sk)) {
+                    return -3;
+                }
+            }
+            if (!direct_f32) {
+                uint8_t* y_off = static_cast<uint8_t*>(d_y) + static_cast<size_t>(tok0) * y_ld * (y_is_f32 ? 4u : 2u);
+                utq_store_dense_out_kernel<<<dim3((orig_n + 255u) / 256u, sub_tok), 256, 0, st>>>(
+                    ds.d_y_tmp, pr.N, y_off, y_ld, y_col, y_is_f32, sub_tok, orig_n);
+            }
+        }
+        return ds_scope.finish(0);
+    }
+
+    // Roofline FP8 E4M3 prefill (m > 64, prefill_mode == FP8, SM89+):
+    // 1. Fused s_u + H128 + per-row FP8 E4M3 activation quant (zero d_xrot round-trip)
+    // 2. UTQ -> FP8 E4M3 weight dequant (2x less write bandwidth into existing ds.d_w_bf16)
+    // 3. cuBLASLt FP8 E4M3 Tensor Core GEMM (reusing ds.d_part as workspace -> 0 extra VRAM)
+    // 4. Vectorized rank-1 s_row[n] * x_sc[m] epilogue into d_y
+    const UtqCublasLtApi& lt = UtqCublasLtApi::get();
+    const char* env_dense_fp8 = getenv("UTQ_CUDA_DENSE_FP8");
+    const bool dense_fp8_enabled = !(env_dense_fp8 && env_dense_fp8[0] == '0' && env_dense_fp8[1] == '\0');
+    const size_t fp8_smem_k = static_cast<size_t>(pr.K) * sizeof(__nv_bfloat16);
+    if (prefill_mode == UTQ_CUDA_DENSE_PREFILL_FP8 && dense_fp8_enabled && ctx->sm_arch >= 89 &&
+        fp8_smem_k <= UTQ_FP8_PREP_MAX_DYN_SMEM &&
+        lt.loaded && ds.cublaslt_handle && ds.d_w_bf16 && ds.d_xe4m3 && ds.d_xsc && ds.d_y_tmp) {
+        const uint32_t raw_is_bf16 = (y_is_f32 == 0u) ? 1u : 0u;
+        const int d_type = raw_is_bf16 ? UtqCublasLtApi::TYPE_BF16 : UtqCublasLtApi::TYPE_F32;
+        const size_t y_tmp_elems = raw_is_bf16 ? (ds.cap_y_floats * 2u) : ds.cap_y_floats;
+        const uint32_t tok_cap = (ds.cap_fp8_K >= pr.K)
+            ? static_cast<uint32_t>(ds.cap_fp8_tok & ~size_t(15u))
+            : 0u;
+        const size_t w_e4m3_bytes = ds.cap_w_elems * sizeof(uint16_t);
+        const uint32_t max_n_rows_w = static_cast<uint32_t>((w_e4m3_bytes / pr.K) & ~size_t(31u));
+        if (tok_cap >= 16u && max_n_rows_w >= 32u) {
+            struct LtDescGuard {
+                const UtqCublasLtApi& api; void* h = nullptr;
+                ~LtDescGuard() { if (h) api.desc_destroy(h); }
+            };
+            struct LtLayGuard {
+                const UtqCublasLtApi& api; void* h = nullptr;
+                ~LtLayGuard() { if (h) api.lay_destroy(h); }
+            };
+            void* ws_ptr = ds.d_part;
+            const size_t ws_bytes = ws_ptr ? std::min<size_t>(32ull << 20, ds.cap_part_floats * sizeof(float)) : 0u;
+            const float alpha = 1.0f, beta = 0.0f;
+            const int opT = UtqCublasLtApi::OP_T, opN = UtqCublasLtApi::OP_N;
+            bool fp8_ok = true;
+            for (uint32_t tok0 = 0u; tok0 < m && fp8_ok; tok0 += tok_cap) {
+                const uint32_t sub_tok = std::min(tok_cap, m - tok0);
+                const uint32_t sub_tok_pad = (sub_tok + 15u) & ~15u;
+                const uint32_t max_n_rows_y = static_cast<uint32_t>((y_tmp_elems / sub_tok_pad) & ~size_t(31u));
+                const uint32_t max_n_rows = std::min(max_n_rows_w, max_n_rows_y);
+                if (max_n_rows < 32u) { fp8_ok = false; break; }
+
+                utq_prep_e4m3_from_bf16_su_kernel<<<sub_tok, 256, fp8_smem_k, st>>>(
+                    d_x_bf16 + static_cast<size_t>(tok0) * x_ld, x_ld,
+                    pr.d_su, nullptr,
+                    ds.d_xe4m3, ds.d_xsc, int(pr.K), int(sub_tok), 1, nullptr, 0u);
+                if (cudaGetLastError() != cudaSuccess) return -4;
+                if (sub_tok_pad > sub_tok) {
+                    if (cudaMemsetAsync(ds.d_xe4m3 + static_cast<size_t>(sub_tok) * pr.K, 0,
+                                        static_cast<size_t>(sub_tok_pad - sub_tok) * pr.K, st) != cudaSuccess) {
+                        return -4;
+                    }
+                }
+
+                LtLayGuard lB{lt};
+                if (lt.lay_create(&lB.h, UtqCublasLtApi::TYPE_E4M3, pr.K, sub_tok_pad, int64_t(pr.K)) != 0) {
+                    fp8_ok = false; break;
+                }
+                LtDescGuard op{lt};
+                if (lt.desc_create(&op.h, UtqCublasLtApi::COMPUTE_32F, UtqCublasLtApi::TYPE_F32) != 0 ||
+                    lt.desc_set_attr(op.h, UtqCublasLtApi::DESC_TRANSA, &opT, sizeof(opT)) != 0 ||
+                    lt.desc_set_attr(op.h, UtqCublasLtApi::DESC_TRANSB, &opN, sizeof(opN)) != 0) {
+                    fp8_ok = false; break;
+                }
+
+                for (uint32_t n0 = 0u; n0 < orig_n && fp8_ok; n0 += max_n_rows) {
+                    const uint32_t n_cur = std::min(max_n_rows, orig_n - n0);
+                    const uint32_t n_pad = (n_cur + 31u) & ~31u;
+                    if (!dispatch_dequant_dense_e4m3(st, pr, n0 >> 5, n_pad,
+                                                     reinterpret_cast<uint8_t*>(ds.d_w_bf16), ctx->d_lut_e4m3)) {
+                        fp8_ok = false; break;
+                    }
+                    if (cudaGetLastError() != cudaSuccess) return -4;
+                    LtLayGuard lA{lt}, lD{lt};
+                    if (lt.lay_create(&lA.h, UtqCublasLtApi::TYPE_E4M3, pr.K, n_pad, int64_t(pr.K)) != 0 ||
+                        lt.lay_create(&lD.h, d_type, n_pad, sub_tok_pad, int64_t(n_pad)) != 0) {
+                        fp8_ok = false; break;
+                    }
+                    const DenseScratch::LtAlgoKey key{n_pad, sub_tok_pad, pr.K, raw_is_bf16};
+                    UtqCublasLtApi::Algo algo{};
+                    bool from_cache = false;
+                    auto it = ds.lt_algo_cache.find(key);
+                    if (it != ds.lt_algo_cache.end()) {
+                        memcpy(&algo.data, &it->second.data, sizeof(algo.data));
+                        from_cache = true;
+                    } else {
+                        void* pref = nullptr;
+                        UtqCublasLtApi::HeuristicResult hr{};
+                        int found = 0;
+                        bool h_ok = (lt.pref_create(&pref) == 0 &&
+                                     lt.pref_set_attr(pref, UtqCublasLtApi::PREF_MAX_WS, &ws_bytes, sizeof(ws_bytes)) == 0 &&
+                                     lt.get_heuristic(ds.cublaslt_handle, op.h, lA.h, lB.h, lD.h, lD.h, pref, 1, &hr, &found) == 0 &&
+                                     found > 0 && hr.state == 0 && hr.workspaceSize <= ws_bytes);
+                        if (pref) lt.pref_destroy(pref);
+                        if (!h_ok) { fp8_ok = false; break; }
+                        algo = hr.algo;
+                        DenseScratch::LtAlgoEntry ent{};
+                        memcpy(&ent.data, &algo.data, sizeof(ent.data));
+                        try { ds.lt_algo_cache.emplace(key, ent); } catch (...) {}
+                    }
+                    int lrc = lt.matmul(
+                        ds.cublaslt_handle, op.h, &alpha,
+                        ds.d_w_bf16, lA.h,
+                        ds.d_xe4m3,  lB.h,
+                        &beta,
+                        ds.d_y_tmp,  lD.h,
+                        ds.d_y_tmp,  lD.h,
+                        &algo, ws_ptr, ws_bytes, st);
+                    if (lrc != 0) {
+                        if (from_cache) ds.lt_algo_cache.erase(key);
+                        fp8_ok = false;
+                        break;
+                    }
+
+                    uint8_t* y_off = static_cast<uint8_t*>(d_y) + static_cast<size_t>(tok0) * y_ld * (y_is_f32 ? 4u : 2u);
+                    const uint32_t pairs = (n_cur + 1u) >> 1;
+                    utq_scale_dense_fp8_out_kernel<<<dim3((pairs + 255u) / 256u, sub_tok), 256, 0, st>>>(
+                        ds.d_y_tmp, n_pad, raw_is_bf16,
+                        pr.d_srow + n0, ds.d_xsc,
+                        y_off, y_ld, y_col + n0, y_is_f32, sub_tok, n_cur);
+                    if (cudaGetLastError() != cudaSuccess) return -4;
+                }
+            }
+            if (fp8_ok) return ds_scope.finish(0);
+        }
+    }
+
+    // Roofline prefill: decode UTQ dense weight ONCE into d_w_bf16 + cuBLAS BF16 Tensor Core GEMM!
+    const UtqCublasApi& cb = UtqCublasApi::get();
+    if (cb.loaded && cb.gemm_ex && ds.cublas_handle && ds.d_w_bf16 && ds.d_xrot && ds.cap_xrot_elems >= pr.K) {
+        if (cb.set_stream(ds.cublas_handle, st) == 0) {
+            const uint32_t tok_cap = std::max<uint32_t>(1u, static_cast<uint32_t>(ds.cap_xrot_elems / pr.K));
+            const uint32_t max_n_rows = static_cast<uint32_t>((ds.cap_w_elems / pr.K) & ~size_t(31u));
+            if (max_n_rows >= 32u) {
+                const float alpha = 1.0f, beta = 0.0f;
+                const int y_type = y_is_f32 ? UtqCublasApi::TYPE_F32 : UtqCublasApi::TYPE_BF16;
+                const size_t y_esz = y_is_f32 ? 4u : 2u;
+                for (uint32_t tok0 = 0u; tok0 < m; tok0 += tok_cap) {
+                    const uint32_t sub_tok = std::min(tok_cap, m - tok0);
+                    utq_prep_bf16_strided_su_kernel<<<dim3(pr.K >> 7, (sub_tok + 3u) / 4u), 128, 0, st>>>(
+                        d_x_bf16 + static_cast<size_t>(tok0) * x_ld, x_ld,
+                        pr.d_su, ds.d_xrot, int(pr.K), int(sub_tok));
+                    for (uint32_t n0 = 0u; n0 < orig_n; n0 += max_n_rows) {
+                        const uint32_t n_cur = std::min(max_n_rows, orig_n - n0);
+                        const uint32_t n_pad = (n_cur + 31u) & ~31u;
+                        if (!dispatch_dequant_dense_bf16(st, pr, n0 >> 5, n_pad, 1u, ds.d_w_bf16, ctx->d_lut_i8)) {
+                            return -3;
+                        }
+                        uint8_t* y_ptr = static_cast<uint8_t*>(d_y) + (static_cast<size_t>(tok0) * y_ld + y_col + n0) * y_esz;
+                        int crc = cb.gemm_ex(
+                            ds.cublas_handle,
+                            UtqCublasApi::OP_T, UtqCublasApi::OP_N,
+                            int(n_cur), int(sub_tok), int(pr.K),
+                            &alpha,
+                            ds.d_w_bf16, UtqCublasApi::TYPE_BF16, int(pr.K),
+                            ds.d_xrot,   UtqCublasApi::TYPE_BF16, int(pr.K),
+                            &beta,
+                            y_ptr,       y_type,                  int(y_ld),
+                            UtqCublasApi::COMPUTE_32F, UtqCublasApi::GEMM_TC
+                        );
+                        if (crc != 0) return -5;
+                    }
+                }
+                return ds_scope.finish(0);
+            }
+        }
+    }
+
+    if (!ds.d_tiles || ds.cap_tiles == 0u) return -2;
+    if (!direct_f32 && (!ds.d_y_tmp || ds.cap_y_floats < pr.N)) return -2;
+    const size_t smem_k = static_cast<size_t>(pr.K) * sizeof(__nv_bfloat16);
+    const bool fp8_scratch_ok = (ds.d_xe4m3 != nullptr && ds.d_xsc != nullptr && ds.cap_fp8_K >= pr.K);
+    const bool use_fp8_fallback = (prefill_mode == UTQ_CUDA_DENSE_PREFILL_FP8 && dense_fp8_enabled &&
+                                   ctx->fp8_mma_compiled && fp8_scratch_ok &&
+                                   smem_k <= UTQ_FP8_PREP_MAX_DYN_SMEM);
+    if (!use_fp8_fallback && (!ds.d_xrot || ds.cap_xrot_elems < pr.K)) return -2;
+    const uint32_t tile_tok_cap = static_cast<uint32_t>(std::min<size_t>(
+        use_fp8_fallback ? 2048u : PRE_DENSE_CHUNK_TOK,
+        ds.cap_tiles * (use_fp8_fallback ? 64u : 32u)));
+    const uint32_t mode_cap = use_fp8_fallback
+        ? tile_tok_cap
+        : std::min<uint32_t>(tile_tok_cap, static_cast<uint32_t>(ds.cap_xrot_elems / pr.K));
+    const uint32_t max_chunk = direct_f32 ? mode_cap : std::min<uint32_t>(mode_cap, static_cast<uint32_t>(ds.cap_y_floats / pr.N));
+    if (max_chunk == 0u) return -2;
+
+    for (uint32_t tok0 = 0u; tok0 < m; tok0 += max_chunk) {
+        const uint32_t sub_tok = std::min(max_chunk, m - tok0);
+        const uint16_t* sub_x = d_x_bf16 + static_cast<size_t>(tok0) * x_ld;
+        float* dst_f32 = direct_f32
+            ? (static_cast<float*>(d_y) + static_cast<size_t>(tok0) * pr.N)
+            : ds.d_y_tmp;
+
+        if (use_fp8_fallback) {
+            const uint32_t n_tiles = (sub_tok + 63u) / 64u;
+            utq_fill_dense_fp8_tiles_kernel<<<(n_tiles + 255u) / 256u, 256, 0, st>>>(
+                reinterpret_cast<uint4*>(ds.d_tiles), sub_tok, n_tiles);
+            utq_prep_e4m3_from_bf16_su_kernel<<<sub_tok, 256, smem_k, st>>>(
+                sub_x, x_ld, pr.d_su, nullptr,
+                ds.d_xe4m3, ds.d_xsc, int(pr.K), int(sub_tok), 1, nullptr, 0u);
+            if (!dispatch_prefill_fp8(st, pr, ds.d_xe4m3, ds.d_xsc, ds.d_tiles, n_tiles, dst_f32, ctx->d_lut_e4m3)) {
+                return -3;
+            }
+        } else {
+            const uint32_t n_tiles = (sub_tok + 31u) / 32u;
+            utq_fill_dense_tiles_kernel<<<(n_tiles + 255u) / 256u, 256, 0, st>>>(ds.d_tiles, sub_tok, n_tiles);
+            utq_prep_bf16_strided_su_kernel<<<dim3(pr.K >> 7, (sub_tok + 3u) / 4u), 128, 0, st>>>(
+                sub_x, x_ld, pr.d_su, ds.d_xrot, int(pr.K), int(sub_tok));
+            if (!dispatch_prefill_bf16(st, pr, ds.d_xrot, ds.d_tiles, n_tiles, dst_f32, ctx->d_lut_bf16)) {
+                return -3;
+            }
+        }
+
+        if (!direct_f32) {
+            uint8_t* y_off = static_cast<uint8_t*>(d_y) + static_cast<size_t>(tok0) * y_ld * (y_is_f32 ? 4u : 2u);
+            utq_store_dense_out_kernel<<<dim3((orig_n + 255u) / 256u, sub_tok), 256, 0, st>>>(
+                ds.d_y_tmp, pr.N, y_off, y_ld, y_col, y_is_f32, sub_tok, orig_n);
+        }
+    }
+    return ds_scope.finish(0);
+}
+
+static __global__ void __launch_bounds__(256) utq_swiglu_bf16_kernel(
+    const __nv_bfloat16* __restrict__ g,
+    const __nv_bfloat16* __restrict__ u,
+    __nv_bfloat16*       __restrict__ out,
+    uint64_t numel, float limit
+) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    if (idx >= numel) return;
+    float gv = __bfloat162float(g[idx]);
+    float uv = __bfloat162float(u[idx]);
+    if (limit > 0.0f) {
+        gv = fminf(gv, limit);
+        uv = fminf(fmaxf(uv, -limit), limit);
+    }
+    float y = (gv / (1.0f + expf(-gv))) * uv;
+    out[idx] = __float2bfloat16_rn(y);
+}
+
+extern "C" int utq_cuda_swiglu_bf16_dev(
+    void* cuda_stream, const uint16_t* d_g_bf16, const uint16_t* d_u_bf16,
+    uint16_t* d_out_bf16, uint64_t numel, float limit
+) {
+    if (!d_g_bf16 || !d_u_bf16 || !d_out_bf16) return -1;
+    if (numel == 0ull) return 0;
+    const uint32_t blocks = static_cast<uint32_t>((numel + 255ull) / 256ull);
+    utq_swiglu_bf16_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(cuda_stream)>>>(
+        reinterpret_cast<const __nv_bfloat16*>(d_g_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(d_u_bf16),
+        reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
+        numel, limit);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -4;
 }

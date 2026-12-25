@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib.util
 import os
 import pathlib
 import sys
@@ -268,6 +269,102 @@ class TestUtqCudaEncConfig(unittest.TestCase):
             self.assertEqual(len(tag), 12)
             int(tag, 16)
 
+    def test_rate_x2_2_validation_and_cb_resolution(self) -> None:
+        from utq.encode._determinism import resolve_encoder_cb_and_scale, validate_encoder_rate_cb
+
+        validate_encoder_rate_cb(0, 2, (64,))
+        validate_encoder_rate_cb(0, 2)
+        for bad_cb in (1, 2, -1, 3):
+            with self.assertRaises(ValueError):
+                validate_encoder_rate_cb(bad_cb, 2, (64,))
+            with self.assertRaises(ValueError):
+                validate_encoder_rate_cb(bad_cb, 2)
+        for bad_shape in ((32,), (128,), (512,), (1, 64)):
+            with self.assertRaises(ValueError):
+                validate_encoder_rate_cb(0, 2, bad_shape)
+
+        cid, sc = resolve_encoder_cb_and_scale(2, None, None)
+        self.assertEqual(cid, 0)
+        self.assertGreater(sc, 0.0)
+        self.assertEqual(resolve_encoder_cb_and_scale(2, 0, 0.90), (0, 0.90))
+        for bad_cb in (1, 2):
+            with self.assertRaises(ValueError):
+                resolve_encoder_cb_and_scale(2, bad_cb, None)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "torch not installed")
+    def test_rate_x2_2_ring_unpack_and_deterministic_encode_helpers(self) -> None:
+        import torch
+        from utq.encode import (
+            compute_mlp_channel_importance,
+            compute_unit_row_swt,
+            deterministic_encode_context,
+            make_rademacher_su,
+            quantize_weight_utq,
+        )
+
+        # 1. Verify rate_x2=2 (nwords=8, k_even=k_odd=1) circular ring bit-unpack against trellis recurrence
+        signed_lut, rms = build_signed_i8_lut(0)
+        lut_pos = [float(signed_lut[i]) * (0.90 / rms) for i in range(64)]
+        lut_signed = lut_pos + [-v for v in lut_pos]
+        branches = [((i * 37 + 13) >> 2) & 1 for i in range(256)]
+        tw = [0] * 8
+        for i, b in enumerate(branches):
+            tw[i >> 5] |= b << (i & 31)
+        s = 0
+        for i in range(240, 256):
+            s = (s >> 1) | (branches[i] << 15)
+        expected: list[list[float]] = []
+        for r in range(32):
+            row: list[float] = []
+            for c in range(8):
+                s = (s >> 1) | (branches[r * 8 + c] << 15)
+                row.append(lut_signed[((s * UTQ_MUL_CONST) & 0xFFFFFFFF) >> 25])
+            expected.append(row)
+        decoded = _decode_tile_ref(tw, 0, 2, lut_pos)
+        self.assertEqual(decoded, expected)
+
+        # 2. Verify deterministic_encode_context toggles & restores PyTorch deterministic flag
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        with deterministic_encode_context(True):
+            self.assertTrue(torch.are_deterministic_algorithms_enabled())
+        self.assertEqual(torch.are_deterministic_algorithms_enabled(), prev_det)
+
+        # 3. Verify quantize_weight_utq(rate_x2=2, deterministic=True) + weighting deterministic helpers
+        class _StubEnc:
+            torch_device = "cpu"
+            device_id = 0
+
+            def quantize_device_ldlq(
+                self, w_unit: Any, d_L: Any, shared_H: bool, d_lut_pos: Any, cid: int, rx2: int, **_: Any
+            ) -> tuple[Any, Any, int, int]:
+                e, n, k = w_unit.shape
+                words = torch.zeros((e, n // 32, k // 8, 4 * rx2), dtype=torch.int32)
+                return w_unit.clone(), words, (e * (n // 32) * (k // 8)), 0
+
+            def pack_su_device(self, su: Any) -> Any:
+                return torch.zeros((su.shape[-1] // 32,), dtype=torch.int32)
+
+        W = _det_f32_tensor((32, 128), seed=42, scale=0.5)
+        H = torch.eye(128, dtype=torch.float64)
+        su = make_rademacher_su(128, 7, device="cpu")
+        r1 = quantize_weight_utq(_StubEnc(), W, H, su, rate_x2=2, deterministic=True, return_wq=True)
+        r2 = quantize_weight_utq(_StubEnc(), W, H, su, rate_x2=2, deterministic=True, return_wq=True)
+        self.assertEqual(r1.cb_id, 0)
+        self.assertEqual(r1.rate_x2, 2)
+        self.assertEqual(tuple(r1.trellis_i32.shape), (1, 16, 8))
+        self.assertTrue(torch.equal(r1.s_row_eff_f32, r2.s_row_eff_f32))
+        self.assertTrue(torch.equal(r1.Wq_orig, r2.Wq_orig))
+        with self.assertRaises(ValueError):
+            quantize_weight_utq(_StubEnc(), W, None, su, rate_x2=2, cb_id=1, deterministic=True)
+
+        imp_a = compute_mlp_channel_importance(W, deterministic=True)
+        imp_b = compute_mlp_channel_importance(W, deterministic=True)
+        self.assertTrue(torch.equal(imp_a, imp_b))
+        rms_v = torch.sqrt((W * W).mean(dim=-1).clamp_min(1e-12))
+        swt_a = compute_unit_row_swt(torch.arange(1, 33, dtype=torch.float32), rms_v, deterministic=True)
+        swt_b = compute_unit_row_swt(torch.arange(1, 33, dtype=torch.float32), rms_v, deterministic=True)
+        self.assertTrue(torch.equal(swt_a, swt_b))
+
 
 class TestUtqCudaEncLiveGpu(unittest.TestCase):
     @staticmethod
@@ -298,10 +395,11 @@ class TestUtqCudaEncLiveGpu(unittest.TestCase):
         d_L = L_cpu.to(dev).contiguous()
 
         with UtqCudaEncoder(device_id=0) as enc:
-            for cb_id, rate_x2 in ALL_15_VALID_PAIRS:
+            for cb_id, rate_x2 in ((0, 2),) + ALL_15_VALID_PAIRS:
                 signed_lut, rms = build_signed_i8_lut(cb_id)
                 half = len(signed_lut) // 2
-                lut_pos = [float(signed_lut[i]) * (DEFAULT_CB_SCALE[rate_x2] / rms) for i in range(half)]
+                cb_sc = DEFAULT_CB_SCALE.get(rate_x2, 0.90)
+                lut_pos = [float(signed_lut[i]) * (cb_sc / rms) for i in range(half)]
                 d_lut = torch.tensor(lut_pos, dtype=torch.float32, device=dev).contiguous()
 
                 d_Wq, d_words, closed, fb = enc.quantize_device_ldlq(
@@ -324,6 +422,11 @@ class TestUtqCudaEncLiveGpu(unittest.TestCase):
                                 places=5,
                                 msg=f"cb={cb_id} rx2={rate_x2} tile=({e},{rt},{cb}) ({r},{c})",
                             )
+            # Reject rate_x2=2 with cb_id != 0 at Python + C ABI boundaries
+            d_lut_512 = torch.ones((512,), dtype=torch.float32, device=dev)
+            for bad_cb in (1, 2):
+                with self.assertRaises(ValueError):
+                    enc.quantize_device_ldlq(d_W, None, False, d_lut_512, bad_cb, 2, warm_steps=64)
 
     def test_large_grid_dynamic_queue_unshared_L_and_golden_sha256(self) -> None:
         """Exercises 512t production kernels (rx2=9..12), dynamic atomic tile queue, unshared L, and odd warm_steps."""

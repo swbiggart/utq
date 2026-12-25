@@ -2,6 +2,7 @@
 """utq.encode — CUDA & Metal Trellis Encoders, Orthonormal H128 Math Ops & Row Weighting."""
 from __future__ import annotations
 
+from ._determinism import deterministic_encode_context
 from .cuda import (
     UtqCudaEncoder,
     detect_cuda_arch,
@@ -52,6 +53,7 @@ __all__ = [
     "compute_mlp_channel_importance",
     "compute_unit_row_swt",
     "detect_cuda_arch",
+    "deterministic_encode_context",
     "ensure_libutq_enc",
     "ensure_libutq_metal_enc",
     "find_nvcc",

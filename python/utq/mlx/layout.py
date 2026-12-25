@@ -7,12 +7,21 @@ import weakref
 
 from .._core.env import env_str
 from .._native_mlx import load_mlx_shader
+from ..pack import valid_bpw_codebook
 from ._state import _pkg
 
 _VALID_LAYOUTS = frozenset({"lane_major", "canonical"})
 _LM_TRELLIS_REFS: dict[int, weakref.ref[Any]] = {}
 _LM_KERNELS: dict[str, Any] = {}
 _LM_NAX_KERNELS: dict[str, Any] = {}
+
+
+def _valid_mlx_bpw_codebook(rate_x2: int, cb_id: int) -> bool:
+    """Validate `(rate_x2, cb_id)` for MLX dispatch (accepts additive 1.0 bpw `(2, 0)` + `utq.pack`)."""
+    r, cid = int(rate_x2), int(cb_id)
+    if r == 2 and cid == 0:
+        return True
+    return bool(valid_bpw_codebook(r, cid))
 
 
 def _get_default_mlx_layout() -> str:
@@ -149,8 +158,8 @@ def transcode_to_lane_major(trellis: Any, *, rate_x2: int | None = None) -> Any:
     r = nwords // 4
     if rate_x2 is not None and int(rate_x2) != r:
         raise ValueError(f"bpw_x2={rate_x2} disagrees with trellis last dim {nwords}")
-    if not (3 <= r <= 12):
-        raise ValueError(f"Unsupported bpw_x2={r} (expected 3..12)")
+    if not (2 <= r <= 12):
+        raise ValueError(f"Unsupported bpw_x2={r} (expected 2..12)")
     pad_k = n_cb * 8
     if n_cb <= 0 or pad_k % 128 != 0:
         raise ValueError(

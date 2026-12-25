@@ -18,6 +18,8 @@ from __future__ import annotations
 import math
 from typing import Any, Sequence
 
+from ._determinism import deterministic_encode_context, fixed_order_mean, fixed_order_sum
+
 UTQ_HADAMARD_BLOCK = 128
 UTQ_TILE_ROWS = 32
 
@@ -78,23 +80,27 @@ def antithetic_interleave_order(
     return out
 
 
-def compute_mlp_channel_importance(w_down: Any, h_down: Any | None = None) -> Any:
+def compute_mlp_channel_importance(
+    w_down: Any, h_down: Any | None = None, *, deterministic: bool = False
+) -> Any:
     """Compute exact intermediate-channel importance `a_j = H_down[j,j] * ||W_down[:,j]||_2^2`."""
     import torch
 
     if w_down.ndim != 2:
         raise ValueError(f"Expected 2D w_down [H, I], got shape {tuple(w_down.shape)}")
-    col_energy = (w_down.detach().to(dtype=torch.float64) ** 2).sum(dim=0)
-    if h_down is not None:
-        if h_down.ndim != 2 or int(h_down.shape[0]) != int(w_down.shape[1]):
-            raise ValueError(
-                f"h_down shape {tuple(h_down.shape)} incompatible with w_down shape {tuple(w_down.shape)}"
-            )
-        h_diag = h_down.detach().diagonal().to(device=col_energy.device, dtype=torch.float64).clamp_min(0.0)
-        imp = col_energy * h_diag
-    else:
-        imp = col_energy
-    return imp.clamp_min(0.0).to(dtype=torch.float32)
+    with deterministic_encode_context(deterministic):
+        sq = w_down.detach().to(dtype=torch.float64) ** 2
+        col_energy = fixed_order_sum(sq, dim=0) if deterministic else sq.sum(dim=0)
+        if h_down is not None:
+            if h_down.ndim != 2 or int(h_down.shape[0]) != int(w_down.shape[1]):
+                raise ValueError(
+                    f"h_down shape {tuple(h_down.shape)} incompatible with w_down shape {tuple(w_down.shape)}"
+                )
+            h_diag = h_down.detach().diagonal().to(device=col_energy.device, dtype=torch.float64).clamp_min(0.0)
+            imp = col_energy * h_diag
+        else:
+            imp = col_energy
+        return imp.clamp_min(0.0).to(dtype=torch.float32)
 
 
 def apply_antithetic_mlp_permutation(
@@ -104,6 +110,7 @@ def apply_antithetic_mlp_permutation(
     h_down: Any | None = None,
     *,
     block_size: int = UTQ_HADAMARD_BLOCK,
+    deterministic: bool = False,
 ) -> tuple[Any, Any, Any, Any | None, Any, list[int]]:
     """Permute MLP intermediate channels strictly block-locally (exact `down @ (act(gate@x) * (up@x))` invariant).
 
@@ -120,7 +127,7 @@ def apply_antithetic_mlp_permutation(
             f"Mismatched MLP intermediate dim: gate={tuple(w_gate.shape)}, "
             f"up={tuple(w_up.shape)}, down={tuple(w_down.shape)}"
         )
-    imp = compute_mlp_channel_importance(w_down, h_down)
+    imp = compute_mlp_channel_importance(w_down, h_down, deterministic=deterministic)
     perm = antithetic_interleave_order(imp.cpu().tolist(), block_size=block_size)
     idx_g = torch.tensor(perm, dtype=torch.long, device=w_gate.device)
     idx_u = idx_g if w_up.device == w_gate.device else idx_g.to(w_up.device)
@@ -145,6 +152,7 @@ def compute_unit_row_swt(
     floor_ratio: float = 1e-4,
     clamp_lo: float = 0.05,
     clamp_hi: float = 20.0,
+    deterministic: bool = False,
 ) -> Any:
     """Convert original-space row importance `[N]` or `[E, N]` + `row_rms` into unit-space Viterbi `row_swt`.
 
@@ -159,42 +167,45 @@ def compute_unit_row_swt(
     if not (math.isfinite(clamp_lo) and math.isfinite(clamp_hi) and 0.0 < clamp_lo <= clamp_hi):
         raise ValueError(f"Invalid clamp bounds [{clamp_lo}, {clamp_hi}]")
 
-    imp = row_importance.detach().to(dtype=torch.float64)
-    rms = row_rms.detach().to(device=imp.device, dtype=torch.float64)
-    if rms.ndim == imp.ndim + 1 and int(rms.shape[-1]) == 1:
-        rms = rms.squeeze(-1)
-    is_1d = imp.ndim == 1
-    if is_1d:
-        imp = imp.unsqueeze(0)
-        if rms.ndim == 1:
-            rms = rms.unsqueeze(0)
-    if imp.ndim != 2 or rms.ndim != 2 or int(imp.shape[0]) != int(rms.shape[0]):
-        raise ValueError(
-            f"Incompatible shapes: row_importance={tuple(row_importance.shape)}, row_rms={tuple(row_rms.shape)}"
-        )
-    E, orig_N = int(imp.shape[0]), int(imp.shape[1])
-    if int(rms.shape[1]) < orig_N:
-        raise ValueError(f"row_rms has {int(rms.shape[1])} rows < row_importance {orig_N}")
-    rms_valid = rms[:, :orig_N]
+    with deterministic_encode_context(deterministic):
+        imp = row_importance.detach().to(dtype=torch.float64)
+        rms = row_rms.detach().to(device=imp.device, dtype=torch.float64)
+        if rms.ndim == imp.ndim + 1 and int(rms.shape[-1]) == 1:
+            rms = rms.squeeze(-1)
+        is_1d = imp.ndim == 1
+        if is_1d:
+            imp = imp.unsqueeze(0)
+            if rms.ndim == 1:
+                rms = rms.unsqueeze(0)
+        if imp.ndim != 2 or rms.ndim != 2 or int(imp.shape[0]) != int(rms.shape[0]):
+            raise ValueError(
+                f"Incompatible shapes: row_importance={tuple(row_importance.shape)}, row_rms={tuple(row_rms.shape)}"
+            )
+        E, orig_N = int(imp.shape[0]), int(imp.shape[1])
+        if int(rms.shape[1]) < orig_N:
+            raise ValueError(f"row_rms has {int(rms.shape[1])} rows < row_importance {orig_N}")
+        rms_valid = rms[:, :orig_N]
 
-    if not bool(torch.isfinite(imp).all().item()):
-        raise ValueError("row_importance contains NaN or Inf values")
-    imp_pos = imp.clamp_min(0.0)
-    mean_imp = imp_pos.mean(dim=-1, keepdim=True).clamp_min(1e-30)
-    imp_eff = (imp_pos / mean_imp) + float(floor_ratio)
-    raw_swt = torch.sqrt((imp_eff * (rms_valid * rms_valid)).clamp_min(1e-30))
-    med = raw_swt.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
-    swt_valid = (raw_swt / med).clamp(float(clamp_lo), float(clamp_hi)).to(dtype=torch.float32)
+        if not bool(torch.isfinite(imp).all().item()):
+            raise ValueError("row_importance contains NaN or Inf values")
+        imp_pos = imp.clamp_min(0.0)
+        mean_raw = fixed_order_mean(imp_pos, dim=-1, keepdim=True) if deterministic else imp_pos.mean(dim=-1, keepdim=True)
+        mean_imp = mean_raw.clamp_min(1e-30)
+        imp_eff = (imp_pos / mean_imp) + float(floor_ratio)
+        raw_swt = torch.sqrt((imp_eff * (rms_valid * rms_valid)).clamp_min(1e-30))
+        med_src = raw_swt.to(device="cpu") if deterministic else raw_swt
+        med = med_src.median(dim=-1, keepdim=True).values.to(device=raw_swt.device).clamp_min(1e-12)
+        swt_valid = (raw_swt / med).clamp(float(clamp_lo), float(clamp_hi)).to(dtype=torch.float32)
 
-    out_N = orig_N if pad_rows is None else int(pad_rows)
-    if out_N < orig_N:
-        raise ValueError(f"pad_rows={out_N} < orig_N={orig_N}")
-    if out_N == orig_N:
-        out = swt_valid
-    else:
-        out = torch.zeros((E, out_N), dtype=torch.float32, device=swt_valid.device)
-        out[:, :orig_N] = swt_valid
-    return out.squeeze(0).contiguous() if is_1d else out.contiguous()
+        out_N = orig_N if pad_rows is None else int(pad_rows)
+        if out_N < orig_N:
+            raise ValueError(f"pad_rows={out_N} < orig_N={orig_N}")
+        if out_N == orig_N:
+            out = swt_valid
+        else:
+            out = torch.zeros((E, out_N), dtype=torch.float32, device=swt_valid.device)
+            out[:, :orig_N] = swt_valid
+        return out.squeeze(0).contiguous() if is_1d else out.contiguous()
 
 
 __all__ = [

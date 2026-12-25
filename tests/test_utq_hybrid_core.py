@@ -221,8 +221,9 @@ class TestHybridCore(unittest.TestCase):
 
             from utq.embed_head.plan import validate_embed_head_plan
 
-            with self.assertRaisesRegex(ValueError, "PLE"):
-                validate_embed_head_plan(model_dir=base, embed_rate=4.0)
+            emb_plan = validate_embed_head_plan(model_dir=base, embed_rate=4.0)
+            self.assertEqual(emb_plan.embed_prefix, "model.language_model.embed_tokens")
+            self.assertEqual(emb_plan.embed_rate_x2, 8)
 
             md, summ = generate_model_card(out, repo_id="org/Q4", strict_align=True, check_sha256=True)
             notes = [ln for ln in md.splitlines() if ln.startswith("> Note:")]

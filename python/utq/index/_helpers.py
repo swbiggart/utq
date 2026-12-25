@@ -14,12 +14,14 @@ from .._core.paths import assert_safe_output_file, read_safetensors_header, same
 from ..pack import (
     UTQ_CROSS_SHARD_ALL_KEYS,
     UTQ_FEATURE_PER_EXPERT,
+    canonical_equivalent_encoder_tag,
     canonical_json_sha256,
     check_cross_shard_metadata_consistency,
     decode_u8_b64,
+    encoder_tags_equivalent,
     validate_safe_shard_filename,
-    verify_utq_safetensors,
 )
+from ._rate_compat import verify_shard_compat as verify_utq_safetensors
 from ..pack.verify_per_expert import build_v2_manifest_entry
 from ._verify import (  # noqa: F401
     _HEX64_RX,
@@ -230,6 +232,9 @@ def _verify_source_provenance_symmetric(
             )
         uniq = set(present.values())
         if len(uniq) != 1:
+            if pkey == "encoder_tag" and encoder_tags_equivalent(uniq):
+                shared_out[pkey] = canonical_equivalent_encoder_tag(uniq)
+                continue
             raise ValueError(f"Layer {lkey}: provenance mismatch on {pkey!r} across sources: {present}")
         shared_out[pkey] = next(iter(uniq))
 
@@ -332,6 +337,7 @@ def _write_config_and_index(
     recipe_sha: str,
     base_manifest_sha: str,
     any_ragged: bool,
+    has_rate_1p0: bool = False,
     tensors_cfg: dict[str, Any],
     weight_map: dict[str, str],
     shard_sha_map: dict[str, str],
@@ -340,6 +346,10 @@ def _write_config_and_index(
     feats = ["lsb_ring", "packed_1bit_u32_signs"]
     if any_ragged:
         feats.append(UTQ_FEATURE_PER_EXPERT)
+    if has_rate_1p0:
+        from ..pack.constants import UTQ_FEATURE_RATE_1P0
+
+        feats.append(UTQ_FEATURE_RATE_1P0)
     cfg: dict[str, Any] = {
         "schema_version": "utq.v1",
         "format": "utq.v1",

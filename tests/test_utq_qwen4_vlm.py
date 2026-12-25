@@ -163,10 +163,10 @@ class TestQwen4DiscoveryAndAccounting(unittest.TestCase):
         self.assertGreater(bb["offloaded_bytes"], 35 * (1024**3))
         self.assertLessEqual(bb["total_resident_bytes"], 32 * (1024**3))
 
-        # Refusing --embed-bpw when PLE layers exist (planner + head_embed)
+        # Allowing --embed-bpw when PLE layers exist (planner + head_embed; loaders auto-materialize BF16)
         self.assertTrue(config_has_ple_layers(cfg))
-        with self.assertRaisesRegex(ValueError, "PLE"):
-            plan_allocation_from_headers(hdrs, "Qwen4-35B-A3B", target_bpw=3.0, embed_bpw=4.0, config=cfg)
+        plan_emb = plan_allocation_from_headers(hdrs, "Qwen4-35B-A3B", target_bpw=3.0, embed_bpw=4.0, config=cfg)
+        self.assertGreater(plan_emb["aux_quant_adjustments"]["embed"]["saved_bytes"], 0)
         with tempfile.TemporaryDirectory() as td:
             mdir = pathlib.Path(td)
             (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -174,8 +174,60 @@ class TestQwen4DiscoveryAndAccounting(unittest.TestCase):
                 mdir / "model.safetensors",
                 [TensorWriteSpec("model.language_model.embed_tokens.weight", "BF16", [128, 128], b"\x00" * (128 * 128 * 2))],
             )
-            with self.assertRaisesRegex(ValueError, "PLE"):
-                validate_embed_head_plan(model_dir=mdir, embed_rate="4.0")
+            emb_plan = validate_embed_head_plan(model_dir=mdir, embed_rate="4.0")
+            self.assertEqual(emb_plan.embed_prefix, "model.language_model.embed_tokens")
+            self.assertEqual(emb_plan.embed_rate_x2, 8)
+
+    def test_ple_embed_auto_materialize_helpers_and_chunked_utq_embedding(self) -> None:
+        from types import SimpleNamespace
+        from utq.hf.loader import _hf_config_has_ple_layers
+        from utq.vllm.config import _vllm_config_has_ple_layers
+        from utq.vllm.resolve import _should_use_native_utq_embedding
+
+        ple_obj = SimpleNamespace(text_config=SimpleNamespace(ple_layer_ids=[2]))
+        ple_dict_obj = SimpleNamespace(to_dict=lambda: {"text_config": {"ple_layer_ids": [2]}})
+        non_ple_obj = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=4))
+        self.assertTrue(_hf_config_has_ple_layers(ple_obj, None))
+        self.assertTrue(_hf_config_has_ple_layers(ple_dict_obj, None))
+        self.assertFalse(_hf_config_has_ple_layers(non_ple_obj, None))
+        self.assertTrue(_vllm_config_has_ple_layers(ple_obj, None))
+        self.assertFalse(_vllm_config_has_ple_layers(non_ple_obj, None))
+        with tempfile.TemporaryDirectory() as td:
+            cdir = pathlib.Path(td)
+            (cdir / "config.json").write_text(json.dumps({"text_config": {"ple_layer_ids": [2]}}), encoding="utf-8")
+            self.assertTrue(_hf_config_has_ple_layers(None, cdir))
+            self.assertTrue(_vllm_config_has_ple_layers(None, cdir))
+
+        untied_info = {"kind": "embedding", "tied_weights": False}
+        self.assertFalse(
+            _should_use_native_utq_embedding(
+                SimpleNamespace(_has_ple_layers=True, _cfg_tie_word_embeddings=False, _has_hf_config=True, tensors={}),
+                untied_info,
+            )
+        )
+        self.assertTrue(
+            _should_use_native_utq_embedding(
+                SimpleNamespace(_has_ple_layers=False, _cfg_tie_word_embeddings=False, _has_hf_config=True, tensors={}),
+                untied_info,
+            )
+        )
+
+        try:
+            import torch
+        except ImportError:
+            return
+        from utq.decode import dequantize_utq_tensor
+        from utq.hf.embedding import UTQEmbedding
+
+        torch.manual_seed(0)
+        n_rt, n_cb, rate_x2 = 3, 16, 6  # [96, 128] padded -> [70, 128] orig
+        tw = torch.randint(0, 2**31 - 1, (n_rt, n_cb, 4 * rate_x2), dtype=torch.int32)
+        sr = torch.rand((n_rt * 32,), dtype=torch.float32) * 0.1 + 0.01
+        su = torch.randint(0, 2**31 - 1, (n_cb // 4,), dtype=torch.int32)
+        ref = dequantize_utq_tensor(tw, sr, su, cb_id=0, orig_shape=[70, 128], device="cpu", out_dtype=torch.bfloat16)
+        emb = UTQEmbedding(tw, sr, su, cb_id=0, orig_shape=[70, 128], device="cpu", dtype=torch.bfloat16, materialize=True, chunk_tiles=1)
+        self.assertTrue(emb.materialized)
+        self.assertTrue(torch.equal(emb.weight, ref))
 
     def test_stacked_moe_geometry_validator_rejects_mismatched_shapes_and_config(self) -> None:
         self.assertEqual(validate_stacked_moe_geometry([4, 256, 128], [4, 128, 128]), (4, 128, 128))

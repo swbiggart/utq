@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from .._cli_util import add_debug_flag
+from .._cli_util import add_debug_flag, add_tui_flags, add_vram_budget_flags
 from .cmd_index import (
     _cmd_index_build,
     _cmd_index_plan,
@@ -15,6 +15,47 @@ from .cmd_index import (
     _cmd_search,
     _cmd_trace_router,
 )
+
+
+def _add_joint_mix_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--joint-dense",
+        action="store_true",
+        help="Jointly allocate per-layer dense carriers, embed_tokens, lm_head, and MoE experts under one exact byte cap",
+    )
+    parser.add_argument(
+        "--dense-donor",
+        "--dense-donors",
+        dest="dense_donor",
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="Candidate dense-carrier UTQ donor directory for joint allocation (repeatable)",
+    )
+    parser.add_argument(
+        "--embed-donor",
+        dest="embed_donor",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Candidate model-utq-embed.safetensors file or donor directory for joint allocation (repeatable)",
+    )
+    parser.add_argument(
+        "--lm-head-donor",
+        dest="lm_head_donor",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Candidate model-utq-lm_head.safetensors file or donor directory for joint allocation (repeatable)",
+    )
+    parser.add_argument(
+        "--max-rates",
+        dest="max_rates",
+        type=int,
+        default=None,
+        metavar="K",
+        help="Optional cap on distinct expert bpw tiers used across the mixed model",
+    )
 
 
 def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
@@ -31,6 +72,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     s_srch.add_argument("--author", default=None, help="Filter to a specific Hugging Face author/org")
     s_srch.add_argument("--compat-id", default=None, help="Filter by utq_compat_id tag")
     s_srch.add_argument("--limit", type=int, default=50, help="Maximum repos to inspect (default: 50)")
+    add_vram_budget_flags(s_srch)
+    add_tui_flags(s_srch)
     s_srch.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(s_srch)
     s_srch.set_defaults(func=_cmd_search)
@@ -48,6 +91,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
             "  utq index verify ./utq_index.json --remote"
         ),
     )
+    add_debug_flag(s_idx)
     isub = s_idx.add_subparsers(
         dest="index_cmd",
         required=True,
@@ -69,6 +113,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     si_build.add_argument("--base-components", default=None, help="Optional JSON file defining selectable base_components")
     si_build.add_argument("--domain-profiles", default=None, help="Optional JSON file defining preset domain_profiles")
     si_build.add_argument("--allow-cross-author", action="store_true", help="Allow combining source checkpoints from multiple authors")
+    add_tui_flags(si_build)
     si_build.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(si_build)
     si_build.set_defaults(func=_cmd_index_build)
@@ -92,6 +137,12 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         help="Output utq_stats.json path (default: <source_dir>/utq_stats.json)",
     )
     si_st.add_argument("--base-model", default=None, help="Optional base model ID")
+    si_st.add_argument(
+        "--device",
+        default="cpu",
+        help="Compute device for --ref-dir dequant-diff stats: cpu, auto, cuda[:N], or mps (default: cpu)",
+    )
+    add_tui_flags(si_st)
     si_st.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(si_st)
     si_st.set_defaults(func=_cmd_index_stats)
@@ -129,6 +180,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         help="Optional pinned utq_expert_hashes.bin sidecar verifying reusable local experts",
     )
     si_pl.add_argument("--allow-cross-author", action="store_true", help="Allow combining source checkpoints across multiple authors")
+    _add_joint_mix_args(si_pl)
     si_pl.add_argument("-o", "--output", dest="output", default=None, help="Output utq_recipe.json path")
     si_pl.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(si_pl)
@@ -153,6 +205,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     s_tr.add_argument("--max-tokens-per-doc", dest="max_tokens_per_doc", type=int, default=1024, help="Max tokens per document (default: 1024)")
     s_tr.add_argument("--device", default="auto", help="Torch device (default: auto)")
     s_tr.add_argument("--trust-remote-code", action="store_true", help="Pass trust_remote_code=True to transformers")
+    add_tui_flags(s_tr)
     s_tr.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(s_tr)
     s_tr.set_defaults(func=_cmd_trace_router)
@@ -171,8 +224,6 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
             "  utq mix --recipe ./utq_recipe.json -o ./model-utq-custom\n"
             "  utq mix --recipe ./utq_recipe.json --to-hf owner/Model-UTQ-3.6bpw-20G\n"
             "  utq mix --index ./utq_index.json --target-gib 20 --domain 0.7:code,0.3:tools -o ./custom\n"
-            "  utq mix --local-checkpoint ./model-utq-19g --index ./utq_index.json "
-            "--target-gib 16 --minimize-diff -o ./model-utq-16g --dry-run\n"
             "  utq mix --index owner/Model-UTQ-Sources --target-gib 20 --to-hf owner/Model-UTQ-20G"
         ),
     )
@@ -200,6 +251,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     s_mix.add_argument("--max-k", type=int, choices=[1, 2, 3], default=None, help="Exact DP max distinct (bpw, codebook) tiers per layer")
     s_mix.add_argument("--rare-prior", type=float, default=None, help="Exact DP uniform traffic shrinkage in [0.0, 1.0]")
     s_mix.add_argument("--dense-carrier", default=None, metavar="DIR", help="Optional hybrid dense carrier UTQ dir whose 3D dense/lm_head/embed projections are preserved")
+    _add_joint_mix_args(s_mix)
     s_mix.add_argument(
         "--local-checkpoint", default=None, metavar="DIR",
         help="Local complete utq.v1 checkpoint dir to delta-shrink, expand, or re-mix without a BF16 base",
@@ -224,6 +276,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         action="store_true",
         help="Validate plan/recipe and inspect metadata headers without downloading weight payloads or uploading",
     )
+    add_vram_budget_flags(s_mix)
+    add_tui_flags(s_mix)
     s_mix.add_argument("--json", action="store_true", help="Output JSON")
     add_debug_flag(s_mix)
     s_mix.set_defaults(func=_cmd_mix)

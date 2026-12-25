@@ -6,11 +6,10 @@ import weakref
 from contextlib import contextmanager
 from typing import Any
 
-from ..pack import valid_bpw_codebook
 from . import _state as _state_mod
 from ._state import _FusedPlanBox, _ParamsCache, _exact_fp32_enabled, _lin_opt_bias, _lin_su, _lin_tensors, _pkg
 from .kernels import _choose_c1_geometry, _get_kernels, _get_lut_f16
-from .layout import _get_lm_kernels
+from .layout import _get_lm_kernels, _valid_mlx_bpw_codebook
 
 _SCOPED_PARENT_CLS_CACHE: dict[type, type] = {}
 
@@ -314,7 +313,7 @@ def _prepare_fused_siblings_miss(
     pad_k = m0.padded_in
     if pad_k <= 0 or pad_k % 128 != 0:
         raise ValueError(f"Padded K={pad_k} must be a positive multiple of 128")
-    if not valid_bpw_codebook(rate_x2, cid):
+    if not _valid_mlx_bpw_codebook(rate_x2, cid):
         raise ValueError(f"Invalid (rate_x2={rate_x2}, codebook_id={cid}) pair")
     orig_k = m0.in_features
     lut_f16 = _get_lut_f16(cid)

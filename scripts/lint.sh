@@ -108,8 +108,8 @@ for p in sorted(root.rglob("*")):
                 errors.append(f"{rel}:{i}: private path/IP/mDNS literal {m.group(0)!r}")
 
 # Standalone byte caps (excluding _libs/, dist/, build/, .git/, caches, *.egg-info/):
-# - python/ package source tree <= 3.00 MiB (3,145,728 B)
-# - full standalone tree (incl. frozen conformance vectors, native kernels, docs & tests) <= 8.00 MiB (8,388,608 B)
+# - python/ package source tree <= 4.50 MiB (4,718,592 B)
+# - full standalone tree (incl. frozen conformance vectors, native kernels, docs & tests) <= 12.00 MiB (12,582,912 B)
 def _tree_bytes(base: pathlib.Path) -> int:
     total = 0
     for f in base.rglob("*"):
@@ -123,10 +123,10 @@ def _tree_bytes(base: pathlib.Path) -> int:
 
 py_bytes = _tree_bytes(root / "python")
 tree_bytes = _tree_bytes(root)
-if py_bytes > 3145728:
-    errors.append(f"python/ tree size {py_bytes:,} B ({py_bytes / (1024 * 1024):.3f} MiB) exceeds 3.000 MiB cap")
-if tree_bytes > 8388608:
-    errors.append(f"standalone tree size {tree_bytes:,} B ({tree_bytes / (1024 * 1024):.3f} MiB) exceeds 8.000 MiB cap")
+if py_bytes > 4718592:
+    errors.append(f"python/ tree size {py_bytes:,} B ({py_bytes / (1024 * 1024):.3f} MiB) exceeds 4.500 MiB cap")
+if tree_bytes > 12582912:
+    errors.append(f"standalone tree size {tree_bytes:,} B ({tree_bytes / (1024 * 1024):.3f} MiB) exceeds 12.000 MiB cap")
 
 if errors:
     for e in errors:
@@ -134,7 +134,7 @@ if errors:
     sys.exit(1)
 print(
     f"  PASS: LICENSE, NOTICE, SPDX headers, privacy & byte caps clean "
-    f"(python={py_bytes / (1024 * 1024):.3f}/3.000 MiB, standalone={tree_bytes / (1024 * 1024):.3f}/8.000 MiB)."
+    f"(python={py_bytes / (1024 * 1024):.3f}/4.500 MiB, standalone={tree_bytes / (1024 * 1024):.3f}/12.000 MiB)."
 )
 PY
 

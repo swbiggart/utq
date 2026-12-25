@@ -378,14 +378,14 @@ def hessian_source_fingerprint(
 
 
 def parse_bpw_map(bpw_spec: str, layer_ids: list[int]) -> dict[int, int]:
-    """Parse explicit bpw (`1.5..6.0` in `0.5` steps) or range map (`0-3:3.5,4-35:2.5,36-39:3.0`)."""
+    """Parse explicit bpw (`1.0..6.0` in `0.5` steps) or range map (`0-3:3.5,4-35:2.5,36-39:3.0`)."""
 
     def to_bpw_x2(tok: str) -> int:
         s = tok.strip()
         if s not in BPW_STR_TO_RX2:
             raise ValueError(
                 f"Invalid bpw {tok!r}; expected an exact half-bit value in "
-                "{1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0}"
+                "{1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0}"
             )
         return BPW_STR_TO_RX2[s]
 

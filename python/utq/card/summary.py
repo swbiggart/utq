@@ -12,6 +12,7 @@ from .._core.compat import compute_dir_compat_fingerprint
 from .._core.geometry import GIB
 from .._core.paths import assert_contained_file, read_safetensors_header, validate_safe_rel_path
 from ..pack import CB_SPECS, verify_utq_dir
+from ..pack.ple_fp8 import is_ple_ngram_tensor_key
 from .license import _detect_license_spdx, _find_license_files
 
 DEFAULT_SPEC_REPO_URL = "https://github.com/swbiggart/utq"
@@ -69,6 +70,7 @@ def summarize_utq_dir(
     utq_shard_names: set[str] = set()
     utq_shard_bytes = 0
     passthrough_shard_bytes = 0
+    ple_bytes = 0
     passthrough_params = 0
     aligned_shards = 0
     shard_rows: list[dict[str, Any]] = []
@@ -91,6 +93,10 @@ def summarize_utq_dir(
                 for k, v in pt_hdr.items():
                     if k != "__metadata__" and isinstance(v, dict) and isinstance(v.get("shape"), list):
                         passthrough_params += math.prod(int(d) for d in v["shape"]) if v["shape"] else 1
+                        if is_ple_ngram_tensor_key(k):
+                            offs = v.get("data_offsets")
+                            if isinstance(offs, list) and len(offs) == 2:
+                                ple_bytes += max(0, int(offs[1]) - int(offs[0]))
             except Exception:
                 pass
         else:
@@ -265,6 +271,10 @@ def summarize_utq_dir(
         "kind_counts": dict(sorted(kind_counts.items())),
         "utq_shard_bytes": utq_shard_bytes,
         "passthrough_shard_bytes": passthrough_shard_bytes,
+        "ple_bytes": ple_bytes,
+        "ple_gib": round(ple_bytes / GIB, 6),
+        "non_ple_weight_bytes": max(0, weight_bytes - ple_bytes),
+        "non_ple_weight_gib": round(max(0, weight_bytes - ple_bytes) / GIB, 6),
         "total_bytes": weight_bytes,
         "total_gib": round(weight_bytes / GIB, 6),
         "weights_gib": round(weight_bytes / GIB, 6),

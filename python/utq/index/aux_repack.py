@@ -12,6 +12,10 @@ from typing import Any, Callable
 
 from .._core.model_specs import is_replaced_by_utq
 from .._core.paths import assert_contained_file, read_safetensors_header, validate_safe_rel_path
+from ..encode.aux_quant_np import (
+    dequantize_int8_gs64_np,  # noqa: F401
+    quantize_int8_gs64_np,
+)
 from ..pack.aux_quant import (
     aux_scale_key_for_weight,
     is_int8_gs64_candidate,
@@ -65,39 +69,6 @@ def _raw_bytes_to_f32(raw: bytes, dtype: str, shape: list[int]) -> Any:
             return np.where(sign > 0, -val, val).astype(np.float32).reshape(shape)
     raise ValueError(f"Unsupported source dtype for auxiliary quantization: {dtype!r}")
 
-
-def quantize_int8_gs64_np(w_f32: Any) -> tuple[bytes, bytes, list[int], list[int]]:
-    """Quantize float32 `[..., K]` (`K % 64 == 0`) to symmetric `I8` (IEEE ties-to-even) + `F16` scales."""
-    import numpy as np
-
-    arr = np.asarray(w_f32, dtype=np.float32)
-    if arr.ndim < 2 or arr.shape[-1] < UTQ_AUX_GROUP_SIZE or (arr.shape[-1] % UTQ_AUX_GROUP_SIZE) != 0:
-        raise ValueError(f"int8_gs64 requires rank>=2 and K%64==0, got shape={arr.shape}")
-    lead = arr.shape[:-1]
-    k = arr.shape[-1]
-    ng = k // UTQ_AUX_GROUP_SIZE
-    grp = arr.reshape(*lead, ng, UTQ_AUX_GROUP_SIZE)
-    amax = np.max(np.abs(grp), axis=-1)
-    scales_f16 = (amax / 127.0).astype(np.float16)
-    scales_f32 = scales_f16.astype(np.float32)[..., None]
-    safe_s = np.where(scales_f32 > 0.0, scales_f32, np.float32(1.0))
-    scaled = np.where(scales_f32 > 0.0, grp / safe_s, np.float32(0.0))
-    q = np.clip(np.rint(scaled), -127.0, 127.0).astype(np.int8).reshape(*lead, k)
-    return (
-        np.ascontiguousarray(q).tobytes(),
-        np.ascontiguousarray(scales_f16, dtype="<f2").tobytes(),
-        list(q.shape),
-        list(scales_f16.shape),
-    )
-
-
-def dequantize_int8_gs64_np(q_i8: Any, scales_f16: Any) -> Any:
-    """Dequantize `int8_gs64` `[..., K]` + `[..., K // 64]` to float32."""
-    import numpy as np
-
-    q = np.asarray(q_i8, dtype=np.float32)
-    s = np.asarray(scales_f16, dtype=np.float32)
-    return (q.reshape(*q.shape[:-1], s.shape[-1], UTQ_AUX_GROUP_SIZE) * s[..., None]).reshape(q.shape)
 
 
 def quantize_nf4_gs64_np(w_f32: Any) -> tuple[bytes, bytes, list[int], list[int]]:

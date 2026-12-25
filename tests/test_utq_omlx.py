@@ -105,13 +105,18 @@ class TestOmlx(unittest.TestCase):
         def rebound(model_name, *, is_vlm):
             raise AssertionError("unexpected implementation")
 
-        for version, fn in (("0.8.8", _loader), ("0.8.7rc1", _loader), ("0.8.7", changed), ("0.8.7", rebound)):
+        for version, fn in (("0.8.9", _loader), ("0.8.7rc1", _loader), ("0.8.7", changed), ("0.8.7", rebound)):
             with self.subTest(version=version, fn=fn), self.assertLogs(omlx._LOG, "WARNING") as logs:
                 dispatch = omlx._adapter(version, fn)
                 for _ in range(2):
                     self.assertIs(dispatch(self.root, is_vlm=True)[0], self.model)
             self.assertEqual(len(logs.output), 1)
         self.install.assert_not_called()
+
+        # Both 0.8.7 and 0.8.8 pass the loader version gate.
+        for ok_ver in ("0.8.7", "0.8.8"):
+            d_ok = omlx._adapter(ok_ver, _loader)
+            self.assertTrue(d_ok._utq_fused_enabled)
 
         # Per-model layout failure must NOT latch fusion off for subsequent models.
         self.install.side_effect = [ValueError("unsupported layout"), None]
@@ -195,7 +200,9 @@ class TestOmlx(unittest.TestCase):
         package.cli = types.SimpleNamespace(main=main)
         utils = types.ModuleType("omlx.utils")
         utils.model_loading = loading
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")}
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
+        }
         with (
             mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch("utq.mlx.kernels._detect_ultra_apple_cpu", return_value=True),
@@ -228,7 +235,7 @@ class TestOmlx(unittest.TestCase):
                 self.assertNotIn("MLX_MAX_OPS_PER_BUFFER", os.environ)
                 self.assertNotIn("MLX_MAX_MB_PER_BUFFER", os.environ)
 
-        _run_rejected("0.8.8", _loader)
+        _run_rejected("0.8.9", _loader)
         _run_rejected("0.8.7", lambda model_name, *, is_vlm: (model_name, is_vlm))
         _run_rejected("0.8.7", None)
 
@@ -269,12 +276,13 @@ class TestOmlx(unittest.TestCase):
             source = dual_rate._prefill_source(gate)
             self.assertEqual(source.count("threadgroup UtqMoePreSm"), 1)
             self.assertNotIn("OutT(NAN)", source)
-            self.assertIn("global_id < 256u", source)
-        switch = mock.Mock(strict_bounds=False, _all_reduce_group=None, buckets=[1, 2, 3])
+            self.assertIn("global_id < uint(NUM_E)", source)
+        switch = mock.Mock(strict_bounds=False, _all_reduce_group=None, _dual_banks=None, buckets=[1, 2, 3])
         with self.assertRaisesRegex(ValueError, "two local"):
             dual_rate._route_table(switch)
         plan = object.__new__(dual_rate.DualRate)
-        plan.mx = types.SimpleNamespace(bfloat16="bf16", uint32="uint32")
+        plan.mx = types.SimpleNamespace(bfloat16="bf16", uint32="uint32", int32="int32")
+        plan.h, plan.top_k = 2048, 8
         x = types.SimpleNamespace(dtype="bf16", ndim=3, shape=(1, 1, 2048))
         ids = types.SimpleNamespace(dtype="uint32", shape=(1, 1, 4))
         self.assertIs(plan.run(switch, x, ids), switch._call_buckets.return_value)
@@ -337,6 +345,9 @@ class TestOmlx(unittest.TestCase):
             _all_reduce_group = _custom_activation = prefill_threshold = None
             strict_bounds = exact_fp32 = False
             min_slots_per_expert = 2.0
+            act_mode = 0
+            swiglu_limit = 0.0
+            linear_beta = 0.0
             gate_s_u = up_s_u = object()
             down_s_u = object()
             _geom_sig = ()
@@ -348,18 +359,22 @@ class TestOmlx(unittest.TestCase):
             buckets = []
             for cb, rate in pair:
                 b = Bucket()
-                b.gate_codebook_id, b.gate_rate_x2 = cb, rate
+                b.gate_codebook_id = b.up_codebook_id = b.down_codebook_id = cb
+                b.gate_rate_x2 = b.up_rate_x2 = b.down_rate_x2 = rate
                 gu = (16, rate, cb, 512, 2048, 0)
                 b._validated_geom = (128, 2048, 512, 2048, *gu, *gu, 64, rate, cb, 2048, 512, 0, 0, 0, 0)
                 buckets.append(b)
             switch = types.SimpleNamespace(
-                buckets=buckets, strict_bounds=False, _all_reduce_group=None,
+                buckets=buckets, strict_bounds=False, _all_reduce_group=None, _dual_banks=None,
+                num_experts=256, input_dims=2048, hidden_dims=512, output_dims=2048,
                 _bucket_experts=[list(range(0, 256, 2)), list(range(1, 256, 2))],
             )
-            routes, _ = dual_rate._route_table(switch)
-            self.assertEqual(routes, [i // 2 + 256 * (i % 2) for i in range(256)])
+            routes_gu, routes_dn, _, _ = dual_rate._route_table(switch)
+            self.assertEqual(routes_gu, [(i % 2) << 16 | (i // 2) for i in range(256)])
+            self.assertEqual(routes_dn, routes_gu)
             plan = object.__new__(dual_rate.DualRate)
             plan.geometry = ((), ())
+            plan._banks_ref = None
             self.assertTrue(plan.matches(switch))
             b["down_bias"] = object()
             self.assertFalse(plan.matches(switch))
@@ -465,7 +480,9 @@ class TestOmlx(unittest.TestCase):
 
         omlx_stub = types.ModuleType("omlx")
         omlx_stub.__version__ = "0.8.8"
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")}
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
+        }
         with (
             mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch.dict(sys.modules, {"omlx": omlx_stub}),

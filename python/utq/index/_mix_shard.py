@@ -14,9 +14,11 @@ from ..pack import (
     TensorWriteSpec,
     decode_u8_b64,
     validate_safe_shard_filename,
-    verify_utq_safetensors,
-    verify_utq_safetensors_header,
     write_aligned_safetensors_streaming,
+)
+from ._rate_compat import (
+    verify_shard_compat as verify_utq_safetensors,
+    verify_shard_header_compat as verify_utq_safetensors_header,
 )
 from ._carrier import _append_dense_carrier_layer
 from ._helpers import (
@@ -224,6 +226,7 @@ def _mix_combined_shard(
     local_info: LocalCheckpointInfo | None = None,
     local_plan: LayerReadPlan | None = None,
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None = None,
+    expected_carrier_sha: str | None = None,
     transfer_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Mix one `per_projection` or `per_expert` shard via coalesced Range reads + optional local delta reuse."""
@@ -261,6 +264,7 @@ def _mix_combined_shard(
             expected_compat_fp=expected_compat_fp, recipe_sha=recipe_sha,
             dense_carrier_dir=dense_carrier_dir, local_info=local_info,
             eff_plan=eff_plan, expert_hashes=expert_hashes, use_local=use_local,
+            expected_carrier_sha=expected_carrier_sha,
         )
     finally:
         if transfer_stats is not None:
@@ -290,6 +294,7 @@ def _finish_mix_combined_shard(
     eff_plan: LayerReadPlan | None,
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None,
     use_local: bool,
+    expected_carrier_sha: str | None = None,
 ) -> dict[str, Any]:
     local_hdr: dict[str, Any] | None = None
     local_layouts: dict[str, Any] = {}
@@ -493,6 +498,7 @@ def _finish_mix_combined_shard(
             specs=specs, rate_map_out=rate_map_out, cb_map_out=cb_map_out,
             su_alias_out=su_alias_out, orig_shapes_extra=orig_shapes_extra,
             written_su_keys=written_su_keys, local_source_shas=local_source_shas, ref_hdr=ref_hdr,
+            expected_carrier_sha=expected_carrier_sha,
         )
     if eff_plan is not None:
         live_local_sha = _sha256_file(eff_plan.local_shard_path)
@@ -510,6 +516,14 @@ def _finish_mix_combined_shard(
     feats = ["lsb_ring", "packed_1bit_u32_signs"]
     if any_ragged:
         feats.append(UTQ_FEATURE_PER_EXPERT)
+    has_rate_1p0 = any(int(v) == 2 for v in rate_map_out.values()) or any(
+        s.name.endswith(".expert_bpw_x2") and (2 in bytes(s.source))
+        for s in u8_specs
+    )
+    if has_rate_1p0:
+        from ..pack.constants import UTQ_FEATURE_RATE_1P0
+
+        feats.append(UTQ_FEATURE_RATE_1P0)
     out_meta: dict[str, str] = {
         "schema_version": "utq.v1",
         "format": "utq.v1", "format_version": "1",

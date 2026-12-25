@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..pack import valid_bpw_codebook
+from .._core.env import env_bool
 from ._state import DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT, _STANDALONE_FAST_PATHS, _pkg
-from .layout import _get_default_mlx_layout, transcode_to_lane_major
-from .moe import _UTQSwitchProjHandle, _get_utq_mlx_switch_glu_cls
+from .layout import _get_default_mlx_layout, _valid_mlx_bpw_codebook
+from .moe import _UTQSwitchProjHandle, _apply_moe_scores, _get_utq_mlx_switch_glu_cls
 from .moe_ops import _validate_switch_glu_act
 
 _UTQ_MLX_PER_EXPERT_CLS: type | None = None
@@ -113,7 +113,7 @@ def _normalize_proj_spec(
         off = 0
         for e in range(num_e):
             r, cb = rates[e], cbs[e]
-            if not valid_bpw_codebook(r, cb):
+            if not _valid_mlx_bpw_codebook(r, cb):
                 raise ValueError(f"{label}: expert {e} has invalid (bpw_x2={r}, cb_id={cb})")
             word_offs.append(off)
             off += tiles_per_e * 4 * r
@@ -148,7 +148,7 @@ def _normalize_proj_spec(
         raise ValueError(f"{label}: trellis shape {tuple(tw.shape)} inconsistent with scales/signs")
     r_uni = nw_tw // 4
     cb_uni = int(spec["cb_id"])
-    if not valid_bpw_codebook(r_uni, cb_uni):
+    if not _valid_mlx_bpw_codebook(r_uni, cb_uni):
         raise ValueError(f"{label}: invalid uniform (bpw_x2={r_uni}, cb_id={cb_uni})")
     return {
         "is_ragged": False,
@@ -254,54 +254,41 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
                 self["down_bias"] = down_bias
 
             eff_layout = _get_default_mlx_layout() if layout is None else layout
-            sig_to_experts: dict[tuple[tuple[int, int], tuple[int, int], tuple[int, int]], list[int]] = {}
-            for e in range(num_e):
-                sig = (
-                    (gn["cbs"][e], gn["rates"][e]),
-                    (un["cbs"][e], un["rates"][e]),
-                    (dn["cbs"][e], dn["rates"][e]),
-                )
-                sig_to_experts.setdefault(sig, []).append(e)
-
             shared_gu_su = up_spec["s_u"] is gate_spec["s_u"]
-            buckets: list[Any] = []
-            bucket_luts: list[Any] = []
-            bucket_sizes: list[int] = []
-            bucket_sigs: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = []
-            bucket_experts: list[list[int]] = []
+            from .dual_rate import _SUPPORTED_GEOMS
+            from .multi_rate import build_per_expert_storage, multi_rate_enabled
 
-            for sig in sorted(sig_to_experts):
-                experts = sig_to_experts[sig]
-                (gc, gr), (uc, ur), (dc, dr) = sig
-                gtw, gsr, gsu, gb = _slice_bucket_proj(mx, gn, experts, gr)
-                utw, usr, usu, ub = _slice_bucket_proj(mx, un, experts, ur)
-                if shared_gu_su and not gn["su_per_e"]:
-                    usu = gsu
-                dtw, dsr, dsu, db = _slice_bucket_proj(mx, dn, experts, dr)
-                if eff_layout == "lane_major":
-                    gtw = transcode_to_lane_major(gtw)
-                    utw = transcode_to_lane_major(utw)
-                    dtw = transcode_to_lane_major(dtw)
+            geom_ok = (num_e, gn["orig_k"], gn["orig_n"]) in _SUPPORTED_GEOMS
+            want_dual_storage = _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True) and geom_ok
+            has_any_bias = (gate_bias is not None) or (up_bias is not None) or (down_bias is not None)
+            dual_banks, multi_banks, bucket_items = build_per_expert_storage(
+                mx, gn, un, dn,
+                slice_fn=_slice_bucket_proj,
+                shared_gu_su=shared_gu_su,
+                eff_layout=eff_layout,
+                strict_bounds=self.strict_bounds,
+                has_bias=has_any_bias,
+                act_mode=act_mode,
+                activation=activation,
+                allow_dual_bank=want_dual_storage,
+            )
+            object.__setattr__(self, "_dual_banks", dual_banks)
+            object.__setattr__(self, "_multi_banks", multi_banks)
+
+            buckets, bucket_luts, bucket_sizes, bucket_sigs, bucket_experts = [], [], [], [], []
+            for sig, experts, (gtw, gsr, gsu, utw, usr, usu, dtw, dsr, dsu), (gb, ub, db) in bucket_items:
+                (gc, _gr), (uc, _ur), (dc, _dr) = sig
                 eb = len(experts)
                 sub = utq_switch_glu_cls(
-                    gtw, gsr, gsu, gc,
-                    utw, usr, usu, uc,
-                    dtw, dsr, dsu, dc,
+                    gtw, gsr, gsu, gc, utw, usr, usu, uc, dtw, dsr, dsu, dc,
                     gate_orig_shape=(eb, gn["orig_n"], gn["orig_k"]),
                     up_orig_shape=(eb, un["orig_n"], un["orig_k"]),
                     down_orig_shape=(eb, dn["orig_n"], dn["orig_k"]),
-                    gate_bias=gb,
-                    up_bias=ub,
-                    down_bias=db,
-                    act_mode=act_mode,
-                    swiglu_limit=swiglu_limit,
-                    linear_beta=linear_beta,
-                    activation=activation,
-                    prefill_threshold=prefill_threshold,
-                    min_slots_per_expert=min_slots_per_expert,
-                    exact_fp32=exact_fp32,
-                    strict_bounds=False,
-                    layout=eff_layout,
+                    gate_bias=gb, up_bias=ub, down_bias=db,
+                    act_mode=act_mode, swiglu_limit=swiglu_limit, linear_beta=linear_beta,
+                    activation=activation, prefill_threshold=prefill_threshold,
+                    min_slots_per_expert=min_slots_per_expert, exact_fp32=exact_fp32,
+                    strict_bounds=False, layout=eff_layout,
                 )
                 lut = [eb] * (num_e + 1)
                 for local_i, global_e in enumerate(experts):
@@ -310,19 +297,29 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
                 bucket_luts.append(mx.array(lut, dtype=mx.uint32))
                 bucket_sizes.append(eb)
                 bucket_sigs.append(sig)
-                bucket_experts.append(list(experts))
+                bucket_experts.append(experts)
 
             self.buckets = buckets
             self._bucket_luts = bucket_luts
             self._bucket_sizes = bucket_sizes
             self._bucket_sigs = bucket_sigs
             self._bucket_experts = bucket_experts
-            from .._core.env import env_bool
 
             self._dual_rate = None
+            geom_ok = (num_e, self.input_dims, self.hidden_dims) in _SUPPORTED_GEOMS
             self._try_dual_rate = (
                 _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True)
-                and num_e == 256 and len(buckets) == 2
+                and geom_ok and (getattr(self, "_dual_banks", None) is not None or len(buckets) == 2)
+                and not self.strict_bounds and eff_layout == "lane_major"
+            )
+            self._multi_rate = None
+            has_mr_src = (
+                getattr(self, "_multi_banks", None) is not None
+                or getattr(self, "_dual_banks", None) is not None
+            )
+            self._try_multi_rate = (
+                _STANDALONE_FAST_PATHS.get() and multi_rate_enabled()
+                and has_mr_src and len(buckets) >= 2
                 and not self.strict_bounds and eff_layout == "lane_major"
             )
 
@@ -355,6 +352,10 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
                 return
             self._dual_rate = None
             self._try_dual_rate = False
+            object.__setattr__(self, "_dual_banks", None)
+            self._multi_rate = None
+            self._try_multi_rate = False
+            object.__setattr__(self, "_multi_banks", None)
             do_all_reduce = bool(all_reduce) and (role == "down") and (sharding == "sharded-to-all")
             for sub in self.buckets:
                 sub.shard_projection(
@@ -386,8 +387,17 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
                 f"out={self.output_dims}, buckets={len(self.buckets)}"
             )
 
-        def __call__(self, x: Any, indices: Any) -> Any:
-            if self._try_dual_rate and x.dtype == mx.bfloat16 and indices.dtype == mx.uint32:
+        def __call__(
+            self,
+            x: Any,
+            indices: Any,
+            scores: Any | None = None,
+            *,
+            weighted_sum: bool = False,
+            exact_rows: bool = False,
+        ) -> Any:
+            eff_exact = bool(exact_rows or getattr(self, "_exact_rows", False))
+            if self._try_dual_rate and x.dtype == mx.bfloat16 and indices.dtype in (mx.uint32, mx.int32):
                 if self._dual_rate is None:
                     from .dual_rate import DualRate
 
@@ -400,13 +410,21 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
                 plan = self._dual_rate
                 if plan is not None:
                     if plan.matches(self):
-                        return plan.run(self, x, indices)
+                        out = plan.run(self, x, indices, exact_rows=eff_exact)
+                        return _apply_moe_scores(mx, out, indices, scores, weighted_sum)
                     # A changed projection, bias or sharding layout must never use cached pointers.
                     self._dual_rate = None
                     self._try_dual_rate = False
-            return self._call_buckets(x, indices)
+            if self._try_multi_rate:
+                from .multi_rate import dispatch_multi_rate
 
-        def _call_buckets(self, x: Any, indices: Any) -> Any:
+                mr_out = dispatch_multi_rate(self, x, indices, exact_rows=eff_exact)
+                if mr_out is not None:
+                    return _apply_moe_scores(mx, mr_out, indices, scores, weighted_sum)
+            out = self._call_buckets(x, indices, exact_rows=eff_exact)
+            return _apply_moe_scores(mx, out, indices, scores, weighted_sum)
+
+        def _call_buckets(self, x: Any, indices: Any, *, exact_rows: bool = False) -> Any:
             if indices.dtype in (mx.float16, mx.bfloat16, mx.float32):
                 raise TypeError(f"UTQMLXPerExpertSwitchGLU expects integer indices, got {indices.dtype}")
             if self.strict_bounds:
@@ -427,7 +445,7 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
             y = mx.zeros((*indices.shape, self.output_dims), dtype=out_dtype)
             for sub, lut, eb in zip(self.buckets, self._bucket_luts, self._bucket_sizes):
                 local_idx = mx.take(lut, safe_idx, axis=0)
-                y_b = sub(x, local_idx)
+                y_b = sub(x, local_idx, exact_rows=exact_rows)
                 in_b = (local_idx < eb)[..., None]
                 y = mx.where(in_b, y_b, y)
 
@@ -483,14 +501,8 @@ def _bind_per_expert_moe_triplet(
     act_mode, sw_lim, lin_beta, custom_act = _infer_switch_glu_activation(target_mod)
     pe_cls = _get_utq_mlx_per_expert_switch_glu_cls()
     moe_mod = pe_cls(
-        g_st, u_st, d_st,
-        gate_bias=g_bias,
-        up_bias=u_bias,
-        down_bias=d_bias,
-        act_mode=act_mode,
-        swiglu_limit=sw_lim,
-        linear_beta=lin_beta,
-        activation=custom_act,
+        g_st, u_st, d_st, gate_bias=g_bias, up_bias=u_bias, down_bias=d_bias,
+        act_mode=act_mode, swiglu_limit=sw_lim, linear_beta=lin_beta, activation=custom_act,
     )
     got_gate = (moe_mod.num_experts, moe_mod.hidden_dims, moe_mod.input_dims)
     got_up = (moe_mod.num_experts, moe_mod.hidden_dims, moe_mod.input_dims)

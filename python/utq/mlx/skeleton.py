@@ -106,6 +106,15 @@ def _resolve_mlx_module_path(model: Any, hf_prefix: str) -> str | None:
         candidates.extend(("language_model.embed_tokens", "model.embed_tokens", "embed_tokens"))
     elif hf_prefix in ("head", "lm_head"):
         candidates.extend(("language_model.head", "language_model.lm_head", "lm_head", "head"))
+    if getattr(model, "model_type", None) == "deepseek_v41" or hf_prefix.startswith(("L", "dspark.")):
+        from .deepseek_v41 import translate_ds41_dense_prefix
+
+        lm = getattr(model, "language_model", None)
+        n_layers = len(getattr(lm, "layers", ())) or 40
+        for vlm_style in (True, False):
+            mapped = translate_ds41_dense_prefix(hf_prefix, n_layers=n_layers, vlm_style=vlm_style)
+            if mapped and mapped not in candidates:
+                candidates.append(mapped)
 
     for cand in candidates:
         if _get_mlx_submodule(model, cand) is not None:
@@ -241,8 +250,15 @@ def _is_raw_base_key_superseded(
         if not key.endswith(suf):
             continue
         stem = key[: -len(suf)]
-        if stem in quantized_prefixes or stem in utq_owned_modpaths:
+        if stem in quantized_prefixes or stem in utq_owned_modpaths or f"language_model.{stem}" in utq_owned_modpaths:
             return True
+        if ".ffn.shared_experts." in stem:
+            pre, _, leaf = stem.rpartition(".")
+            alias = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}.get(leaf)
+            if alias and (
+                f"{pre}.{alias}" in utq_owned_modpaths or f"language_model.{pre}.{alias}" in utq_owned_modpaths
+            ):
+                return True
         if stem.endswith(".gate_up_proj"):
             parent = stem[: -len(".gate_up_proj")]
             if (
@@ -370,10 +386,14 @@ def _apply_mlx_base_quantization(
             config["quantization"] if isinstance(config.get("quantization"), dict) else {}
         )
 
+        quantized_any = False
+
         def _should_quantize_base_layer(path: str, mod: Any) -> Any:
+            nonlocal quantized_any
             if path in utq_owned_modpaths:
                 return False
             if path in per_layer_overrides and path not in ("group_size", "bits", "mode"):
+                quantized_any = True
                 return per_layer_overrides[path]
             to_q = getattr(mod, "to_quantized", None)
             if not callable(to_q) or f"{path}.scales" not in weights:
@@ -385,6 +405,7 @@ def _apply_mlx_base_quantization(
                         params["global_scale"] = True
                 except (TypeError, ValueError):
                     pass
+            quantized_any = True
             return params
 
         nn.quantize(
@@ -394,6 +415,8 @@ def _apply_mlx_base_quantization(
             mode=str(quant_spec.get("mode", "affine")),
             class_predicate=_should_quantize_base_layer,
         )
+        if not quantized_any and explicit_q is None:
+            config.pop("quantization", None)
 
     if config.get("quantize_activations", False):
         qq_cls = getattr(nn, "QQLinear", None)
@@ -443,6 +466,29 @@ def _load_overlay_base_tensors(
         if isinstance(raw_wmap, dict) and raw_wmap:
             base_wmap = {str(k): str(v) for k, v in raw_wmap.items()}
 
+    from .._core.paths import read_safetensors_header
+    from .ds41_engram import load_safetensors_selected_mlx
+
+    def _load_shard_filtered(sp: pathlib.Path) -> None:
+        hdr, _, _ = read_safetensors_header(sp)
+        shard_keys = [k for k in hdr if k != "__metadata__"]
+        need = [
+            k for k in shard_keys
+            if k not in sk_keys
+            and not _is_raw_base_key_superseded(k, quantized_prefixes, moe_parent_set, utq_owned_modpaths)
+        ]
+        if not need:
+            return
+        if len(need) < len(shard_keys) and any(k in sk_keys for k in shard_keys):
+            keep_set = set(need)
+            raw.update(load_safetensors_selected_mlx(mx, sp, exclude_keys=sk_keys, predicate=keep_set.__contains__))
+            return
+        for k, v in mx.load(str(sp)).items():
+            if k not in sk_keys and not _is_raw_base_key_superseded(
+                k, quantized_prefixes, moe_parent_set, utq_owned_modpaths
+            ):
+                raw[k] = v
+
     if base_wmap is not None:
         needed_shards = sorted(
             {
@@ -460,11 +506,7 @@ def _load_overlay_base_tensors(
                 raise FileNotFoundError(f"Missing base non-expert shard: {sp}")
             if sp in sk_files:
                 continue
-            for k, v in mx.load(str(sp)).items():
-                if k not in sk_keys and not _is_raw_base_key_superseded(
-                    k, quantized_prefixes, moe_parent_set, utq_owned_modpaths
-                ):
-                    raw[k] = v
+            _load_shard_filtered(sp)
         return raw
 
     if not overlay.shards:
@@ -472,11 +514,7 @@ def _load_overlay_base_tensors(
     for sp in overlay.shards:
         if sp in sk_files:
             continue
-        for k, v in mx.load(str(sp)).items():
-            if k not in sk_keys and not _is_raw_base_key_superseded(
-                k, quantized_prefixes, moe_parent_set, utq_owned_modpaths
-            ):
-                raw[k] = v
+        _load_shard_filtered(sp)
     return raw
 
 

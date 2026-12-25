@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bit-exact unit test suite for utq.v1 C++17 header (`include/utq_v1.h`):
 //   1. Cross-language LUT SHA-256 verification (cb=0, 1, 2)
-//   2. Exact LSB-first circular ring pack <-> unpack bit identity across ALL rates 1.5..6.0 bpw
+//   2. Exact LSB-first circular ring pack <-> unpack bit identity across ALL rates 1.0..6.0 bpw
 //   3. Exact orthonormal Sylvester FWHT-128 involution (`H128 @ H128 = I` in FP32 and FP64)
 //   4. Arbitrary `orig_shape` zero-padding & `K > 16384` heap reference oracle check
-//   5. Strict FP64 L2 conformance check (`<= 1e-11`, `max_abs < 1e-12`) across all 15 dense vectors
+//   5. Strict FP64 L2 conformance check (`<= 1e-11`, `max_abs < 1e-12`) across all 16 dense vectors
 #include <cassert>
 #include <cerrno>
 #include <cmath>
@@ -208,9 +208,10 @@ static bool extract_st_tensor(
     return true;
 }
 
-static double verify_15_dense_conformance_fp64(const std::string& utq_root) {
+static double verify_16_dense_conformance_fp64(const std::string& utq_root) {
     struct VecSpec { uint32_t cb; uint32_t rx2; const char* id; };
-    static constexpr VecSpec VECS[15] = {
+    static constexpr VecSpec VECS[16] = {
+        {0u, 2u, "pair_cb0_r02"},
         {0u, 3u, "pair_cb0_r03"}, {0u, 4u, "pair_cb0_r04"}, {0u, 5u, "pair_cb0_r05"},
         {0u, 6u, "pair_cb0_r06"}, {0u, 7u, "pair_cb0_r07"},
         {1u, 8u, "pair_cb1_r08"}, {1u, 9u, "pair_cb1_r09"}, {1u, 10u, "pair_cb1_r10"},
@@ -313,7 +314,9 @@ int main(int argc, char** argv) {
         printf("cb=%u len=%4u shift=%u rms=%.10f sha256=%s\n", cid, full, codebook_shift(cid), rms, hex);
     }
 
-    // 2. Exact LSB-first circular ring pack <-> unpack identity across all 10 rates (1.5..6.0 bpw)
+    // 2. Exact LSB-first circular ring pack <-> unpack identity across all 11 rates (1.0..6.0 bpw)
+    assert(default_cb_scale(2u) == 0.90f);
+    check_rate_exact<2u>();
     check_rate_exact<3u>();
     check_rate_exact<4u>();
     check_rate_exact<5u>();
@@ -441,7 +444,7 @@ int main(int argc, char** argv) {
         assert(tp_max_diff < 1e-12);
     }
 
-    // 7. Strict FP64 L2 conformance check across all 15 dense conformance vectors
+    // 7. Strict FP64 L2 conformance check across all 16 dense conformance vectors
     std::string utq_root;
     if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
         utq_root = argv[1];
@@ -451,12 +454,12 @@ int main(int argc, char** argv) {
         const size_t s2 = (s1 == std::string::npos) ? std::string::npos : self_path.find_last_of("/\\", s1 - 1u);
         utq_root = (s2 == std::string::npos) ? "." : self_path.substr(0u, s2);
     }
-    const double dense15_max_abs = verify_15_dense_conformance_fp64(utq_root);
+    const double dense16_max_abs = verify_16_dense_conformance_fp64(utq_root);
 
     printf(
-        "test_utq_v1: ALL CHECKS PASSED (10 rates LSB-ring exact, BF16 LUT exact, FWHT-128 FP32/FP64 exact, "
-        "15/15 dense FP64 max_abs=%.3e, K=17408 orig_shape, ACT_SITU PASS, TP=2 exact).\n",
-        dense15_max_abs
+        "test_utq_v1: ALL CHECKS PASSED (11 rates LSB-ring exact, BF16 LUT exact, FWHT-128 FP32/FP64 exact, "
+        "16/16 dense FP64 max_abs=%.3e, K=17408 orig_shape, ACT_SITU PASS, TP=2 exact).\n",
+        dense16_max_abs
     );
     return 0;
 }

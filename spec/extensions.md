@@ -1,13 +1,14 @@
-# `utq.v1` Extensions: Per-Expert Mixed `bpw` & UTQ Index Schemas
+# `utq.v1` Extensions: Per-Expert Mixed `bpw`, Additive `1.0 bpw`, & UTQ Index Schemas
 
 The `utq.v1` core binary format (`schema_version = "utq.v1"`, `min_reader_version = 1`, [`../SPEC.md`](../SPEC.md)) remains **100% frozen**.
-Every rectangular single-`bpw` or per-projection mixed-`bpw` checkpoint continues to use `min_reader_version = 1` without `"per_expert_bpw"` and requires zero changes to `0.1.0` readers.
+Every rectangular single-`bpw` or per-projection mixed-`bpw` checkpoint at `1.5–6.0 bpw` continues to use `min_reader_version = 1` without `"per_expert_bpw"` or `"rate_1p0"` and requires zero changes to `0.1.x` readers.
 
 Additive format extensions stay under `schema_version = "utq.v1"` and `min_reader_version = 1` and gate fail-closed via `required_features`; `min_reader_version = 2` / `utq.v2` is reserved exclusively for breaking core changes (see [`VERSIONING.md`](VERSIONING.md)).
 
-This document specifies two additive `utq.v1` capabilities:
+This document specifies three additive `utq.v1` capabilities:
 1. **Per-expert mixed-`bpw` MoE storage** (`schema_version = "utq.v1"`, `min_reader_version = 1`, mandatory `required_features` entry `"per_expert_bpw"`).
-2. **Decentralized UTQ Index & mixing recipes** (`utq.stats.v1`, `utq.index.v1`, `utq.recipe.v1`) enabling zero-GPU, zero-decoding budget planning and partial HTTP-Range combining from compatible `utq.v1` source checkpoints.
+2. **Additive `1.0 bpw` trellis rate** (`bpw_x2 = 2`, `codebook_id = 0` `gauss128_i8`, `nwords = 8` `U32`s/tile, optional `required_features` entry `"rate_1p0"`).
+3. **Decentralized UTQ Index & mixing recipes** (`utq.stats.v1`, `utq.index.v1`, `utq.recipe.v1`) enabling zero-GPU, zero-decoding budget planning and partial HTTP-Range combining from compatible `utq.v1` source checkpoints.
 
 ---
 
@@ -39,7 +40,7 @@ For a mixed-`bpw` MoE projection `<pfx>` with padded logical shape `[E, N, K]` (
 | `<pfx>.trellis_flat` | `U32` | `[total_words]` | Contiguous concatenation of experts `0..E-1` in canonical expert index order with zero inter-expert padding. Expert `e` occupies `n_rt * n_cb * 4 * bpw_x2[e]` `U32` words (`128 B` aligned). Max `< 2^32` words (`16 GiB`) per projection. |
 | `<pfx>.scales` | `F32` | `[E, N]` | Identical `2^-7`-folded row scales to `utq.v1`. |
 | `<pfx>.signs` (or `signs_alias_json`) | `U32` | `[K // 32]` or `[E, K // 32]` | Identical 1-bit packed FWHT input signs to `utq.v1`. |
-| `<pfx>.expert_bpw_x2` | `U8` | `[E]` | Per-expert half-bit `bpw` (`3..12` = `1.5..6.0 bpw`). |
+| `<pfx>.expert_bpw_x2` | `U8` | `[E]` | Per-expert half-bit `bpw` (`2..12` = `1.0..6.0 bpw`; `2` emits `"rate_1p0"`). |
 | `<pfx>.expert_codebook_id` | `U8` | `[E]` | Per-expert codebook ID (`0..2`); every `(bpw_x2[e], codebook_id[e])` **MUST** satisfy `valid_bpw_codebook`. |
 
 ### 1.3 Alignment & Ordering Rules
@@ -48,6 +49,14 @@ For a mixed-`bpw` MoE projection `<pfx>` with padded logical shape `[E, N, K]` (
 - `<pfx>.trellis` and `<pfx>.trellis_flat` **MUST NOT** coexist for the same prefix; orphan `.expert_bpw_x2` / `.expert_codebook_id` tensors without `.trellis_flat` **MUST** be rejected.
 - For fused `gate + up + SwiGLU` kernels, writers **SHOULD** assign identical `(expert_bpw_x2, expert_codebook_id)` tables to `gate_proj` and `up_proj`.
 - Expert-parallel (EP) ranks slice contiguous expert index ranges `[e0, e1)` directly from `trellis_flat[off[e0] : off[e1]]`.
+
+---
+
+## 1.4 Additive `1.0 bpw` Trellis Rate (`bpw_x2 = 2`, Optional Feature `"rate_1p0"`)
+
+- **Tile Geometry & Bitstream:** `bpw_x2 = 2` uses the exact same `TILE_32x8` LSB-first circular ring recurrence (`SPEC.md` §4.1) with `nwords = 4 * 2 = 8` `U32` words per 256-element tile (`k_even = 1`, `k_odd = 1`, 1 bit per weight / 2 bits per pair), `b0 = 16 + 8 * lane + 1`, and two-word window reads (`max(off + span) = 48 <= 64`, 0 OOB against `tw_ring[0..9]`).
+- **Codebook Pairing:** `bpw_x2 = 2` **MUST** use `codebook_id = 0` (`gauss128_i8`, `shift = 25`, default Gaussian `cb_scale = 0.90`). Readers **MUST** reject `(bpw_x2 = 2, codebook_id = 1)` and `(bpw_x2 = 2, codebook_id = 2)`, as well as any `bpw_x2 < 2` or `bpw_x2 > 12`.
+- **Feature Flag Emission:** Writers (`finalize_utq_dir`, `pack_per_expert_moe_shard`, and mixed-shard builders) emit `"rate_1p0"` in `required_features` / `required_features_json` **only** when at least one quantized tensor or per-expert slice actually uses `bpw_x2 = 2`. Checkpoints whose tensors and experts all use `bpw_x2 ∈ {3..12}` (`1.5–6.0 bpw`) **MUST NOT** emit `"rate_1p0"`, preserving 100% compatibility with `utq 0.1.x` readers. Older `utq 0.1.x` readers fail closed on `bpw_x2 = 2` checkpoints both via unrecognized `"rate_1p0"` (when emitted) and via core `bpw_x2 < 3` validation. Because `"rate_1p0"` is an optional feature flag for self-describing `nwords = 8` tensors, conformant `utq >= 0.2.0` readers recognize `"rate_1p0"` in `UTQ_KNOWN_FEATURES` and decode valid `(bpw_x2 = 2, codebook_id = 0)` tensors whether or not a standalone shard includes `required_features_json`.
 
 ---
 

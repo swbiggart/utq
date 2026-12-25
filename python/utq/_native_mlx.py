@@ -31,6 +31,10 @@ _FILE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("nax_int8.metal", ("_UTQ_MLX_NAX_FUSED_I8_SRC", "_UTQ_MLX_NAX_DEQUANT_I8_SRC", "_UTQ_MLX_NAX_B128_GEMM_SRC")),
     ("dual_rate.metal", ("_UTQ_MLX_DUAL_GU_SRC", "_UTQ_MLX_DUAL_DN_SRC")),
     ("dual_prefill.metal", ("_UTQ_MLX_DUAL_PRE_HEADER", "_UTQ_MLX_DUAL_PRE_SRC", "_UTQ_MLX_DUAL_TILES_SRC")),
+    ("multi_rate.metal", (
+        "_UTQ_MLX_MULTI_RATE_HEADER", "_UTQ_MLX_MULTI_DEC_GU_ACT_SRC",
+        "_UTQ_MLX_MULTI_DEC_PROJ_SRC", "_UTQ_MLX_MULTI_PRE_SRC",
+    )),
     ("shared_expert.metal", ("_UTQ_MLX_SHARED_GU_SRC", "_UTQ_MLX_SHARED_DN_COMBINE_SRC")),
     ("lane_major_core.metal", ("_UTQ_MLX_LM_HEADER_EXT",)),
     ("lane_major_dense.metal", (

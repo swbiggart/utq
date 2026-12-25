@@ -294,7 +294,7 @@ def _extract_tie_word_embeddings(hf_config: Any = None, model_dir: pathlib.Path 
 
 
 def _should_use_native_utq_embedding(quant_config: Any, tinfo: dict[str, Any]) -> bool:
-    if materialize_embedding_requested():
+    if materialize_embedding_requested() or bool(getattr(quant_config, "_has_ple_layers", False)):
         return False
     tensors = getattr(quant_config, "tensors", None) or {}
     has_separate_lm_head = _find_in_tensors("lm_head", tensors) is not None

@@ -2,10 +2,9 @@
 """Hardened resumable coalesced HTTP Range & local checkpoint mixing (`utq mix`)."""
 from __future__ import annotations
 
-import os
 import pathlib
 import sys
-import tempfile
+import time
 from typing import Any, Callable
 
 from .._core.compat import shard_compat_fingerprint
@@ -19,18 +18,17 @@ from .._core.paths import (
 )
 from ..pack import (
     finalize_utq_dir,
-    validate_recipe_doc,
     validate_safe_shard_filename,
-    verify_utq_safetensors,
 )
 from ..pack.index_schemas import budget_component_warnings
 from ._carrier import (
-    _MIX_STATE_FILE,
-    _check_pre_finalize_shards,
-    _copy_dense_carrier_aux_shards,
-    _load_mix_state,
-    _local_source_live_sha,
-    _verify_finalized_mix_shas,
+    _MIX_STATE_FILE, _check_pre_finalize_shards, _copy_aux_shard_file, _copy_dense_carrier_aux_shards,
+    _download_whole_layer_shard, _load_mix_state, _local_source_live_sha, _resolve_joint_carrier_plan,
+    _resolve_joint_carrier_shas, _verify_finalized_mix_shas,
+)
+from ._rate_compat import (
+    validate_recipe_doc_compat as validate_recipe_doc,
+    verify_shard_compat as verify_utq_safetensors,
 )
 from ._helpers import (
     _HEX64_RX,
@@ -45,7 +43,6 @@ from ._helpers import (
     _sha256_file,
     _validate_no_source_output_overlap,
     _verify_base_dir_identity,
-    _verify_remote_shard_pin,
     _verify_whole_layer_shard,
 )
 from ._local_base import LocalCheckpointInfo, inspect_local_checkpoint, validate_local_config_matches_sources
@@ -61,8 +58,8 @@ from ._local_reuse import (
     read_local_projection_layouts,
 )
 from ._mix_shard import _mix_combined_shard  # noqa: F401
-from ._progress import MixProgress
-from .range_io import RemoteShardChangedError, _open_source_shard, close_thread_keepalive_conns
+from ._progress import MixHorizonTUI
+from .range_io import RemoteShardChangedError, close_thread_keepalive_conns
 
 
 def _build_all_local_plans(
@@ -126,6 +123,7 @@ def _shard_matches_recipe_layer(
     state_entry: dict[str, Any] | None,
     *,
     dense_carrier_dir: pathlib.Path | None = None,
+    expected_carrier_sha: str | None = None,
     local_shard_sha: str | None = None,
     whole_layer_hardlink: bool = False,
 ) -> tuple[bool, dict[str, Any] | None, str | None, dict[str, str]]:
@@ -189,7 +187,7 @@ def _shard_matches_recipe_layer(
             if not c_path.is_file():
                 return False, None, None, {}
             live_c_sha = _sha256_file(c_path)
-            if saved_loc.get("__dense_carrier__") != live_c_sha:
+            if (expected_carrier_sha is not None and live_c_sha != expected_carrier_sha) or saved_loc.get("__dense_carrier__") != live_c_sha:
                 return False, None, None, {}
             live_loc["__dense_carrier__"] = live_c_sha
         elif "__dense_carrier__" in saved_loc and local_shard_sha is None:
@@ -235,6 +233,11 @@ def mix_from_recipe(
     dense_carrier_dir: str | pathlib.Path | None = None,
     local_checkpoint_dir: str | pathlib.Path | None = None,
     expert_hashes_path: str | pathlib.Path | None = None,
+    no_tui: bool = False,
+    quiet: bool = False,
+    tui: MixHorizonTUI | None = None,
+    progress_stream: Any = None,
+    progress_jsonl: pathlib.Path | str | None = None,
 ) -> dict[str, Any]:
     """Assemble a verified UTQ checkpoint (overlay, or complete via `--local-checkpoint`) from `utq.recipe.v1`."""
     if isinstance(recipe_or_path, dict):
@@ -254,6 +257,11 @@ def mix_from_recipe(
     )
 
     if local_checkpoint_dir is not None:
+        jp = recipe.get("joint_plan")
+        if isinstance(jp, dict) and (jp.get("has_explicit_dense") or jp.get("embed") is not None or jp.get("lm_head") is not None):
+            raise ValueError(
+                "local_checkpoint_dir cannot be combined with joint_plan recipes containing explicit dense/embed/lm_head donors."
+            )
         if dense_carrier_dir is not None:
             raise ValueError("Cannot combine local_checkpoint_dir with dense_carrier_dir")
         if base_dir is not None:
@@ -294,7 +302,7 @@ def mix_from_recipe(
         local_plans = _build_all_local_plans(local_info, layers, sources, compat_fp, expert_hashes)
         local_stats = _summarize_local_plans(local_info, local_plans)
         dest_by_layer = {
-            lk: validate_safe_shard_filename(local_info.routed_layer_shards[lk].name, f"local_layers[{lk}]")
+            lk: validate_safe_shard_filename(local_info.routed_layer_shards[lk].name, f"local_layer_shards[{lk}]")
             for lk in layers
         }
         eff_base_msha: str | None = local_info.base_manifest_sha256
@@ -309,12 +317,12 @@ def mix_from_recipe(
         )
 
     sel_comps = recipe.get("selected_components") or {}
-    ov_warns = set(budget_component_warnings(recipe))
+    ov_warns = budget_component_warnings(recipe)
     rec_warns = [str(w) for w in (recipe.get("warnings") or []) if isinstance(w, str) and w]
     if local_info is not None:
         warnings = [w for w in rec_warns if w not in ov_warns]
     else:
-        warnings = list(dict.fromkeys([*budget_component_warnings(recipe), *rec_warns]))
+        warnings = list(dict.fromkeys([*ov_warns, *rec_warns]))
     if dry_run:
         dry_out: dict[str, Any] = {
             "ok": True, "dry_run": True, "out_dir": str(raw_odir),
@@ -326,6 +334,8 @@ def mix_from_recipe(
         }
         if "budget_scope" in recipe:
             dry_out["budget_scope"] = recipe["budget_scope"]
+        if isinstance(recipe.get("joint_plan"), dict):
+            dry_out["joint_plan"] = recipe["joint_plan"]
         if local_stats:
             dry_out.update(local_stats)
         if sel_comps:
@@ -340,6 +350,8 @@ def mix_from_recipe(
         assert_disjoint_local_and_output(local_info.root, odir)
     if eff_carrier_dir is not None and same_dir_path(odir, eff_carrier_dir):
         raise ValueError(f"Output directory {odir} must not equal dense_carrier_dir {eff_carrier_dir}")
+    joint_carriers, joint_aux = _resolve_joint_carrier_plan(recipe, odir=odir, allow_local=allow_local) if local_info is None else ({}, [])
+    joint_carrier_shas = _resolve_joint_carrier_shas(recipe) if local_info is None else {}
 
     mix_state = _load_mix_state(odir)
     prior_owned_shas = _collect_prior_owned_shas(mix_state)
@@ -353,216 +365,226 @@ def mix_from_recipe(
     expected_shas: dict[str, str] = {}
     layer_metas: list[tuple[str, dict[str, Any]]] = []
     repo_info_cache: dict[tuple[str, str], dict[str, tuple[int, str | None]] | None] = {}
-    prog = MixProgress(len(layers))
-
+    sorted_lkeys = sorted(layers, key=lambda x: int(x) if x.isdigit() else 0)
+    own_tui = tui is None
+    active_tui = tui or MixHorizonTUI(
+        title=str(recipe.get("base_model") or "utq"),
+        subtitle=f"{float(recipe.get('avg_quant_bpw') or 0.0):.2f} bpw",
+        layer_keys=sorted_lkeys,
+        include_aux=bool(joint_aux or eff_carrier_dir is not None),
+        include_finalize=bool(finalize),
+        stream=progress_stream,
+        no_tui=no_tui,
+        quiet=quiet,
+        progress_jsonl=progress_jsonl,
+    )
+    ok_exit = False
     try:
-        for lkey in sorted(layers, key=lambda x: int(x) if x.isdigit() else 0):
-            lspec = layers[lkey]
-            mode = str(lspec["mode"])
-            lplan = local_plans.get(lkey)
-            dst_p = _contained_shard_path(odir, dest_by_layer[lkey], f"layers[{lkey}]")
-            expected_filenames.add(dst_p.name)
+        active_tui.start_assemble(len(sorted_lkeys))
+        try:
+            for lkey in sorted_lkeys:
+                lspec = layers[lkey]
+                mode = str(lspec["mode"])
+                lplan = local_plans.get(lkey)
+                layer_carrier = joint_carriers.get(lkey, eff_carrier_dir)
+                dst_p = _contained_shard_path(odir, dest_by_layer[lkey], f"layers[{lkey}]")
+                expected_filenames.add(dst_p.name)
 
-            if not force:
-                matched, prev_meta, reused_sha, reused_loc = _shard_matches_recipe_layer(
-                    dst_p, lkey, lspec, sources, recipe_sha, compat_fp, rec_state.get(lkey),
-                    dense_carrier_dir=eff_carrier_dir,
-                    local_shard_sha=lplan.local_shard_sha if lplan is not None else None,
-                    whole_layer_hardlink=bool(lplan and lplan.whole_layer_hardlink),
-                )
-                if matched and prev_meta is not None and reused_sha is not None:
-                    disk_fn = _actual_disk_name(odir, dst_p)
-                    layer_metas.append((disk_fn, prev_meta))
-                    expected_shas[dst_p.name] = reused_sha
-                    rec_state[lkey] = {
-                        "filename": disk_fn, "sha256": reused_sha,
-                        "source": str(lspec["source"]) if mode == "whole_layer" else mode,
-                        "local_source_shas": reused_loc,
-                        **({"provenance_verified": True} if lplan is not None else {}),
-                    }
-                    skipped_verified += 1
-                    prog.update(lkey, mode, bytes_fetched=bytes_fetched, resumed=True)
-                    continue
-
-            local_shas: dict[str, str] = {}
-            if lplan is not None and lplan.whole_layer_hardlink:
-                dk = str(lspec["source"])
-                verify_utq_safetensors(lplan.local_shard_path, strict_utq=True, strict_align=True)
-                wmeta = _verify_whole_layer_shard(
-                    lplan.local_shard_path, lkey, sources[dk], compat_fp, precomputed_sha=lplan.local_shard_sha
-                )
-                link_kind = link_or_copy_file_atomic(lplan.local_shard_path, dst_p, out_root=odir)
-                sha_now = _sha256_file(dst_p)
-                if sha_now != lplan.local_shard_sha:
-                    raise ValueError(
-                        f"Layer {lkey}: local checkpoint shard changed during hardlink "
-                        f"({sha_now[:16]} != {lplan.local_shard_sha[:16]})"
+                if not force:
+                    matched, prev_meta, reused_sha, reused_loc = _shard_matches_recipe_layer(
+                        dst_p, lkey, lspec, sources, recipe_sha, compat_fp, rec_state.get(lkey),
+                        dense_carrier_dir=layer_carrier,
+                        expected_carrier_sha=joint_carrier_shas.get(lkey),
+                        local_shard_sha=lplan.local_shard_sha if lplan is not None else None,
+                        whole_layer_hardlink=bool(lplan and lplan.whole_layer_hardlink),
                     )
-                if link_kind == "hardlink":
-                    actual_wl_hardlinks += 1
+                    if matched and prev_meta is not None and reused_sha is not None:
+                        disk_fn = _actual_disk_name(odir, dst_p)
+                        layer_metas.append((disk_fn, prev_meta))
+                        expected_shas[dst_p.name] = reused_sha
+                        rec_state[lkey] = {
+                            "filename": disk_fn, "sha256": reused_sha,
+                            "source": str(lspec["source"]) if mode == "whole_layer" else mode,
+                            "local_source_shas": reused_loc,
+                            **({"provenance_verified": True} if lplan is not None else {}),
+                        }
+                        skipped_verified += 1
+                        active_tui.layer_done(lkey, mode=mode, bytes_fetched=bytes_fetched, resumed=True)
+                        continue
+
+                t_l0 = time.monotonic()
+                active_tui.layer_start(lkey, mode=mode)
+                local_shas: dict[str, str] = {}
+                if lplan is not None and lplan.whole_layer_hardlink:
+                    dk = str(lspec["source"])
+                    verify_utq_safetensors(lplan.local_shard_path, strict_utq=True, strict_align=True)
+                    wmeta = _verify_whole_layer_shard(
+                        lplan.local_shard_path, lkey, sources[dk], compat_fp, precomputed_sha=lplan.local_shard_sha
+                    )
+                    link_kind = link_or_copy_file_atomic(lplan.local_shard_path, dst_p, out_root=odir)
+                    sha_now = _sha256_file(dst_p)
+                    if sha_now != lplan.local_shard_sha:
+                        raise ValueError(
+                            f"Layer {lkey}: local checkpoint shard changed during hardlink "
+                            f"({sha_now[:16]} != {lplan.local_shard_sha[:16]})"
+                        )
+                    if link_kind == "hardlink":
+                        actual_wl_hardlinks += 1
+                    else:
+                        actual_wl_copies += 1
+                    local_shas = {"__local_checkpoint__": sha_now}
+                    layer_metas.append((dst_p.name, wmeta))
+                elif mode == "whole_layer" and layer_carrier is None and lplan is None:
+                    dk = str(lspec["source"])
+                    sha_now, wmeta, bf, hr = _download_whole_layer_shard(
+                        sources[dk], lkey, dst_p, odir, compat_fp=compat_fp,
+                        hf_token=hf_token, url_resolver=url_resolver,
+                        api=_api, repo_info_cache=repo_info_cache,
+                    )
+                    bytes_fetched += bf
+                    http_requests += hr
+                    layer_metas.append((dst_p.name, wmeta))
                 else:
-                    actual_wl_copies += 1
-                local_shas = {"__local_checkpoint__": sha_now}
-                layer_metas.append((dst_p.name, wmeta))
-            elif mode == "whole_layer" and eff_carrier_dir is None and lplan is None:
-                dk = str(lspec["source"])
-                sinfo = sources[dk]["shards"][lkey]
-                for _shard_try in range(2):
-                    src = _open_source_shard(
-                        sources[dk], str(sinfo["filename"]), hf_token=hf_token, url_resolver=url_resolver
-                    )
-                    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_p.name}.", suffix=".tmp", dir=str(odir))
-                    os.close(fd)
-                    tmp_p = pathlib.Path(tmp_name)
-                    try:
-                        src.stream_full_to(tmp_p, int(sinfo["size_bytes"]))
-                        sha_now = _sha256_file(tmp_p)
-                        _verify_remote_shard_pin(
-                            sources[dk], lkey, src, api=_api, repo_info_cache=repo_info_cache,
-                            hf_token=hf_token, url_resolver=url_resolver, precomputed_sha=sha_now,
+                    eff_lspec = lspec
+                    if mode == "whole_layer" and (layer_carrier is not None or lplan is not None):
+                        dk_wl = str(lspec["source"])
+                        roles_wl = (
+                            sorted(lplan.projections)
+                            if lplan is not None
+                            else (
+                                sources[dk_wl]["shards"][lkey].get("projection_roles")
+                                or ["down_proj", "gate_proj", "up_proj"]
+                            )
                         )
-                        wmeta = _verify_whole_layer_shard(tmp_p, lkey, sources[dk], compat_fp, precomputed_sha=sha_now)
-                        assert_safe_output_file(dst_p, f"layers[{lkey}]", root=odir)
-                        os.replace(tmp_p, dst_p)
-                        bytes_fetched += src.bytes_fetched
-                        http_requests += src.http_requests
-                        layer_metas.append((dst_p.name, wmeta))
-                        break
-                    except RemoteShardChangedError:
-                        bytes_fetched += src.bytes_fetched
-                        http_requests += src.http_requests
-                        if tmp_p.exists():
-                            tmp_p.unlink()
-                        if _shard_try == 1:
-                            raise
-                    except Exception:
-                        if tmp_p.exists():
-                            tmp_p.unlink()
-                        raise
-            else:
-                eff_lspec = lspec
-                if mode == "whole_layer" and (eff_carrier_dir is not None or lplan is not None):
-                    dk_wl = str(lspec["source"])
-                    roles_wl = (
-                        sorted(lplan.projections)
-                        if lplan is not None
-                        else (
-                            sources[dk_wl]["shards"][lkey].get("projection_roles")
-                            or ["down_proj", "gate_proj", "up_proj"]
-                        )
-                    )
-                    eff_lspec = {"mode": "per_projection", "projections": {r: dk_wl for r in roles_wl}}
-                for _shard_try in range(2):
-                    tstats: dict[str, int] = {}
-                    try:
-                        st = _mix_combined_shard(
-                            eff_lspec, lkey, sources, dst_p, expected_compat_fp=compat_fp,
-                            recipe_sha=recipe_sha, hf_token=hf_token, url_resolver=url_resolver,
-                            api=_api, repo_info_cache=repo_info_cache,
-                            dense_carrier_dir=eff_carrier_dir,
-                            local_info=local_info, local_plan=lplan,
-                            expert_hashes=expert_hashes, transfer_stats=tstats,
-                        )
-                        break
-                    except RemoteShardChangedError:
-                        bytes_fetched += tstats.get("bytes_fetched", 0)
-                        http_requests += tstats.get("http_requests", 0)
-                        if _shard_try == 1:
-                            raise
-                sha_now = _sha256_file(dst_p)
-                local_shas = dict(st["local_source_shas"])
-                bytes_fetched += int(st["bytes_fetched"])
-                http_requests += int(st["http_requests"])
-                layer_metas.append((dst_p.name, st["meta"]))
+                        eff_lspec = {"mode": "per_projection", "projections": {r: dk_wl for r in roles_wl}}
+                    for _shard_try in range(2):
+                        tstats: dict[str, int] = {}
+                        try:
+                            st = _mix_combined_shard(
+                                eff_lspec, lkey, sources, dst_p, expected_compat_fp=compat_fp,
+                                recipe_sha=recipe_sha, hf_token=hf_token, url_resolver=url_resolver,
+                                api=_api, repo_info_cache=repo_info_cache,
+                                dense_carrier_dir=layer_carrier,
+                                local_info=local_info, local_plan=lplan, expert_hashes=expert_hashes,
+                                expected_carrier_sha=joint_carrier_shas.get(lkey),
+                                transfer_stats=tstats,
+                            )
+                            break
+                        except RemoteShardChangedError:
+                            bytes_fetched += tstats.get("bytes_fetched", 0)
+                            http_requests += tstats.get("http_requests", 0)
+                            if _shard_try == 1:
+                                raise
+                    sha_now = _sha256_file(dst_p)
+                    local_shas = dict(st["local_source_shas"])
+                    bytes_fetched += int(st["bytes_fetched"])
+                    http_requests += int(st["http_requests"])
+                    layer_metas.append((dst_p.name, st["meta"]))
 
-            disk_fn = _actual_disk_name(odir, dst_p)
-            expected_shas[dst_p.name] = sha_now
-            rec_state[lkey] = {
-                "filename": disk_fn, "sha256": sha_now,
-                "source": str(lspec["source"]) if mode == "whole_layer" else mode,
-                "local_source_shas": local_shas,
-                **({"provenance_verified": True} if lplan is not None else {}),
+                disk_fn = _actual_disk_name(odir, dst_p)
+                expected_shas[dst_p.name] = sha_now
+                rec_state[lkey] = {
+                    "filename": disk_fn, "sha256": sha_now,
+                    "source": str(lspec["source"]) if mode == "whole_layer" else mode,
+                    "local_source_shas": local_shas,
+                    **({"provenance_verified": True} if lplan is not None else {}),
+                }
+                write_json_atomic(odir / _MIX_STATE_FILE, mix_state)
+                mixed_layers += 1
+                active_tui.layer_done(lkey, mode=mode, bytes_fetched=bytes_fetched, elapsed_s=time.monotonic() - t_l0)
+        finally:
+            close_thread_keepalive_conns()
+        active_tui.finish_assemble(f"{mixed_layers} mixed, {skipped_verified} resumed")
+
+        _check_all_layer_metadata_consistency(layer_metas)
+        if eff_base_dir is not None and not finalize:
+            _verify_base_dir_identity(eff_base_dir, layer_metas)
+
+        expected_paths = [odir / fn for fn in sorted(expected_filenames)]
+        for stale_name, owned_digests in sorted(prior_owned_shas.items()):
+            if stale_name in expected_filenames:
+                continue
+            cand = odir / stale_name
+            if not cand.is_file():
+                continue
+            if any(same_dir_path(cand, ep) for ep in expected_paths if ep.exists()):
+                continue
+            if _sha256_file(cand) in owned_digests:
+                assert_safe_output_file(cand, "prune_stale_shard", root=odir)
+                cand.unlink()
+                if not quiet:
+                    print(f"utq: pruned stale mixed shard {stale_name}", file=sys.stderr)
+        for ep in expected_paths:
+            if not ep.is_file():
+                raise RuntimeError(f"Expected mixed shard missing on disk after prune: {ep}")
+        write_json_atomic(odir / _MIX_STATE_FILE, {recipe_sha: rec_state})
+
+        exp_lids = sorted(int(k) for k in layers) if all(k.isdigit() for k in layers) else None
+        if local_info is not None:
+            assert exp_ov_sha is not None
+            active_tui.start_finalize()
+            fin_res = stage_and_finalize_local_complete(
+                local_info, odir, recipe=recipe, recipe_sha=recipe_sha, compat_fp=compat_fp,
+                overlay_base_sha=exp_ov_sha,
+                expected_filenames=expected_filenames, expected_shas=expected_shas, expected_layer_ids=exp_lids,
+            )
+            active_tui.finish_summary(recipe, finalized=True)
+            ok_exit = True
+            out: dict[str, Any] = {
+                "ok": True, "out_dir": str(odir), "packaging_mode": "complete",
+                "mixed_layers": mixed_layers, "skipped_verified": skipped_verified,
+                "bytes_fetched": bytes_fetched, "http_requests": http_requests,
+                **local_stats,
+                "whole_layer_hardlinks": actual_wl_hardlinks,
+                "whole_layer_copies": actual_wl_copies,
+                **fin_res,
             }
-            write_json_atomic(odir / _MIX_STATE_FILE, mix_state)
-            mixed_layers += 1
-            prog.update(lkey, mode, bytes_fetched=bytes_fetched)
+            if "budget_scope" in recipe:
+                out["budget_scope"] = recipe["budget_scope"]
+            if sel_comps:
+                out["selected_components"] = sel_comps
+            if warnings:
+                out["warnings"] = warnings
+            return out
+
+        if joint_aux:
+            active_tui.start_aux(len(joint_aux))
+            for idx_a, (aux_name, aux_src, exp_sz, exp_sha) in enumerate(joint_aux, 1):
+                _copy_aux_shard_file(
+                    aux_src, aux_name, odir, expected_filenames=expected_filenames,
+                    expected_paths=expected_paths, expected_shas=expected_shas,
+                    expected_size_bytes=exp_sz, expected_sha256=exp_sha,
+                )
+                active_tui.aux_done(idx_a, aux_name)
+            active_tui.finish_aux(f"{len(joint_aux)} shards")
+        elif eff_carrier_dir is not None:
+            active_tui.start_aux(2)
+            _copy_dense_carrier_aux_shards(
+                eff_carrier_dir, odir, expected_filenames=expected_filenames,
+                expected_paths=expected_paths, expected_shas=expected_shas,
+            )
+            active_tui.finish_aux("carrier aux")
+
+        write_json_atomic(odir / "utq_recipe.json", recipe)
+        if finalize:
+            assert eff_base_msha is not None
+            active_tui.start_finalize()
+            _check_pre_finalize_shards(odir, expected_filenames, expected_paths)
+            base_rev = str(recipe.get("base_revision") or f"utq-compat:{compat_fp[:16]}")
+            extra_cfg: dict[str, Any] = {
+                "base_model": str(recipe.get("base_model") or ""), "compat_fingerprint": compat_fp,
+                "recipe_sha256": recipe_sha, "base_manifest_sha256": eff_base_msha,
+            }
+            finalize_utq_dir(
+                odir, model_dir=eff_base_dir, base_revision=base_rev,
+                expected_layers=exp_lids, extra_config=extra_cfg,
+            )
+            _verify_finalized_mix_shas(odir, expected_shas)
+        active_tui.finish_summary(recipe, finalized=bool(finalize))
+        ok_exit = True
     finally:
-        close_thread_keepalive_conns()
-
-    _check_all_layer_metadata_consistency(layer_metas)
-    if eff_base_dir is not None and not finalize:
-        _verify_base_dir_identity(eff_base_dir, layer_metas)
-
-    expected_paths = [odir / fn for fn in sorted(expected_filenames)]
-    for stale_name, owned_digests in sorted(prior_owned_shas.items()):
-        if stale_name in expected_filenames:
-            continue
-        cand = odir / stale_name
-        if not cand.is_file():
-            continue
-        if any(same_dir_path(cand, ep) for ep in expected_paths if ep.exists()):
-            continue
-        if _sha256_file(cand) in owned_digests:
-            assert_safe_output_file(cand, "prune_stale_shard", root=odir)
-            cand.unlink()
-            print(f"utq: pruned stale mixed shard {stale_name}", file=sys.stderr)
-    for ep in expected_paths:
-        if not ep.is_file():
-            raise RuntimeError(f"Expected mixed shard missing on disk after prune: {ep}")
-    write_json_atomic(odir / _MIX_STATE_FILE, {recipe_sha: rec_state})
-
-    exp_lids = sorted(int(k) for k in layers) if all(k.isdigit() for k in layers) else None
-    if local_info is not None:
-        assert exp_ov_sha is not None
-        fin_res = stage_and_finalize_local_complete(
-            local_info, odir, recipe=recipe, recipe_sha=recipe_sha, compat_fp=compat_fp,
-            overlay_base_sha=exp_ov_sha,
-            expected_filenames=expected_filenames, expected_shas=expected_shas, expected_layer_ids=exp_lids,
-        )
-        out: dict[str, Any] = {
-            "ok": True, "out_dir": str(odir), "packaging_mode": "complete",
-            "mixed_layers": mixed_layers, "skipped_verified": skipped_verified,
-            "bytes_fetched": bytes_fetched, "http_requests": http_requests,
-            **local_stats,
-            "whole_layer_hardlinks": actual_wl_hardlinks,
-            "whole_layer_copies": actual_wl_copies,
-            **fin_res,
-        }
-        if "budget_scope" in recipe:
-            out["budget_scope"] = recipe["budget_scope"]
-        if sel_comps:
-            out["selected_components"] = sel_comps
-        if warnings:
-            out["warnings"] = warnings
-        return out
-
-    if eff_carrier_dir is not None:
-        _copy_dense_carrier_aux_shards(
-            eff_carrier_dir, odir,
-            expected_filenames=expected_filenames,
-            expected_paths=expected_paths,
-            expected_shas=expected_shas,
-        )
-
-    write_json_atomic(odir / "utq_recipe.json", recipe)
-    if finalize:
-        assert eff_base_msha is not None
-        _check_pre_finalize_shards(odir, expected_filenames, expected_paths)
-        base_rev = str(recipe.get("base_revision") or f"utq-compat:{compat_fp[:16]}")
-        extra_cfg: dict[str, Any] = {
-            "base_model": str(recipe.get("base_model") or ""),
-            "compat_fingerprint": compat_fp,
-            "recipe_sha256": recipe_sha,
-            "base_manifest_sha256": eff_base_msha,
-        }
-        finalize_utq_dir(
-            odir,
-            model_dir=eff_base_dir,
-            base_revision=base_rev,
-            expected_layers=exp_lids,
-            extra_config=extra_cfg,
-        )
-        _verify_finalized_mix_shas(odir, expected_shas)
+        if own_tui:
+            active_tui.close(ok=ok_exit)
 
     out = {
         "ok": True, "out_dir": str(odir), "packaging_mode": "overlay",

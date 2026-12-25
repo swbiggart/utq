@@ -42,7 +42,7 @@
 
   <line x1="36" y1="240" x2="334" y2="240" stroke="#e2e8f0" stroke-width="1"/>
   <text x="38" y="263" class="mono" font-size="12.5" font-weight="700" fill="#0f172a">utq_config.json</text>
-  <text x="38" y="285" class="sans" font-size="12.5" fill="#475569">codebook_id (0–2) · bpw_x2 (3–12)</text>
+  <text x="38" y="285" class="sans" font-size="12.5" fill="#475569">codebook_id (0–2) · bpw_x2 (2–12)</text>
   <text x="38" y="307" class="sans" font-size="12.5" fill="#475569">orig_shape · signs_alias · shard SHA-256</text>
 
   <text x="26" y="348" class="sans" font-size="12.5" fill="#475569">Readable by stock safetensors 0.8.0</text>
@@ -90,7 +90,7 @@
   <!-- Reader 1 -->
   <rect x="654" y="89" width="302" height="52" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
   <text x="668" y="111" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">CPU conformance suite</text>
-  <text x="668" y="131" class="sans" font-size="12.5" fill="#475569">36/36 vectors · C++17 &amp; Python</text>
+  <text x="668" y="131" class="sans" font-size="12.5" fill="#475569">39/39 vectors · C++17 &amp; Python</text>
 
   <!-- Reader 2 -->
   <rect x="654" y="151" width="302" height="52" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
@@ -111,5 +111,5 @@
 
   <!-- Subtle bottom rule & note -->
   <line x1="24" y1="361" x2="956" y2="361" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="26" y="378" class="sans" font-size="12.5" fill="#475569">1.5–6.0 bpw (0.5-bit steps) · three frozen int8 codebooks (gauss128_i8, gauss512_i8, gauss1024_i8) · Apache-2.0</text>
+  <text x="26" y="378" class="sans" font-size="12.5" fill="#475569">1.0–6.0 bpw (0.5-bit steps) · three frozen int8 codebooks (gauss128_i8, gauss512_i8, gauss1024_i8) · Apache-2.0</text>
 </svg>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import importlib.util
 import json
 import pathlib
 import sys
@@ -330,6 +331,7 @@ class TestMlxVlmRoutingAndAdapters(unittest.TestCase):
             # PLE shard MUST NOT have been eagerly passed to mx.eval()!
             self.assertFalse(any(getattr(a, "tag", "").endswith("shard_0.weight") for a in evaluated))
 
+    @unittest.skipUnless(importlib.util.find_spec("numpy") is not None, "numpy not installed")
     def test_deepseek_v41_overlay_mlx_vlm_zero_ram_engram_offload(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td) / "ds_base"

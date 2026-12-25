@@ -137,13 +137,16 @@ class TestEncoderCommonAndProvenance(unittest.TestCase):
         )
         closure = _compute_encode_import_closure(UTQ_PY_PKG, roots)
         self.assertGreater(len(closure), 15)
+        ui_only = {"_core/encode_tui.py", "_core/term.py", "allocate/vram_budget.py"}
 
         for backend in ("cuda", "metal"):
             hashed = {
                 p.relative_to(UTQ_PY_PKG).as_posix()
                 for p in enc_common.collect_encoder_provenance_files(UTQ_PY_PKG, backend=backend)
             }
-            missing = sorted(closure - hashed)
+            for ui_mod in ui_only:
+                self.assertNotIn(ui_mod, hashed, f"{backend} encoder provenance tag must exclude UI-only {ui_mod}")
+            missing = sorted((closure - ui_only) - hashed)
             self.assertEqual(
                 missing,
                 [],

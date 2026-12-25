@@ -7,6 +7,7 @@ from typing import Sequence
 GIB = 1024 ** 3
 
 BPW_STR_TO_RX2: dict[str, int] = {
+    "1": 2, "1.0": 2, "1.00": 2,
     "1.5": 3, "1.50": 3,
     "2": 4, "2.0": 4, "2.00": 4,
     "2.5": 5, "2.50": 5,
@@ -26,7 +27,7 @@ def pad_up(x: int, align: int) -> int:
 
 
 def bpw_to_bpw_x2(val: str | float) -> int:
-    """Convert an exact half-bit bpw (`1.5..6.0`) into integer `bpw_x2` (`3..12`)."""
+    """Convert an exact half-bit bpw (`1.0..6.0`) into integer `bpw_x2` (`2..12`)."""
     if isinstance(val, str):
         s = val.strip()
         if s in BPW_STR_TO_RX2:
@@ -34,12 +35,12 @@ def bpw_to_bpw_x2(val: str | float) -> int:
         try:
             f = float(s)
         except ValueError as exc:
-            raise ValueError(f"Invalid bpw {val!r}; expected half-bit rate in 1.5..6.0") from exc
+            raise ValueError(f"Invalid bpw {val!r}; expected half-bit rate in 1.0..6.0") from exc
     else:
         f = float(val)
     rx2 = int(round(f * 2.0))
-    if abs(f * 2.0 - rx2) > 1e-6 or rx2 < 3 or rx2 > 12:
-        raise ValueError(f"Invalid bpw {val!r}; expected exact half-bit rate in 1.5..6.0")
+    if abs(f * 2.0 - rx2) > 1e-6 or rx2 < 2 or rx2 > 12:
+        raise ValueError(f"Invalid bpw {val!r}; expected exact half-bit rate in 1.0..6.0")
     return rx2
 
 

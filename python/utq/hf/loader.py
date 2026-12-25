@@ -11,7 +11,12 @@ from typing import Any
 from .._core.cuda_binders import bind_tied_lm_head, require_cuda_compute_capability, swap_hf_moe_modules
 from .._core.cuda_ops import UtqCudaRuntime
 from .._core.env import env_bool
-from .._core.model_specs import detect_moe_activation, is_replaced_by_utq, is_visual_key
+from .._core.model_specs import (
+    config_has_ple_layers,
+    detect_moe_activation,
+    is_replaced_by_utq,
+    is_visual_key,
+)
 from .._core.overlay import POLICY_HF, open_overlay_base, reject_untrusted_config_keys
 from .._core.paths import assert_contained_file, require_safe_rel_path
 from ..pack import (
@@ -38,6 +43,34 @@ from .skeleton import (
     _set_param_or_buffer,
     _set_submodule,
 )
+
+
+def _hf_config_has_ple_layers(hf_cfg: Any, cfg_dir: pathlib.Path | None) -> bool:
+    """Return True when `config.json` or an HF `PretrainedConfig` declares PLE N-gram layers."""
+    if cfg_dir is not None:
+        cfg_p = cfg_dir / "config.json"
+        if cfg_p.is_file():
+            try:
+                if config_has_ple_layers(json.loads(cfg_p.read_text(encoding="utf-8"))):
+                    return True
+            except Exception:
+                pass
+    if hf_cfg is not None:
+        if hasattr(hf_cfg, "to_dict"):
+            try:
+                if config_has_ple_layers(hf_cfg.to_dict()):
+                    return True
+            except Exception:
+                pass
+        for sub in (hf_cfg, getattr(hf_cfg, "text_config", None)):
+            if sub is None:
+                continue
+            ple_ids = getattr(sub, "ple_layer_ids", None)
+            if isinstance(ple_ids, (list, tuple)) and len(ple_ids) > 0:
+                return True
+            if getattr(sub, "ple_storage", None):
+                return True
+    return False
 
 
 def _load_passthrough_weights(
@@ -319,7 +352,6 @@ def load(
         )
 
     out_dtype = dtype if dtype is not None else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
-    eff_mat_emb = bool(materialize_embedding)
 
     cfg_dir = mdir if (mdir / "config.json").is_file() or overlay_base_dir is None else overlay_base_dir
     tok_dir = (
@@ -328,6 +360,7 @@ def load(
         else overlay_base_dir
     )
     hf_cfg = _load_hf_config(cfg_dir, trust_remote_code=trust_remote_code)
+    eff_mat_emb = bool(materialize_embedding) or _hf_config_has_ple_layers(hf_cfg, cfg_dir)
     idx_p = assert_contained_file(mdir, "model.safetensors.index.json", "utq.hf.load")
     if idx_p is None:
         raise FileNotFoundError(f"Missing model.safetensors.index.json in {mdir}")

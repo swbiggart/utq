@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from .._cli_util import add_debug_flag
+from .._cli_util import add_debug_flag, add_vram_budget_flags
 from .cmd_inspect import (
     _cmd_build_encoder,
     _cmd_finalize,
@@ -60,7 +60,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         type=float,
         default=None,
         metavar="BPW",
-        help="Target average quantized bits per weight in bpw (1.5-6.0)",
+        help="Target average quantized bits per weight in bpw (1.0-6.0)",
     )
     budget_grp.add_argument(
         "--targets",
@@ -68,6 +68,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         metavar="LIST",
         help="Comma-separated multi-target budgets for shard-pool planning (e.g. 16,24,32)",
     )
+    add_vram_budget_flags(s_pl, device_memory_group=budget_grp)
     s_pl.add_argument(
         "--targets-mode",
         choices=["gib", "bpw"],
@@ -105,14 +106,14 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         type=float,
         default=None,
         metavar="BPW",
-        help="Minimum half-bit bits per weight in 1.5-6.0 bpw (default: 2.0 for local models; unconstrained for --index)",
+        help="Minimum half-bit bits per weight in 1.0-6.0 bpw (default: 2.0 for local models; unconstrained for --index)",
     )
     s_pl.add_argument(
         "--max-bpw",
         type=float,
         default=None,
         metavar="BPW",
-        help="Maximum half-bit bits per weight in 1.5-6.0 bpw (default: 6.0 for local models; unconstrained for --index)",
+        help="Maximum half-bit bits per weight in 1.0-6.0 bpw (default: 6.0 for local models; unconstrained for --index)",
     )
     s_pl.add_argument(
         "-o",
@@ -177,14 +178,14 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         dest="embed_bpw",
         default=None,
         metavar="BPW",
-        help="Account for quantized embed_tokens at BPW bpw (1.5-6.0) when budgeting --target-gib",
+        help="Account for quantized embed_tokens at BPW bpw (1.0-6.0) when budgeting --target-gib",
     )
     pl_adv.add_argument(
         "--lm-head-bpw",
         dest="lm_head_bpw",
         default=None,
         metavar="BPW",
-        help="Account for quantized lm_head at BPW bpw (1.5-6.0) when budgeting --target-gib (reinvests saved bytes)",
+        help="Account for quantized lm_head at BPW bpw (1.0-6.0) when budgeting --target-gib (reinvests saved bytes)",
     )
     pl_adv.add_argument(
         "--pin",

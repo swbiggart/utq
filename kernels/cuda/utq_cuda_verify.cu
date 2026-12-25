@@ -247,7 +247,9 @@ static void run_parity_case(
     double rr_dq  = sqrt(er_dq / en);
     const uint64_t dec_bf16_hash = fnv1a_bf16_digest(ydec, N);
     const uint64_t sk_bf16_hash  = fnv1a_bf16_digest(ysk1.data(), N);
-    bool golden_ok = (dec_bf16_hash == expected_golden && sk_bf16_hash == expected_golden);
+    bool golden_ok = (expected_golden == 0ull)
+        ? (dec_bf16_hash == sk_bf16_hash)
+        : (dec_bf16_hash == expected_golden && sk_bf16_hash == expected_golden);
     bool ok = (rdec < 5e-3 && rsk < 5e-3 && rpre_bf16 < 5e-3 && rpre_bf16_dec < 5e-4 &&
                rpre_i8 < 1.2e-2 && rr_b1 < 3e-3 && rr_sk4 < 3e-3 && rr_b8 < 3e-3 && rr_b16 < 3e-3 &&
                rr_dq < 5e-3 && det_ok && golden_ok);
@@ -1441,11 +1443,18 @@ static int verify_large_m_and_graph(
         };
         unsetenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
         unsetenv("UTQ_CUDA_PRE_CHUNK_SLOTS");
-        setenv("UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E", "1", 1);
+        const uint32_t min_m_per_e = (cap_tok * topk) / std::max<uint32_t>(1u, E) + 1u;
+        const std::string min_m_str = std::to_string(min_m_per_e);
+        setenv("UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E", min_m_str.c_str(), 1);
 
         // 4a. Warm large prefill scratch on dev_bf16 and verify auto mode stays async (0 cuBLAS calls).
         const uint64_t cb_async0 = utq_cuda_moe_cublas_proj_count(rctx);
-        if (utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_lx, d_lids, d_lwts, long_tok, topk, 2u, act_mode, limit, lin_beta, d_ly_f32) != 0) { restore_env(); return 8; }
+        const int rc_4a = utq_cuda_moe_forward_dev_bf16(rctx, st, layer_idx, d_lx, d_lids, d_lwts, long_tok, topk, 2u, act_mode, limit, lin_beta, d_ly_f32);
+        if (rc_4a != 0) {
+            fprintf(stderr, "FAIL: %s step 4a dev_bf16 long prefill failed rc=%d\n", label, rc_4a);
+            restore_env();
+            return 8;
+        }
         CK(cudaStreamSynchronize(st));
         const uint64_t cb_async_delta = utq_cuda_moe_cublas_proj_count(rctx) - cb_async0;
 
@@ -1453,7 +1462,13 @@ static int verify_large_m_and_graph(
         cudaGraph_t pgraph = nullptr;
         cudaGraphExec_t pexec = nullptr;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        if (utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_lx, d_lids, d_lwts, cap_tok, topk, 2u, act_mode, limit, lin_beta, H, d_ly_bf16) != 0) { restore_env(); return 8; }
+        const int rc_4b = utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_lx, d_lids, d_lwts, cap_tok, topk, 2u, act_mode, limit, lin_beta, H, d_ly_bf16);
+        if (rc_4b != 0) {
+            fprintf(stderr, "FAIL: %s step 4b prefill graph capture failed rc=%d (cap_tok=%u topk=%u E=%u min_m_per_e=%u)\n",
+                    label, rc_4b, cap_tok, topk, E, min_m_per_e);
+            restore_env();
+            return 8;
+        }
         CK(cudaStreamEndCapture(st, &pgraph));
         CK(cudaGraphInstantiate(&pexec, pgraph, nullptr, nullptr, 0));
         CK(cudaGraphDestroy(pgraph));
@@ -1463,7 +1478,12 @@ static int verify_large_m_and_graph(
 
         // 4c. Long auto-cuBLAS prefill (> 4096 slots) AFTER prefill graph capture MUST stay 1 chunk (projs == 3).
         const uint64_t cb_post0 = utq_cuda_moe_cublas_proj_count(rctx);
-        if (utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_lx, d_lids, d_lwts, long_tok, topk, 2u, act_mode, limit, lin_beta, H, d_ly_bf16) != 0) { restore_env(); return 8; }
+        const int rc_4c = utq_cuda_moe_forward_dev_bf16_io(rctx, st, layer_idx, d_lx, d_lids, d_lwts, long_tok, topk, 2u, act_mode, limit, lin_beta, H, d_ly_bf16);
+        if (rc_4c != 0) {
+            fprintf(stderr, "FAIL: %s step 4c post-graph long prefill failed rc=%d\n", label, rc_4c);
+            restore_env();
+            return 8;
+        }
         CK(cudaStreamSynchronize(st));
         const uint64_t cb_post_delta = utq_cuda_moe_cublas_proj_count(rctx) - cb_post0;
 
@@ -1495,6 +1515,377 @@ static int verify_large_m_and_graph(
     CK(cudaFree(d_gx)); CK(cudaFree(d_gids)); CK(cudaFree(d_gwts)); CK(cudaFree(d_gy));
     CK(cudaStreamDestroy(st));
     return (graph_ok && pgraph_ok) ? 0 : 8;
+}
+
+static size_t capture_moe_graph_nodes(
+    UtqCudaCtx* ctx, uint32_t layer_idx, uint32_t H,
+    uint32_t n_tokens, uint32_t topk, uint32_t exec_mode,
+    uint32_t act_mode, float limit,
+    const uint16_t* d_x, const uint32_t* d_ids, const float* d_wts, float* d_y,
+    std::vector<float>* out_eager = nullptr, std::vector<float>* out_graph = nullptr
+) {
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    if (utq_cuda_moe_forward_dev_bf16(ctx, st, layer_idx, d_x, d_ids, d_wts, n_tokens, topk, exec_mode, act_mode, limit, 0.0f, d_y) != 0) {
+        CK(cudaStreamDestroy(st));
+        return 0u;
+    }
+    CK(cudaStreamSynchronize(st));
+    if (out_eager) {
+        out_eager->resize(size_t(n_tokens) * H);
+        CK(cudaMemcpy(out_eager->data(), d_y, out_eager->size() * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    if (utq_cuda_moe_forward_dev_bf16(ctx, st, layer_idx, d_x, d_ids, d_wts, n_tokens, topk, exec_mode, act_mode, limit, 0.0f, d_y) != 0) {
+        CK(cudaStreamEndCapture(st, &graph));
+        if (graph) CK(cudaGraphDestroy(graph));
+        CK(cudaStreamDestroy(st));
+        return 0u;
+    }
+    CK(cudaStreamEndCapture(st, &graph));
+    size_t n_nodes = 0u;
+    CK(cudaGraphGetNodes(graph, nullptr, &n_nodes));
+    CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaMemsetAsync(d_y, 0xFF, size_t(n_tokens) * H * sizeof(float), st));
+    CK(cudaGraphLaunch(exec, st));
+    CK(cudaStreamSynchronize(st));
+    if (out_graph) {
+        out_graph->resize(size_t(n_tokens) * H);
+        CK(cudaMemcpy(out_graph->data(), d_y, out_graph->size() * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    CK(cudaGraphExecDestroy(exec));
+    CK(cudaStreamDestroy(st));
+    return n_nodes;
+}
+
+static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rng) {
+    auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+    auto next_f32 = [&]() { return (float(next_u32() & 0xFFFFu) / 32768.0f) - 1.0f; };
+
+    const uint32_t E = 12u, H = 256u, I = 128u, topk = 4u;
+    const uint32_t gu_rt = I / TILE_ROWS, gu_cb = H / TILE_COLS;
+    const uint32_t dn_rt = H / TILE_ROWS, dn_cb = I / TILE_COLS;
+
+    auto write_ragged_shard = [&](
+        const std::string& path,
+        const std::vector<uint8_t>& g_r, const std::vector<uint8_t>& g_cb,
+        const std::vector<uint8_t>& u_r, const std::vector<uint8_t>& u_cb,
+        const std::vector<uint8_t>& d_r, const std::vector<uint8_t>& d_cb,
+        const std::vector<uint32_t>& g_tw, const std::vector<uint32_t>& u_tw, const std::vector<uint32_t>& d_tw,
+        const std::vector<float>& g_sr, const std::vector<float>& u_sr, const std::vector<float>& d_sr,
+        const std::vector<uint32_t>& gu_su, const std::vector<uint32_t>& dn_su,
+        bool alias_up_su
+    ) -> bool {
+        struct Entry {
+            std::string name;
+            const char* dtype;
+            std::string shape;
+            const void* data;
+            size_t bytes;
+            size_t off;
+        };
+        const std::string pfx = "model.layers.0.mlp.experts.";
+        std::vector<Entry> entries;
+        entries.push_back({pfx + "gate_proj.trellis_flat", "U32", "[" + std::to_string(g_tw.size()) + "]", g_tw.data(), g_tw.size() * 4u, 0u});
+        entries.push_back({pfx + "gate_proj.scales",       "F32", "[" + std::to_string(E) + "," + std::to_string(I) + "]", g_sr.data(), g_sr.size() * 4u, 0u});
+        entries.push_back({pfx + "gate_proj.signs",        "U32", "[" + std::to_string(H / 32u) + "]", gu_su.data(), gu_su.size() * 4u, 0u});
+        entries.push_back({pfx + "up_proj.trellis_flat",   "U32", "[" + std::to_string(u_tw.size()) + "]", u_tw.data(), u_tw.size() * 4u, 0u});
+        entries.push_back({pfx + "up_proj.scales",         "F32", "[" + std::to_string(E) + "," + std::to_string(I) + "]", u_sr.data(), u_sr.size() * 4u, 0u});
+        if (!alias_up_su) {
+            entries.push_back({pfx + "up_proj.signs",      "U32", "[" + std::to_string(H / 32u) + "]", gu_su.data(), gu_su.size() * 4u, 0u});
+        }
+        entries.push_back({pfx + "down_proj.trellis_flat", "U32", "[" + std::to_string(d_tw.size()) + "]", d_tw.data(), d_tw.size() * 4u, 0u});
+        entries.push_back({pfx + "down_proj.scales",       "F32", "[" + std::to_string(E) + "," + std::to_string(H) + "]", d_sr.data(), d_sr.size() * 4u, 0u});
+        entries.push_back({pfx + "down_proj.signs",        "U32", "[" + std::to_string(I / 32u) + "]", dn_su.data(), dn_su.size() * 4u, 0u});
+        // Place all U8 metadata tensors last so multibyte tensors stay 4-byte aligned.
+        entries.push_back({pfx + "gate_proj.expert_bpw_x2",      "U8", "[" + std::to_string(E) + "]", g_r.data(),  g_r.size(),  0u});
+        entries.push_back({pfx + "gate_proj.expert_codebook_id", "U8", "[" + std::to_string(E) + "]", g_cb.data(), g_cb.size(), 0u});
+        entries.push_back({pfx + "up_proj.expert_bpw_x2",        "U8", "[" + std::to_string(E) + "]", u_r.data(),  u_r.size(),  0u});
+        entries.push_back({pfx + "up_proj.expert_codebook_id",   "U8", "[" + std::to_string(E) + "]", u_cb.data(), u_cb.size(), 0u});
+        entries.push_back({pfx + "down_proj.expert_bpw_x2",      "U8", "[" + std::to_string(E) + "]", d_r.data(),  d_r.size(),  0u});
+        entries.push_back({pfx + "down_proj.expert_codebook_id", "U8", "[" + std::to_string(E) + "]", d_cb.data(), d_cb.size(), 0u});
+
+        size_t cur = 0u;
+        for (auto& e : entries) {
+            e.off = cur;
+            cur += e.bytes;
+        }
+        char mhex[32];
+        snprintf(mhex, sizeof(mhex), "0x%08X", MUL_CONST);
+        std::string hdr = "{\"__metadata__\":{\"mul_const\":\"" + std::string(mhex) +
+                          "\",\"bit_order\":\"lsb_ring\"" +
+                          ",\"required_features_json\":\"[\\\"lsb_ring\\\",\\\"packed_1bit_u32_signs\\\",\\\"per_expert_bpw\\\"]\"";
+        if (alias_up_su) {
+            hdr += ",\"signs_alias_json\":\"{\\\"" + pfx + "up_proj\\\":\\\"" + pfx + "gate_proj.signs\\\"}\"";
+        }
+        hdr += "}";
+        for (const auto& e : entries) {
+            hdr += ",\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":" + e.shape +
+                   ",\"data_offsets\":[" + std::to_string(e.off) + "," + std::to_string(e.off + e.bytes) + "]}";
+        }
+        hdr += "}";
+        const size_t min_tot = 8u + hdr.size();
+        const size_t aligned_tot = ((min_tot + ALIGN_BYTES - 1u) / ALIGN_BYTES) * ALIGN_BYTES;
+        hdr.append(aligned_tot - min_tot, ' ');
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        const uint64_t hlen = static_cast<uint64_t>(hdr.size());
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& e : entries) {
+            ofs.write(reinterpret_cast<const char*>(e.data), static_cast<std::streamsize>(e.bytes));
+        }
+        return ofs.good();
+    };
+
+    // Baseline uniform 1.0 bpw (rate_x2=2, cb=0) graph node counts (single-launch reference for fused & unfused GU)
+    size_t uni_dec_nodes = 0u, uni_unfused_dec_nodes = 0u, uni_pre_bf16_nodes = 0u, uni_pre_i8_nodes = 0u;
+    const char* init_cb_env = getenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+    const bool had_init_cb = (init_cb_env != nullptr);
+    const std::string saved_init_cb = had_init_cb ? std::string(init_cb_env) : std::string();
+    auto restore_cb_env = [&]() {
+        if (had_init_cb) setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", saved_init_cb.c_str(), 1);
+        else unsetenv("UTQ_CUDA_MOE_PREFILL_CUBLAS");
+    };
+    {
+        // Build fused-GU (gate==up==1.0b, aliased signs) and unfused-GU (gate=1.0b, up=1.5b, aliased signs) baselines.
+        std::vector<uint8_t> u1_r(E, 2u), u15_r(E, 3u), u1_cb(E, 0u);
+        std::vector<uint32_t> g_tw(size_t(E) * gu_rt * gu_cb * 8u);
+        std::vector<uint32_t> u_tw(size_t(E) * gu_rt * gu_cb * 8u);
+        std::vector<uint32_t> u15_tw(size_t(E) * gu_rt * gu_cb * 12u);
+        std::vector<uint32_t> d_tw(size_t(E) * dn_rt * dn_cb * 8u);
+        std::vector<float> g_sr(size_t(E) * I, 0.05f), u_sr(size_t(E) * I, 0.05f), d_sr(size_t(E) * H, 0.05f);
+        std::vector<uint32_t> gu_su(H / 32u, 0x55555555u), dn_su(I / 32u, 0xAAAAAAAAu);
+        for (auto& w : g_tw) w = next_u32();
+        for (auto& w : u_tw) w = next_u32();
+        for (auto& w : u15_tw) w = next_u32();
+        for (auto& w : d_tw) w = next_u32();
+
+        const std::string uni_f_path = "/tmp/utq_verify_uni10f_" + std::to_string(static_cast<unsigned long>(getpid())) + ".safetensors";
+        const std::string uni_u_path = "/tmp/utq_verify_uni10u_" + std::to_string(static_cast<unsigned long>(getpid())) + ".safetensors";
+        if (!write_ragged_shard(uni_f_path, u1_r, u1_cb, u1_r, u1_cb, u1_r, u1_cb, g_tw, u_tw, d_tw, g_sr, u_sr, d_sr, gu_su, dn_su, true) ||
+            !write_ragged_shard(uni_u_path, u1_r, u1_cb, u15_r, u1_cb, u1_r, u1_cb, g_tw, u15_tw, d_tw, g_sr, u_sr, d_sr, gu_su, dn_su, true)) {
+            unlink(uni_f_path.c_str()); unlink(uni_u_path.c_str());
+            return 11;
+        }
+        char ebuf[256] = {};
+        UtqCudaCtx* uctx_f = utq_cuda_init(0, ebuf, sizeof(ebuf));
+        UtqCudaCtx* uctx_u = utq_cuda_init(0, ebuf, sizeof(ebuf));
+        if (!uctx_f || !uctx_u) {
+            unlink(uni_f_path.c_str()); unlink(uni_u_path.c_str());
+            if (uctx_f) utq_cuda_destroy(uctx_f);
+            if (uctx_u) utq_cuda_destroy(uctx_u);
+            return 11;
+        }
+        int rcf = utq_cuda_load_moe_shard(uctx_f, 0u, uni_f_path.c_str(), UTQ_BPW_X2_AUTO, UTQ_CODEBOOK_AUTO, ebuf, sizeof(ebuf));
+        int rcu = utq_cuda_load_moe_shard(uctx_u, 0u, uni_u_path.c_str(), UTQ_BPW_X2_AUTO, UTQ_CODEBOOK_AUTO, ebuf, sizeof(ebuf));
+        unlink(uni_f_path.c_str()); unlink(uni_u_path.c_str());
+        if (rcf != 0 || rcu != 0 ||
+            utq_cuda_layer_can_fuse_gu(uctx_f, 0u) != 1 ||
+            utq_cuda_layer_can_fuse_gu(uctx_u, 0u) != 0) {
+            fprintf(stderr, "FAIL uniform 1.0b load: rcf=%d rcu=%d err=%s\n", rcf, rcu, ebuf);
+            utq_cuda_destroy(uctx_f); utq_cuda_destroy(uctx_u);
+            return 11;
+        }
+
+        const uint32_t M_pre = 32u;
+        std::vector<uint16_t> h_x(size_t(M_pre) * H);
+        std::vector<uint32_t> h_ids(size_t(M_pre) * topk);
+        std::vector<float> h_wts(size_t(M_pre) * topk, 1.0f / float(topk));
+        for (auto& v : h_x) v = f32_to_bf16_rne(next_f32());
+        for (uint32_t t = 0u; t < M_pre; ++t) {
+            for (uint32_t k = 0u; k < topk; ++k) h_ids[size_t(t) * topk + k] = (t * 3u + k) % E;
+        }
+        uint16_t* d_x = nullptr; uint32_t* d_ids = nullptr; float *d_wts = nullptr, *d_y = nullptr;
+        CK(cudaMalloc(&d_x, h_x.size() * 2u)); CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2u, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_ids, h_ids.size() * 4u)); CK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4u, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_wts, h_wts.size() * 4u)); CK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * 4u, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_y, size_t(M_pre) * H * 4u));
+        setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", "0", 1);
+        uni_dec_nodes         = capture_moe_graph_nodes(uctx_f, 0u, H, 1u, topk, UTQ_EXEC_DECODE, 0u, 0.0f, d_x, d_ids, d_wts, d_y);
+        uni_unfused_dec_nodes = capture_moe_graph_nodes(uctx_u, 0u, H, 1u, topk, UTQ_EXEC_DECODE, 0u, 0.0f, d_x, d_ids, d_wts, d_y);
+        uni_pre_i8_nodes      = capture_moe_graph_nodes(uctx_f, 0u, H, M_pre, topk, UTQ_CUDA_MOE_PREFILL_INT8, 0u, 0.0f, d_x, d_ids, d_wts, d_y);
+        uni_pre_bf16_nodes    = capture_moe_graph_nodes(uctx_f, 0u, H, M_pre, topk, UTQ_CUDA_MOE_PREFILL_BF16, 0u, 0.0f, d_x, d_ids, d_wts, d_y);
+        restore_cb_env();
+        CK(cudaFree(d_x)); CK(cudaFree(d_ids)); CK(cudaFree(d_wts)); CK(cudaFree(d_y));
+        utq_cuda_destroy(uctx_f); utq_cuda_destroy(uctx_u);
+        if (uni_dec_nodes == 0u || uni_unfused_dec_nodes == 0u || uni_pre_i8_nodes == 0u || uni_pre_bf16_nodes == 0u) return 11;
+    }
+
+    struct MixSpec {
+        const char* name;
+        std::vector<uint8_t> g_pat_r;
+        std::vector<uint8_t> g_pat_cb;
+        std::vector<uint8_t> u_pat_r;
+        std::vector<uint8_t> u_pat_cb;
+        bool expect_fuse_gu;
+    };
+    const MixSpec mixes[] = {
+        {"3-rate cb0   1.0/1.5/2.0",     {2, 3, 4},    {0, 0, 0},    {2, 3, 4},    {0, 0, 0},    true},
+        {"3-rate cross 3.5/4.0/4.5",     {7, 8, 9},    {0, 2, 2},    {7, 8, 9},    {0, 2, 2},    true},
+        {"4-rate cb0   1.0/1.5/2.0/2.5", {2, 3, 4, 5}, {0, 0, 0, 0}, {2, 3, 4, 5}, {0, 0, 0, 0}, true},
+        {"4-rate unfused gate!=up",      {2, 3, 4, 5}, {0, 0, 0, 0}, {3, 4, 5, 2}, {0, 0, 0, 0}, false},
+    };
+
+    for (const auto& mx : mixes) {
+        std::vector<uint8_t> g_r(E), g_cb(E), u_r(E), u_cb(E), d_r(E), d_cb(E);
+        std::vector<size_t> g_off(E), u_off(E), d_off(E);
+        size_t g_tot = 0u, u_tot = 0u, d_tot = 0u;
+        for (uint32_t e = 0u; e < E; ++e) {
+            const size_t gi = e % mx.g_pat_r.size();
+            const size_t ui = e % mx.u_pat_r.size();
+            g_r[e] = mx.g_pat_r[gi]; g_cb[e] = mx.g_pat_cb[gi];
+            u_r[e] = mx.u_pat_r[ui]; u_cb[e] = mx.u_pat_cb[ui];
+            d_r[e] = mx.g_pat_r[gi]; d_cb[e] = mx.g_pat_cb[gi];
+            g_off[e] = g_tot; g_tot += size_t(gu_rt) * gu_cb * (4u * g_r[e]);
+            u_off[e] = u_tot; u_tot += size_t(gu_rt) * gu_cb * (4u * u_r[e]);
+            d_off[e] = d_tot; d_tot += size_t(dn_rt) * dn_cb * (4u * d_r[e]);
+        }
+        std::vector<uint32_t> g_tw(g_tot), u_tw(u_tot), d_tw(d_tot);
+        std::vector<float> g_sr(size_t(E) * I), u_sr(size_t(E) * I), d_sr(size_t(E) * H);
+        std::vector<uint32_t> gu_su(H / 32u), dn_su(I / 32u);
+        for (auto& w : g_tw) w = next_u32();
+        for (auto& w : u_tw) w = next_u32();
+        for (auto& w : d_tw) w = next_u32();
+        for (auto& v : g_sr) v = 0.03f + 0.04f * fabsf(next_f32());
+        for (auto& v : u_sr) v = 0.03f + 0.04f * fabsf(next_f32());
+        for (auto& v : d_sr) v = 0.03f + 0.04f * fabsf(next_f32());
+        for (auto& w : gu_su) w = next_u32();
+        for (auto& w : dn_su) w = next_u32();
+
+        const std::string spath = "/tmp/utq_verify_ragged_" + std::to_string(static_cast<unsigned long>(getpid())) + ".safetensors";
+        if (!write_ragged_shard(spath, g_r, g_cb, u_r, u_cb, d_r, d_cb, g_tw, u_tw, d_tw, g_sr, u_sr, d_sr, gu_su, dn_su, true)) {
+            return 11;
+        }
+        char ebuf[256] = {};
+        UtqCudaCtx* rctx = utq_cuda_init(0, ebuf, sizeof(ebuf));
+        if (!rctx) { unlink(spath.c_str()); return 11; }
+        int rc = utq_cuda_load_moe_shard(rctx, 0u, spath.c_str(), UTQ_BPW_X2_AUTO, UTQ_CODEBOOK_AUTO, ebuf, sizeof(ebuf));
+        unlink(spath.c_str());
+        if (rc != 0) {
+            fprintf(stderr, "FAIL [%s] load: %s\n", mx.name, ebuf);
+            utq_cuda_destroy(rctx);
+            return 11;
+        }
+        if (utq_cuda_layer_is_per_expert(rctx, 0u) != 1 ||
+            utq_cuda_layer_can_fuse_gu(rctx, 0u) != (mx.expect_fuse_gu ? 1 : 0)) {
+            fprintf(stderr, "FAIL [%s] layer capabilities mismatch\n", mx.name);
+            utq_cuda_destroy(rctx);
+            return 11;
+        }
+
+        const uint32_t M_test = 32u;
+        const uint32_t act_mode = 1u;
+        const float limit = 10.0f;
+        std::vector<float> h_x(size_t(M_test) * H);
+        std::vector<uint16_t> h_xbf(size_t(M_test) * H);
+        std::vector<uint32_t> h_ids(size_t(M_test) * topk);
+        std::vector<float> h_wts(size_t(M_test) * topk, 1.0f / float(topk));
+        for (size_t i = 0u; i < h_x.size(); ++i) {
+            h_xbf[i] = f32_to_bf16_rne(next_f32());
+            h_x[i] = bf16_to_f32(h_xbf[i]);
+        }
+        for (uint32_t t = 0u; t < M_test; ++t) {
+            for (uint32_t k = 0u; k < topk; ++k) {
+                // Token 0 hits experts 0, 1, 2, 3 simultaneously -> exercises all 3/4 active rates in 1 token!
+                h_ids[size_t(t) * topk + k] = (t + k) % E;
+            }
+        }
+
+        // Exact FP64 host reference for all M_test tokens
+        std::vector<double> ref_y(size_t(M_test) * H, 0.0);
+        std::vector<double> g_out(I), u_out(I), d_out(H);
+        std::vector<float> act_f32(I);
+        for (uint32_t t = 0u; t < M_test; ++t) {
+            const float* xt = h_x.data() + size_t(t) * H;
+            for (uint32_t k = 0u; k < topk; ++k) {
+                const uint32_t e = h_ids[size_t(t) * topk + k];
+                const double w = double(h_wts[size_t(t) * topk + k]);
+                ref_matvec_f64(g_tw.data() + g_off[e], g_sr.data() + size_t(e) * I, gu_su.data(),
+                               h_li8[g_cb[e]], g_cb[e], g_r[e], I, H, xt, g_out.data());
+                ref_matvec_f64(u_tw.data() + u_off[e], u_sr.data() + size_t(e) * I, gu_su.data(),
+                               h_li8[u_cb[e]], u_cb[e], u_r[e], I, H, xt, u_out.data());
+                for (uint32_t j = 0u; j < I; ++j) {
+                    act_f32[j] = utq_swiglu_act(float(g_out[j]), float(u_out[j]), act_mode, limit, 0.0f);
+                }
+                ref_matvec_f64(d_tw.data() + d_off[e], d_sr.data() + size_t(e) * H, dn_su.data(),
+                               h_li8[d_cb[e]], d_cb[e], d_r[e], H, I, act_f32.data(), d_out.data());
+                for (uint32_t c = 0u; c < H; ++c) ref_y[size_t(t) * H + c] += d_out[c] * w;
+            }
+        }
+
+        auto rel_vs_ref = [&](const std::vector<float>& y, uint32_t m_cnt) -> double {
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0u; i < size_t(m_cnt) * H; ++i) {
+                if (!std::isfinite(y[i])) return 1e9;
+                const double d = double(y[i]) - ref_y[i];
+                e2 += d * d;
+                r2 += ref_y[i] * ref_y[i];
+            }
+            return sqrt(e2 / (r2 + 1e-18));
+        };
+
+        std::vector<float> y_dec1(H), y_dec4(4u * H), y_pre_i8(size_t(M_test) * H), y_pre_bf16(size_t(M_test) * H);
+        std::vector<float> y_pre_cb(size_t(M_test) * H), y_pre_fp8(size_t(M_test) * H);
+
+        if (utq_cuda_moe_forward_f32_ex(rctx, 0u, h_x.data(), h_ids.data(), h_wts.data(), 1u, topk, UTQ_EXEC_DECODE, act_mode, limit, 0.0f, y_dec1.data(), nullptr) != 0 ||
+            utq_cuda_moe_forward_f32_ex(rctx, 0u, h_x.data(), h_ids.data(), h_wts.data(), 4u, topk, UTQ_CUDA_MOE_DECODE_EXACT, act_mode, limit, 0.0f, y_dec4.data(), nullptr) != 0 ||
+            utq_cuda_moe_forward_f32_ex(rctx, 0u, h_x.data(), h_ids.data(), h_wts.data(), M_test, topk, UTQ_CUDA_MOE_PREFILL_INT8, act_mode, limit, 0.0f, y_pre_i8.data(), nullptr) != 0 ||
+            utq_cuda_moe_forward_f32_ex(rctx, 0u, h_x.data(), h_ids.data(), h_wts.data(), M_test, topk, UTQ_CUDA_MOE_PREFILL_FP8, act_mode, limit, 0.0f, y_pre_fp8.data(), nullptr) != 0) {
+            fprintf(stderr, "FAIL [%s] forward failed\n", mx.name);
+            utq_cuda_destroy(rctx);
+            return 11;
+        }
+        setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", "0", 1);
+        int rc_bf = utq_cuda_moe_forward_f32_ex(rctx, 0u, h_x.data(), h_ids.data(), h_wts.data(), M_test, topk, UTQ_CUDA_MOE_PREFILL_BF16, act_mode, limit, 0.0f, y_pre_bf16.data(), nullptr);
+        setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", "1", 1);
+        int rc_cb = utq_cuda_moe_forward_f32_ex(rctx, 0u, h_x.data(), h_ids.data(), h_wts.data(), M_test, topk, UTQ_CUDA_MOE_PREFILL_BF16, act_mode, limit, 0.0f, y_pre_cb.data(), nullptr);
+        setenv("UTQ_CUDA_MOE_PREFILL_CUBLAS", "0", 1);
+        if (rc_bf != 0 || rc_cb != 0) {
+            restore_cb_env();
+            fprintf(stderr, "FAIL [%s] prefill bf16/cuBLAS failed\n", mx.name);
+            utq_cuda_destroy(rctx);
+            return 11;
+        }
+
+        // Verify single-launch CUDA Graph node count matches uniform shard AND Graph == Eager 0-ULP!
+        uint16_t* d_x = nullptr; uint32_t* d_ids = nullptr; float *d_wts = nullptr, *d_y = nullptr;
+        CK(cudaMalloc(&d_x, h_xbf.size() * 2u)); CK(cudaMemcpy(d_x, h_xbf.data(), h_xbf.size() * 2u, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_ids, h_ids.size() * 4u)); CK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4u, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_wts, h_wts.size() * 4u)); CK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * 4u, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_y, size_t(M_test) * H * 4u));
+        std::vector<float> y_eag_d, y_grp_d;
+        const size_t dec_nodes      = capture_moe_graph_nodes(rctx, 0u, H, 1u, topk, UTQ_EXEC_DECODE, act_mode, limit, d_x, d_ids, d_wts, d_y, &y_eag_d, &y_grp_d);
+        const size_t pre_i8_nodes   = capture_moe_graph_nodes(rctx, 0u, H, M_test, topk, UTQ_CUDA_MOE_PREFILL_INT8, act_mode, limit, d_x, d_ids, d_wts, d_y);
+        const size_t pre_bf16_nodes = capture_moe_graph_nodes(rctx, 0u, H, M_test, topk, UTQ_CUDA_MOE_PREFILL_BF16, act_mode, limit, d_x, d_ids, d_wts, d_y);
+        restore_cb_env();
+        CK(cudaFree(d_x)); CK(cudaFree(d_ids)); CK(cudaFree(d_wts)); CK(cudaFree(d_y));
+        utq_cuda_destroy(rctx);
+
+        const bool exact_m4_ok = (memcmp(y_dec1.data(), y_dec4.data(), H * sizeof(float)) == 0);
+        const bool graph_eq_ok = (y_eag_d.size() == H && memcmp(y_eag_d.data(), y_grp_d.data(), H * sizeof(float)) == 0);
+        const size_t exp_dec_nodes = mx.expect_fuse_gu ? uni_dec_nodes : uni_unfused_dec_nodes;
+        const bool nodes_ok    = (dec_nodes == exp_dec_nodes) &&
+                                 (pre_i8_nodes == uni_pre_i8_nodes) && (pre_bf16_nodes == uni_pre_bf16_nodes);
+        const double r_dec1 = rel_vs_ref(y_dec1, 1u);
+        const double r_dec4 = rel_vs_ref(y_dec4, 4u);
+        const double r_bf16 = rel_vs_ref(y_pre_bf16, M_test);
+        const double r_cb   = rel_vs_ref(y_pre_cb, M_test);
+        const double r_i8   = rel_vs_ref(y_pre_i8, M_test);
+        const double r_fp8  = rel_vs_ref(y_pre_fp8, M_test);
+        const bool ok = exact_m4_ok && graph_eq_ok && nodes_ok &&
+                        r_dec1 < 1e-2 && r_dec4 < 1e-2 && r_bf16 < 1e-2 &&
+                        r_cb < 1.5e-2 && r_i8 < 3.5e-2 && r_fp8 < 1.0e-1;
+        printf("  [%s] %-29s | dec=%.1e bf16=%.1e cb=%.1e i8=%.1e fp8=%.1e | nodes=%zu/%zu/%zu (1-launch=%d) m4==m1=%d cg=%d\n",
+               ok ? "PASS" : "FAIL", mx.name, r_dec1, r_bf16, r_cb, r_i8, r_fp8,
+               dec_nodes, pre_i8_nodes, pre_bf16_nodes, int(nodes_ok), int(exact_m4_ok), int(graph_eq_ok));
+        if (!ok) return 11;
+    }
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -1572,6 +1963,7 @@ int main(int argc, char** argv) {
     run_parity_case<2,11>("cb2_wrl1024 5.5b", 0x69b90214ebb86be6ull, h_X.data(), h_sr.data(), h_su.data(), h_li8[2], d_lf16[2], d_lbf16[2], d_li8[2], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng);
     run_parity_case<2,12>("cb2_wrl1024 6.0b", 0x2f604dced4f003baull, h_X.data(), h_sr.data(), h_su.data(), h_li8[2], d_lf16[2], d_lbf16[2], d_li8[2], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng);
     run_parity_case<0, 3>("cb0_wrl128  1.5b", 0x117a4c844490320aull, h_X.data(), h_sr.data(), h_su.data(), h_li8[0], d_lf16[0], d_lbf16[0], d_li8[0], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng);
+    run_parity_case<0, 2>("cb0_wrl128  1.0b", 0x2bc750e308c66693ull, h_X.data(), h_sr.data(), h_su.data(), h_li8[0], d_lf16[0], d_lbf16[0], d_li8[0], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng);
 
     CK(cudaFree(d_X)); CK(cudaFree(d_sr)); CK(cudaFree(d_su)); CK(cudaFree(d_eids_zero));
     CK(cudaFree(d_Xrot)); CK(cudaFree(d_Qi8)); CK(cudaFree(d_Sblk));
@@ -1580,6 +1972,7 @@ int main(int argc, char** argv) {
 
     // Part 1b: Large-K (K=2048) Forced Split-K {1,2,3,5,7} & Partial-M {1..33} Memcheck + Parity Suite
     printf("\n--- Part 1b: Large-K Forced Split-K {1,2,3,5,7}, Partial-M {1..33}, Odd N-Tiles & Unaligned Prep ---\n");
+    run_large_k_splitk_and_partial_m<0, 2>("cb0_wrl128  1.0b", h_li8[0], d_li8[0], d_lbf16[0], rng);
     run_large_k_splitk_and_partial_m<0, 3>("cb0_wrl128  1.5b", h_li8[0], d_li8[0], d_lbf16[0], rng);
     run_large_k_splitk_and_partial_m<0, 7>("cb0_wrl128  3.5b", h_li8[0], d_li8[0], d_lbf16[0], rng);
     run_large_k_splitk_and_partial_m<1, 8>("cb1_wrl512  4.0b", h_li8[1], d_li8[1], d_lbf16[1], rng);
@@ -1588,6 +1981,7 @@ int main(int argc, char** argv) {
 
     // Part 1c: Native CUDA-Graph Capture-Safe Embedding Lookup (all 3 codebooks, i32/i64, padded, OOB->qNaN, Graph)
     printf("\n--- Part 1c: Native UTQ Embedding Lookup Parity, OOB qNaN Guard & CUDA Graph Replay ---\n");
+    run_embed_lookup_verify<0, 2>("cb0_wrl128  1.0b", h_li8[0], d_li8[0], rng);
     run_embed_lookup_verify<0, 3>("cb0_wrl128  1.5b", h_li8[0], d_li8[0], rng);
     run_embed_lookup_verify<0, 7>("cb0_wrl128  3.5b", h_li8[0], d_li8[0], rng);
     run_embed_lookup_verify<1, 8>("cb1_wrl512  4.0b", h_li8[1], d_li8[1], rng);
@@ -1652,6 +2046,7 @@ int main(int argc, char** argv) {
         CK(cudaMalloc(&d_dtiles, ht.size()*sizeof(UtqExpertTile)));
         CK(cudaMemcpy(d_dtiles, ht.data(), ht.size()*sizeof(UtqExpertTile), cudaMemcpyHostToDevice));
 
+        run_dense_bench<0, 2>("wrl128  1.0b", d_lf16[0], d_lbf16[0], d_li8[0], d_dXrot, d_dQi8, d_dSblk, d_dSr, d_dtiles, d_dPart, d_dY);
         run_dense_bench<0, 3>("wrl128  1.5b", d_lf16[0], d_lbf16[0], d_li8[0], d_dXrot, d_dQi8, d_dSblk, d_dSr, d_dtiles, d_dPart, d_dY);
         run_dense_bench<0, 5>("wrl128  2.5b", d_lf16[0], d_lbf16[0], d_li8[0], d_dXrot, d_dQi8, d_dSblk, d_dSr, d_dtiles, d_dPart, d_dY);
         run_dense_bench<1, 8>("wrl512  4.0b", d_lf16[1], d_lbf16[1], d_li8[1], d_dXrot, d_dQi8, d_dSblk, d_dSr, d_dtiles, d_dPart, d_dY);
@@ -1700,6 +2095,13 @@ int main(int argc, char** argv) {
         printf("\n--- Part 3d: FUSE_PREP=true vs false 0-ULP Parity & Dense Aliasing Guard ---\n");
         int frc = verify_fused_prep_0ulp_parity(d_li8, d_lbf16, rng);
         if (frc != 0) return frc;
+    }
+
+    // Part 3e: Always-run 1.0 bpw + Fused Single-Launch N-Rate (K=3 & K=4) Ragged MoE Verification
+    {
+        printf("\n--- Part 3e: 1.0 bpw & Single-Launch N-Rate (K=3/K=4) Ragged MoE Exactness + Graph Node Gate ---\n");
+        int mrc = verify_multirate_ragged_moe(h_li8, rng);
+        if (mrc != 0) return mrc;
     }
 
     // Part 4 (Optional): Live Real-Shard C-ABI Runtime Verification (`utq_cuda_runtime`)

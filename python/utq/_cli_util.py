@@ -5,62 +5,25 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
-import shutil
-import sys
 from typing import Any
 
+from ._core.term import (
+    VALID_COLOR_MODES as VALID_COLOR_MODES,
+    _RESET as _RESET,
+    _SGR_CODES as _SGR_CODES,
+    sgr as sgr,
+    terminal_width as terminal_width,
+    use_color as use_color,
+)
 from ._core.env import env_str, parse_quantize_device_spec
 from ._core.geometry import GIB
 
 MIB = 1024 ** 2
 KIB = 1024
 
-_RESET = "\x1b[0m"
-
-# Standard 16-color ANSI SGR styles ONLY (no 24-bit RGB; works cleanly on light & dark terminals).
-_SGR_CODES: dict[str, str] = {
-    "bold": "1",
-    "dim": "2",
-    "red": "31",
-    "red_bold": "1;31",
-    "green": "32",
-    "green_bold": "1;32",
-    "yellow": "33",
-    "yellow_bold": "1;33",
-    "magenta": "35",
-    "magenta_bold": "1;35",
-    "cyan": "36",
-    "cyan_bold": "1;36",
-}
-
 
 class CliUsageError(Exception):
     """CLI argument or usage error (exits with status code 2)."""
-
-
-def use_color(stream: Any = None) -> bool:
-    """Return True only for interactive TTYs when NO_COLOR is unset and TERM != dumb."""
-    if env_str("NO_COLOR") is not None:
-        return False
-    if (env_str("TERM", "") or "").lower() == "dumb":
-        return False
-    st = sys.stdout if stream is None else stream
-    return bool(hasattr(st, "isatty") and st.isatty())
-
-
-def terminal_width(fallback: int = 96) -> int:
-    """Return detected terminal column count (fallback when unavailable)."""
-    return int(shutil.get_terminal_size((fallback, 24)).columns)
-
-
-def sgr(text: str, style: str, *, enabled: bool) -> str:
-    """Wrap `text` in a standard 16-color ANSI SGR code when `enabled` is True."""
-    if not enabled or not style:
-        return text
-    code = _SGR_CODES.get(style)
-    if not code:
-        return text
-    return f"\x1b[{code}m{text}{_RESET}"
 
 
 def style_pass(text: str, stream: Any = None) -> str:
@@ -87,13 +50,141 @@ def fmt_size(nbytes: int) -> str:
     return f"{nb:,} bytes"
 
 
+def add_global_flags(parser: argparse.ArgumentParser) -> None:
+    """Allow global `--debug`, `-q/--quiet`, and `--color` after any subcommand or group parser."""
+    existing = {opt for act in parser._actions for opt in act.option_strings}
+    if "--debug" not in existing:
+        parser.add_argument(
+            "--debug",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
+        )
+    if "-q" not in existing and "--quiet" not in existing:
+        parser.add_argument(
+            "-q",
+            "--quiet",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
+        )
+    if "--color" not in existing:
+        parser.add_argument(
+            "--color",
+            choices=VALID_COLOR_MODES,
+            default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
+        )
+
+
 def add_debug_flag(parser: argparse.ArgumentParser) -> None:
-    """Allow `--debug` after a subcommand without clobbering the root `--debug` flag."""
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
+    """Backward-compatible alias attaching global CLI flags (`--debug`, `-q/--quiet`, `--color`)."""
+    add_global_flags(parser)
+
+
+def add_tui_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    include_progress_jsonl: bool = True,
+) -> None:
+    """Attach standard `--no-tui` and optional `--progress-jsonl FILE` progress flags."""
+    existing = {opt for act in parser._actions for opt in act.option_strings}
+    if "--no-tui" not in existing:
+        parser.add_argument(
+            "--no-tui",
+            action="store_true",
+            default=False,
+            help="Disable live ANSI Horizon progress TUI and emit plain single-line stderr logs",
+        )
+    if include_progress_jsonl and "--progress-jsonl" not in existing:
+        parser.add_argument(
+            "--progress-jsonl",
+            dest="progress_jsonl",
+            default=None,
+            metavar="PATH",
+            help="Append structured utq.progress.v1 JSONL progress events to PATH",
+        )
+
+
+def resolve_progress_jsonl(args: argparse.Namespace, ctx: str) -> pathlib.Path | None:
+    """Validate and resolve optional `--progress-jsonl PATH` via `assert_safe_output_file`."""
+    raw = getattr(args, "progress_jsonl", None)
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        raise CliUsageError("--progress-jsonl must not be empty")
+    from ._core.paths import assert_safe_output_file
+
+    p = pathlib.Path(s).expanduser()
+    assert_safe_output_file(p, ctx)
+    return p
+
+
+def add_vram_budget_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    device_memory_group: Any | None = None,
+) -> None:
+    """Attach vLLM/UTQ-native OOM-safe hardware-budget planning flags."""
+    grp = parser.add_argument_group("Hardware memory budget options")
+    dm_target = device_memory_group if device_memory_group is not None else grp
+    dm_target.add_argument(
+        "--device-memory-gib",
+        dest="device_memory_gib",
+        type=float,
+        default=None,
+        metavar="GIB",
+        help=(
+            "Per-device VRAM or Apple Silicon unified memory budget in GiB "
+            "(mutually exclusive with --target-gib/--target-bytes)"
+        ),
+    )
+    grp.add_argument(
+        "--max-model-len",
+        dest="max_model_len",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="Maximum sequence length for KV-cache budgeting (default: 8192 when --device-memory-gib is set)",
+    )
+    grp.add_argument(
+        "-tp",
+        "--tensor-parallel-size",
+        dest="tensor_parallel_size",
+        type=int,
+        default=None,
+        metavar="INT",
+        help=(
+            "Number of tensor-parallel devices sharing weights and KV cache "
+            "(default: 1 when --device-memory-gib is set)"
+        ),
+    )
+    grp.add_argument(
+        "--kv-cache-dtype",
+        dest="kv_cache_dtype",
+        choices=("fp8", "auto", "bf16"),
+        default=None,
+        help=(
+            "KV-cache element dtype for memory budgeting: fp8, auto, or bf16 "
+            "(default: fp8 when --device-memory-gib is set)"
+        ),
+    )
+    grp.add_argument(
+        "--gpu-memory-utilization",
+        dest="gpu_memory_utilization",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="Usable fraction of device memory in [0.10, 0.99] (default: 0.90 when --device-memory-gib is set)",
+    )
+    grp.add_argument(
+        "--reserve-gib",
+        dest="reserve_gib",
+        type=float,
+        default=None,
+        metavar="GIB",
+        help="Optional per-device CUDA/MLX runtime and activation overhead reserve override in GiB",
     )
 
 
@@ -186,23 +277,27 @@ def parse_quantize_device(
 
 
 def normalize_torch_device(raw: str | None, flag: str = "--device") -> str | None:
-    """Normalize a PyTorch device flag accepting `0`, `cuda:0`, `cpu`, `mps`, etc."""
+    """Normalize a PyTorch device flag accepting `0`, `cuda:0`, `cpu`, `mps`, `auto`, etc."""
     if raw is None:
         return None
     s = str(raw).strip()
     if not s:
-        raise CliUsageError(f"{flag} must not be empty (expected e.g. '0', 'cuda:0', or 'cpu')")
+        raise CliUsageError(f"{flag} must not be empty (expected e.g. '0', 'cuda:0', 'mps', or 'cpu')")
     if s.isdigit():
         return f"cuda:{int(s)}"
     if s.startswith("-") and s[1:].isdigit():
         raise CliUsageError(f"invalid {flag} {raw!r}: GPU index must be >= 0")
     low = s.lower()
+    if low in ("auto", "cpu", "cuda", "mps", "metal"):
+        return "mps" if low == "metal" else low
+    if low == "mps:0":
+        return "mps"
     if low.startswith("cuda:"):
         idx = low[5:].strip()
         if not idx or not idx.isdigit():
             raise CliUsageError(f"invalid {flag} {raw!r}: expected 'cuda:<non-negative-int>'")
         return f"cuda:{int(idx)}"
-    return s
+    return low
 
 
 def parse_layer_spec(spec: str | None, flag: str = "--layers") -> list[int] | None:

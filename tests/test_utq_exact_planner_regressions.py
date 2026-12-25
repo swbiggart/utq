@@ -444,15 +444,16 @@ class TestExactPlannerAndPackagingRegressions(unittest.TestCase):
             def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
                 return {"input_ids": torch.tensor([[1, 2]], dtype=torch.long)}
 
+        import types
         import unittest.mock as mock
 
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *_a, **_k: _FakeTok())  # type: ignore[attr-defined]
+        fake_tf.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=lambda *_a, **_k: _FakeModel())  # type: ignore[attr-defined]
         with tempfile.TemporaryDirectory() as td:
             pfile = pathlib.Path(td) / "prompts.jsonl"
             pfile.write_text(json.dumps({"text": "hello"}) + "\n", encoding="utf-8")
-            with (
-                mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=_FakeTok()),
-                mock.patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=_FakeModel()),
-            ):
+            with mock.patch.dict(sys.modules, {"transformers": fake_tf}):
                 prof = trace_router_profile(td, pfile, out_path=pathlib.Path(td) / "prof.json", device="cpu", max_docs=1)
         l0 = prof["layers"]["0"]
         self.assertAlmostEqual(l0["routing_weight_sq_sum_f64"][0], 0.36, places=5)

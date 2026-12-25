@@ -16,9 +16,9 @@ from .._core.paths import (
 )
 from .constants import (
     CB_SPECS, UTQ_BIT_ORDER, UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_NF4_MTP_GS64,
-    UTQ_FEATURE_NF4_PLE_GS64, UTQ_FEATURE_PER_EXPERT, UTQ_FORMAT_VERSION,
-    UTQ_MAX_PASSTHROUGH_SHARD_BYTES, UTQ_MIN_READER_VERSION, UTQ_MUL_CONST,
-    UTQ_SCALE_FACTOR, infer_tensor_kind, valid_bpw_codebook,
+    UTQ_FEATURE_NF4_PLE_GS64, UTQ_FEATURE_PER_EXPERT, UTQ_FEATURE_RATE_1P0,
+    UTQ_FORMAT_VERSION, UTQ_MAX_PASSTHROUGH_SHARD_BYTES, UTQ_MIN_READER_VERSION,
+    UTQ_MUL_CONST, UTQ_SCALE_FACTOR, infer_tensor_kind, valid_bpw_codebook,
 )
 from .verify_per_expert import build_v2_manifest_entry
 from .finalize_checks import (
@@ -105,6 +105,7 @@ def finalize_utq_dir(
     shard_tensor_keys: dict[str, tuple[str, ...]] = {}
 
     has_any_per_expert = False
+    has_any_rate_1p0 = False
     utq_shard_headers: list[tuple[str, dict[str, Any]]] = []
     for sp in utq_shards:
         ver_sp = verify_utq_safetensors(sp, strict_utq=True)
@@ -151,6 +152,8 @@ def finalize_utq_dir(
                 cid = cb_map[pfx] if pfx in cb_map else int(meta["codebook_id"])
                 if not valid_bpw_codebook(rx2, cid):
                     raise ValueError(f"{sp.name}:{pfx}: invalid (bpw_x2={rx2}, codebook_id={cid})")
+                if rx2 == 2:
+                    has_any_rate_1p0 = True
                 shard_rates.add(rx2)
                 shard_cbs.add(cid)
                 actual_proj_rates[pfx] = rx2
@@ -177,6 +180,8 @@ def finalize_utq_dir(
             elif tname.endswith(".trellis_flat"):
                 pfx = tname.removesuffix(".trellis_flat")
                 finfo = flat_map[pfx]
+                if 2 in finfo["bpw_x2_set"]:
+                    has_any_rate_1p0 = True
                 shard_rates.update(finfo["bpw_x2_set"])
                 shard_cbs.update(finfo["codebook_id_set"])
                 tensors_manifest[pfx] = build_v2_manifest_entry(
@@ -460,6 +465,8 @@ def finalize_utq_dir(
     cfg_extra_feats: list[str] = []
     if has_any_per_expert:
         cfg_extra_feats.append(UTQ_FEATURE_PER_EXPERT)
+    if has_any_rate_1p0:
+        cfg_extra_feats.append(UTQ_FEATURE_RATE_1P0)
     if aux_recorded["int8_gs64"]:
         cfg_extra_feats.append(UTQ_FEATURE_INT8_GS64)
     if stamp_ple_dtype == "nf4_gs64":

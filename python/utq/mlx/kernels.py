@@ -22,6 +22,7 @@ _KERNELS: dict[str, Any] = {}
 _NAX_KERNELS: dict[str, Any] = {}
 _LUT_F16_CACHE: dict[int, Any] = {}
 _LUT_I8_CACHE: dict[int, Any] = {}
+_LUT_F16_PACKED: Any = None
 _DUMMY_F32_BUF: Any = None
 _ULTRA_STRIDE_LOCK = threading.Lock()
 _ULTRA_MAX_OPS_PER_BUFFER = "500"
@@ -245,6 +246,17 @@ def _get_lut_f16(cb_id: int) -> Any:
         mx.eval(arr)
         _LUT_F16_CACHE[cid] = arr
     return _LUT_F16_CACHE[cid]
+
+
+def _get_lut_f16_packed() -> Any:
+    """Return cached 1664-entry packed FP16 LUT (`cb0[0:128] | cb1[128:640] | cb2[640:1664]`)."""
+    global _LUT_F16_PACKED
+    if _LUT_F16_PACKED is None:
+        mx, _ = _pkg()._require_mlx()
+        arr = mx.concatenate([_get_lut_f16(0), _get_lut_f16(1), _get_lut_f16(2)], axis=0)
+        mx.eval(arr)
+        _LUT_F16_PACKED = arr
+    return _LUT_F16_PACKED
 
 
 def _get_lut_i8(cb_id: int) -> Any:

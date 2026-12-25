@@ -202,6 +202,7 @@ def _write_layer0_shard(
 class TestHeadEmbedParsingAndDiscovery(unittest.TestCase):
     def test_rate_parsing_and_codebook_selection(self) -> None:
         for raw, exp_rx2, exp_cb in (
+            ("1.0", 2, 0),
             ("1.5", 3, 0),
             ("2.0", 4, 0),
             ("3.0", 6, 0),
@@ -218,11 +219,11 @@ class TestHeadEmbedParsingAndDiscovery(unittest.TestCase):
         self.assertEqual(head_embed.resolve_embed_head_codebook(8, 1), 1)
         self.assertEqual(head_embed.resolve_embed_head_codebook(10, 2), 2)
 
-        for bad in ("", "  ", "1.0", "2.25", "6.5", "nan", "inf", "-inf", "abc", True, False):
+        for bad in ("", "  ", "0.5", "2.25", "6.5", "nan", "inf", "-inf", "abc", True, False):
             with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
                 head_embed.parse_embed_head_bpw(bad, "--embed-bpw")
 
-        for rx2, cid in ((7, 2), (6, 2), (5, 1), (8, 0), (12, 0)):
+        for rx2, cid in ((2, 1), (2, 2), (7, 2), (6, 2), (5, 1), (8, 0), (12, 0)):
             with self.assertRaises(ValueError):
                 head_embed.resolve_embed_head_codebook(rx2, cid)
 

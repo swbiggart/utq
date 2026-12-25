@@ -499,33 +499,34 @@ def collect_provenance_py_files(
     rel_entries: Iterable[str],
     *,
     optional_packages: Iterable[str] = ("_core",),
+    exclude_rel_paths: Iterable[str] = (),
 ) -> list[pathlib.Path]:
     """Resolve module or package relative paths under `pkg_dir` into a sorted `.py` file list."""
-    out: list[pathlib.Path] = []
-    missing: list[str] = []
-    seen: set[pathlib.Path] = set()
+    out, missing, seen = [], [], set()
+    excluded = {str(e).strip().replace("\\", "/") for e in exclude_rel_paths if str(e).strip()}
+
+    def _add(p: pathlib.Path) -> None:
+        if "__pycache__" in p.parts or p in seen:
+            return
+        if excluded and p.relative_to(pkg_dir).as_posix() in excluded:
+            return
+        seen.add(p)
+        out.append(p)
+
     for opt in optional_packages:
         opt_dir = pkg_dir / opt
         if opt_dir.is_dir() and (opt_dir / "__init__.py").is_file():
             for sub in sorted(opt_dir.rglob("*.py")):
-                if "__pycache__" in sub.parts or sub in seen:
-                    continue
-                seen.add(sub)
-                out.append(sub)
+                _add(sub)
     for entry in rel_entries:
         p = pkg_dir / entry
         if p.is_file():
-            if p not in seen:
-                seen.add(p)
-                out.append(p)
+            _add(p)
             continue
         pkg_cand = p.with_suffix("") if p.suffix == ".py" else p
         if pkg_cand.is_dir() and (pkg_cand / "__init__.py").is_file():
             for sub in sorted(pkg_cand.rglob("*.py")):
-                if "__pycache__" in sub.parts or sub in seen:
-                    continue
-                seen.add(sub)
-                out.append(sub)
+                _add(sub)
             continue
         missing.append(entry)
     if missing:

@@ -60,9 +60,11 @@ def dequantize_utq_tensor(
         raise ValueError(f"Expected 3D or 4D trellis tensor, got {tuple(trellis_u32.shape)}")
 
     E_all, n_rt, n_cb, nwords = tw.shape
-    if nwords % 4 != 0 or not (12 <= nwords <= 48):
+    if nwords % 4 != 0 or not (8 <= nwords <= 48):
         raise ValueError(f"Invalid trellis nwords={nwords}")
     rate_x2 = nwords // 4
+    if rate_x2 == 2 and cb_id != 0:
+        raise ValueError(f"Invalid (bpw_x2={rate_x2}, cb_id={cb_id}) pairing (1.0 bpw requires cb_id=0)")
     k_even = rate_x2 >> 1
     k_odd = (rate_x2 + 1) >> 1
     N = n_rt * 32
@@ -94,7 +96,7 @@ def dequantize_utq_tensor(
 
     E = E_all
 
-    # Build circular ring `[E, n_rt, n_cb, nwords + 3]` in int64 (2 trailing guard zeros so widx+2 is always in-bounds, incl. bpw_x2=3,4!)
+    # Build circular ring `[E, n_rt, n_cb, nwords + 3]` in int64 (2 trailing guard zeros so widx+2 is always in-bounds, incl. bpw_x2=2,3,4!)
     tw_u = tw.to(device=dev, dtype=torch.int64) & 0xFFFFFFFF
     zeros = torch.zeros((E, n_rt, n_cb, 2), dtype=torch.int64, device=dev)
     tw_ring = torch.cat([tw_u[..., -1:], tw_u, zeros], dim=-1)

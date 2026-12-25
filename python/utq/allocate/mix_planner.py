@@ -22,12 +22,7 @@ from ..pack import (
 _GIB = float(1 << 30)
 _SHARD_HEADER_PAD_BYTES = 16384
 _PROJ_ANALYTIC_WEIGHT: dict[str, float] = {
-    "down_proj": 1.45,
-    "w2": 1.45,
-    "gate_proj": 1.0,
-    "w1": 1.0,
-    "up_proj": 1.0,
-    "w3": 1.0,
+    "down_proj": 1.45, "w2": 1.45, "gate_proj": 1.0, "w1": 1.0, "up_proj": 1.0, "w3": 1.0,
 }
 
 
@@ -62,7 +57,7 @@ def parse_domain_blend(spec: str | None) -> dict[str, float]:
 def _resolve_base_components(
     index_doc: dict[str, Any],
     component_overrides: dict[str, str] | None,
-) -> tuple[dict[str, dict[str, Any]], float]:
+) -> tuple[dict[str, dict[str, Any]], int]:
     selected: dict[str, dict[str, Any]] = {}
     base_comps = index_doc.get("base_components") or {}
     overrides = dict(component_overrides or {})
@@ -71,7 +66,7 @@ def _resolve_base_components(
         raise ValueError(
             f"Unknown --budget-component name(s) {unknown!r} (available: {sorted(base_comps)})"
         )
-    tot_gib = 0.0
+    tot_bytes = 0
     for cname, cspec in sorted(base_comps.items()):
         variants = cspec["variants"]
         vname = overrides.get(cname) or cspec.get("default_variant") or next(iter(sorted(variants)))
@@ -80,9 +75,11 @@ def _resolve_base_components(
                 f"Unknown variant {vname!r} for component {cname!r} (available: {sorted(variants)})"
             )
         vspec = dict(variants[vname])
-        tot_gib += float(vspec.get("resident_gib", 0.0))
+        rb = vspec.get("resident_bytes")
+        ok_rb = isinstance(rb, int) and not isinstance(rb, bool) and rb >= 0
+        tot_bytes += rb if ok_rb else int(round(float(vspec.get("resident_gib", 0.0)) * _GIB))
         selected[cname] = {"variant": vname, **vspec}
-    return selected, tot_gib
+    return selected, tot_bytes
 
 
 def _layer_priority(lidx: int, n_layers: int, protect_early: int) -> float:
@@ -323,7 +320,6 @@ def plan_source_mix(
         raise ValueError(f"kv_gib must be finite and >= 0, got {kv_gib!r}")
     if not math.isfinite(float(fixed_overhead_gib)) or float(fixed_overhead_gib) < 0.0:
         raise ValueError(f"fixed_overhead_gib must be finite and >= 0, got {fixed_overhead_gib!r}")
-
     sources_all = list(index_doc["sources"])
     authors = {_derived_source_author(d) for d in sources_all}
     if len(authors) > 1 and not allow_cross_author:
@@ -333,8 +329,7 @@ def plan_source_mix(
 
     sources = sorted(
         [
-            d
-            for d in sources_all
+            d for d in sources_all
             if (min_rate_x2 is None or int(d["bpw_x2"]) >= int(min_rate_x2))
             and (max_rate_x2 is None or int(d["bpw_x2"]) <= int(max_rate_x2))
         ],
@@ -363,23 +358,23 @@ def plan_source_mix(
             "or run `utq index stats` on every source first."
         )
 
-    selected_components, comp_gib = _resolve_base_components(index_doc, components)
-    req_target_gib = float(target_gib)
-    req_kv_gib = float(kv_gib)
-    req_fixed_gib = float(fixed_overhead_gib)
-    weights_budget_gib = req_target_gib - req_kv_gib - req_fixed_gib
-    if weights_budget_gib <= 0.0:
+    selected_components, comp_bytes = _resolve_base_components(index_doc, components)
+    req_target_gib, req_kv_gib, req_fixed_gib = float(target_gib), float(kv_gib), float(fixed_overhead_gib)
+    req_target_bytes, kv_bytes = int(round(req_target_gib * _GIB)), int(round(req_kv_gib * _GIB))
+    fixed_ov_bytes = int(round(req_fixed_gib * _GIB))
+    weights_budget_bytes = req_target_bytes - kv_bytes - fixed_ov_bytes
+    if weights_budget_bytes <= 0:
         raise ValueError(
             f"Reserved kv_gib ({req_kv_gib:.2f} GiB) + fixed_overhead_gib ({req_fixed_gib:.2f} GiB) "
             f">= target_gib ({req_target_gib:.2f} GiB)"
         )
-    moe_budget_gib = weights_budget_gib - comp_gib
-    if moe_budget_gib <= 0.0:
+    moe_budget_bytes = weights_budget_bytes - comp_bytes
+    if moe_budget_bytes <= 0:
         raise ValueError(
-            f"Selected base components ({comp_gib:.2f} GiB) + reserves ({req_kv_gib + req_fixed_gib:.2f} GiB) "
-            f">= target_gib={req_target_gib:.2f} GiB"
+            f"Selected base components ({comp_bytes / _GIB:.2f} GiB) + reserves "
+            f"({req_kv_gib + req_fixed_gib:.2f} GiB) >= target_gib={req_target_gib:.2f} GiB"
         )
-    moe_budget_bytes = int(moe_budget_gib * _GIB)
+    weights_budget_gib = weights_budget_bytes / _GIB
 
     domain_blend = parse_domain_blend(domain)
     if router_profile is None:
@@ -558,8 +553,7 @@ def plan_source_mix(
             for role in roles:
                 cis = grid[(lkey, role)]
                 if len(set(cis)) == 1:
-                    sk = source_keys[cis[0]]
-                    proj_out[role] = sk
+                    proj_out[role] = sk = source_keys[cis[0]]
                     all_same_source.add(sk)
                 else:
                     has_ragged = True
@@ -567,17 +561,20 @@ def plan_source_mix(
                         "expert_bpw_x2_b64": encode_u8_b64([int(sources[c]["bpw_x2"]) for c in cis]),
                         "expert_codebook_id_b64": encode_u8_b64([int(sources[c]["codebook_id"]) for c in cis]),
                     }
-            if not has_ragged and len(all_same_source) == 1:
-                layers_recipe[lkey] = {"mode": "whole_layer", "source": next(iter(all_same_source))}
-            else:
-                layers_recipe[lkey] = (
+            layers_recipe[lkey] = (
+                {"mode": "whole_layer", "source": next(iter(all_same_source))}
+                if not has_ragged and len(all_same_source) == 1
+                else (
                     {"mode": "per_expert", "num_experts": e_dim, "projections": proj_out}
                     if has_ragged else {"mode": "per_projection", "projections": proj_out}
                 )
-
+            )
+    used_total_bytes = int(used_bytes) + comp_bytes + kv_bytes + fixed_ov_bytes
+    if used_total_bytes > req_target_bytes:
+        raise ValueError(f"Exact byte cap violated: used={used_total_bytes} > target={req_target_bytes}")
     avg_quant_bpw = 0.5 * (total_weighted_rx2 / max(1.0, total_param_weight))
-    moe_gib, weights_gib = used_bytes / _GIB, used_bytes / _GIB + comp_gib
-    est_resident_gib = weights_gib + req_kv_gib + req_fixed_gib
+    moe_gib, comp_gib = used_bytes / _GIB, comp_bytes / _GIB
+    weights_gib, est_resident_gib = moe_gib + comp_gib, moe_gib + comp_gib + req_kv_gib + req_fixed_gib
     recipe: dict[str, Any] = {
         "schema_version": UTQ_RECIPE_SCHEMA, "base_model": str(index_doc["base_model"]),
         "compat_fingerprint": str(index_doc["compat_fingerprint"]),
@@ -586,7 +583,8 @@ def plan_source_mix(
         "target_gib": round(req_target_gib, 4), "weights_budget_gib": round(weights_budget_gib, 4),
         "kv_reserve_gib": round(req_kv_gib, 4), "fixed_overhead_gib": round(req_fixed_gib, 4),
         "estimated_moe_gib": round(moe_gib, 4), "estimated_components_gib": round(comp_gib, 4),
-        "weights_gib": round(weights_gib, 4), "estimated_resident_gib": round(est_resident_gib, 4),
+        "estimated_total_bytes": used_total_bytes, "weights_gib": round(weights_gib, 4),
+        "estimated_resident_gib": round(est_resident_gib, 4),
         "headroom_gib": round(req_target_gib - est_resident_gib, 4), "avg_quant_bpw": round(avg_quant_bpw, 4),
         "selected_components": selected_components, "sources": recipe_sources, "layers": layers_recipe,
     }

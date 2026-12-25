@@ -13,10 +13,12 @@ from unittest import mock
 
 UTQ_ROOT = pathlib.Path(__file__).resolve().parents[1]
 UTQ_PY = str(UTQ_ROOT / "python")
-if UTQ_PY not in sys.path:
-    sys.path.insert(0, UTQ_PY)
+UTQ_TESTS = str(UTQ_ROOT / "tests")
+for _p in (UTQ_PY, UTQ_TESTS):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from tests._local_ckpt_fixture import ROLES, build_synthetic_ecosystem, sha256_file  # noqa: E402
+from _local_ckpt_fixture import ROLES, build_synthetic_ecosystem, sha256_file  # noqa: E402
 from utq._core.paths import write_json_atomic  # noqa: E402
 from utq.index import mix_from_recipe  # noqa: E402
 from utq.index._local_finalize import link_or_copy_file_atomic  # noqa: E402
@@ -107,7 +109,12 @@ class TestLocalCheckpointFinalize(unittest.TestCase):
             orig_aux_sha = sha256_file(orig_aux)
             other_carrier = root / "other_carrier"
             other_carrier.mkdir()
-            (other_carrier / "model-utq-lm_head.safetensors").write_bytes(b"NEW_AUX_CONTENT_1234567890")
+            orig_raw = orig_aux.read_bytes()
+            hdr_len = int.from_bytes(orig_raw[:8], "little")
+            alt_hdr = orig_raw[8 : 8 + hdr_len] + b"        "
+            (other_carrier / "model-utq-lm_head.safetensors").write_bytes(
+                len(alt_hdr).to_bytes(8, "little") + alt_hdr + orig_raw[8 + hdr_len :]
+            )
             _copy_dense_carrier_aux_shards(
                 other_carrier, out_dir,
                 expected_filenames=set(), expected_paths=[], expected_shas={},

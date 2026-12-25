@@ -4,7 +4,7 @@
 
 The `utq.v1` binary representation defined in [`../SPEC.md`](../SPEC.md) is **frozen**. No future release under `min_reader_version = 1` will alter:
 
-- `TILE_32x8` LSB-first circular ring bit layout (`bpw_x2 ∈ {3..12}`),
+- `TILE_32x8` LSB-first circular ring bit layout (frozen core `bpw_x2 ∈ {3..12}`, plus additive `1.0 bpw` with `bpw_x2 = 2`, `codebook_id = 0`, `nwords = 8` documented in [`extensions.md`](extensions.md)),
 - Integer hash constant (`0x6B859E4D`) and shift counts (`25, 23, 22`),
 - Canonical signed `int8` LUT bytes for `codebook_id ∈ {0, 1, 2}` ([`luts.bin`](luts.bin)),
 - `2^-7` folded `scales`, 1-bit packed `U32` `signs`, or orthonormal Sylvester `FWHT-128`,
@@ -20,7 +20,8 @@ Readers **MUST** enforce two fail-closed checks before executing weights:
    - Optional `format_version` (equal to `1` in `utq.v1`) is retained as informational metadata, while `min_reader_version` is the sole normative gate.
 2. **`required_features` (list of strings):**
    - Lists mandatory semantic features needed to interpret the checkpoint.
-   - Known `utq.v1` features: `"lsb_ring"`, `"packed_1bit_u32_signs"`, `"embedding"`, `"tied_weights"`.
+   - Known `utq.v1` features: `"lsb_ring"`, `"packed_1bit_u32_signs"`, `"embedding"`, `"tied_weights"`, plus the additive extensions `"per_expert_bpw"` and `"rate_1p0"` (see [`extensions.md`](extensions.md)).
+   - Older `utq 0.1.x` readers fail closed on `bpw_x2 = 2` checkpoints both via unrecognized `"rate_1p0"` (when emitted) and via core `bpw_x2 < 3` validation.
    - Any unrecognized string in `required_features` **MUST** cause the reader to fail closed.
 
 ## 3. Additive vs. Breaking Changes
@@ -35,5 +36,5 @@ Readers **MUST** enforce two fail-closed checks before executing weights:
 
 ## 4. Conformance Vectors & Package Semver
 
-- Conformance fixtures are versioned per format ABI under `conformance/vectors/v1/`.
-- The Python package (`pyproject.toml`, `utq.__version__`) follows Semantic Versioning (`0.1.0` during initial ecosystem bring-up) independently of the frozen on-disk format version (`utq.v1`).
+- Conformance fixtures are versioned per format ABI under `conformance/vectors/v1/`. As of `utq 0.2.0`, the suite includes `21` positive vectors (`pair_cb0_r02` covers additive `1.0 bpw`) and `18` negative vectors (`neg_bpw_x2_1` replaces `neg_bpw_x2_2`).
+- The Python package (`pyproject.toml`, `utq.__version__`) follows Semantic Versioning (`0.2.0` during initial ecosystem bring-up) independently of the frozen on-disk format version (`utq.v1`).

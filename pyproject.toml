@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "utq"
-version = "0.1.1"
-description = "UTQ (Unified Trellis Quantization, utq.v1): open 1.5-6.0 bpw cross-backend CUDA + Metal quantization format and quantizer"
+version = "0.2.0"
+description = "UTQ (Unified Trellis Quantization, utq.v1): open 1.0-6.0 bpw cross-backend CUDA + Metal quantization format and quantizer"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
@@ -30,6 +30,8 @@ Homepage = "https://github.com/swbiggart/utq"
 Repository = "https://github.com/swbiggart/utq"
 Issues = "https://github.com/swbiggart/utq/issues"
 Specification = "https://github.com/swbiggart/utq/blob/main/SPEC.md"
+"Hugging Face Collection" = "https://huggingface.co/collections/swbiggart/utq-unified-trellis-quantization-6b2287ded0b837e24f108743"
+"X (@woolsey)" = "https://x.com/woolsey"
 
 [project.optional-dependencies]
 hub = [
@@ -87,6 +89,8 @@ packages = [
     "utq.mlx",
     "utq.pack",
     "utq.pipeline",
+    "utq.pv_tuning",
+    "utq.sequential",
     "utq.vllm",
     "utq._native_include",
     "utq._native_quantizer",
@@ -113,6 +117,8 @@ utq = "python/utq"
 "utq.mlx" = "python/utq/mlx"
 "utq.pack" = "python/utq/pack"
 "utq.pipeline" = "python/utq/pipeline"
+"utq.pv_tuning" = "python/utq/pv_tuning"
+"utq.sequential" = "python/utq/sequential"
 "utq.vllm" = "python/utq/vllm"
 "utq._native_include" = "include"
 "utq._native_quantizer" = "quantizer"
@@ -125,6 +131,7 @@ utq = "python/utq"
 [tool.setuptools.package-data]
 utq = ["_libs/*.so", "_libs/*.dylib", "_libs/*.metallib"]
 "utq.cli" = ["agent_guide.md"]
+"utq.pack" = ["equivalent_encoder_tags.json"]
 "utq._native_include" = ["*.h"]
 "utq._native_quantizer" = ["*.cu", "*.metal", "*.mm"]
 "utq._native_vllm" = ["*.cu"]

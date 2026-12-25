@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit, process-local adapter for the oMLX 0.8.7 custom loader."""
+"""Explicit, process-local adapter for the oMLX 0.8.7/0.8.8 custom loader."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -22,11 +22,12 @@ _is_int8_linear = _aux_bind.is_int8_linear
 _is_dense_bf16_residual = _aux_bind.is_dense_bf16_residual
 
 _LOG = logging.getLogger("omlx.utq")
+_SUPPORTED_VERSIONS = frozenset({"0.8.7", "0.8.8"})
 _LOADER = "d0642aecde58c2e510fac3aed7ebe8972539661eb0716a051d7bdbebe3e8c6b2"
 
 
 class _PinError(ValueError):
-    """Raised when oMLX version, loader, or runtime hooks drift from the pinned 0.8.7 surface."""
+    """Raised when oMLX version, loader, or runtime hooks drift from the pinned surface."""
 
 
 def _signature(fn: Any) -> str:
@@ -329,13 +330,9 @@ def _install(model: Any) -> Any:
                 return None
             splan = self._shared_plan
             if splan is not None and splan.matches(self):
-                run = cached_per_module(
-                    self, "_utq_route_sh", lambda m: m._build_route(use_shared=True), depth=2,
-                )
+                run = cached_per_module(self, "_utq_route_sh", lambda m: m._build_route(use_shared=True), depth=2)
                 return run(x, *splan.live_weights(self))
-            run = cached_per_module(
-                self, "_utq_route", lambda m: m._build_route(use_shared=False), depth=2,
-            )
+            run = cached_per_module(self, "_utq_route", lambda m: m._build_route(use_shared=False), depth=2)
             return run(x)
 
         def _route(self, x, shared_w):
@@ -517,8 +514,8 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
 
     if enabled:
         try:
-            if version != "0.8.7":
-                raise _PinError(f"expected oMLX 0.8.7, got {version}")
+            if version not in _SUPPORTED_VERSIONS:
+                raise _PinError(f"expected oMLX 0.8.7/0.8.8, got {version}")
             _check(original, "(model_name, *, is_vlm)", _LOADER)
         except Exception as exc:
             disable(exc)
@@ -531,16 +528,23 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
         if (not isinstance(name, (str, Path)) or len(args) > 1 or "is_vlm" not in kwargs
                 or not (Path(name) / "utq_config.json").is_file()):
             return original(*args, **kwargs)
-        from . import load
-
         is_vlm = kwargs["is_vlm"]
-        # Keep the original kernels for the disabled, mismatched and preflight paths.
+        if is_vlm:
+            from . import omlx_ds41
+            if omlx_ds41.is_ds41_checkpoint(name):
+                try:
+                    return omlx_ds41.load_omlx_deepseek_v41(name, version=version, fused=enabled, hooks=hooks)
+                except _PinError as exc:
+                    disable(exc)
+                    if not getattr(exc, "core", False):
+                        try:
+                            return omlx_ds41.load_omlx_deepseek_v41(name, version=version, fused=False, hooks=hooks)
+                        except _PinError as exc2:
+                            disable(exc2)
+        from . import load
         token = _STANDALONE_FAST_PATHS.set(False)
         try:
-            loaded = load(
-                name, backend="mlx_vlm" if is_vlm else "mlx_lm",
-                trust_remote_code=_is_trusted_dir(name),
-            )
+            loaded = load(name, backend="mlx_vlm" if is_vlm else "mlx_lm", trust_remote_code=_is_trusted_dir(name))
         finally:
             _STANDALONE_FAST_PATHS.reset(token)
         if is_vlm and enabled:
@@ -552,10 +556,7 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
                 disable(exc)
             except Exception as exc:
                 _set_install_stats(fused_enabled=False, skip_reason=str(exc))
-                _LOG.warning(
-                    "UTQ oMLX fusion skipped for %s (%s). Using stock utq.mlx.",
-                    Path(name).name, exc,
-                )
+                _LOG.warning("UTQ oMLX fusion skipped for %s (%s). Using stock utq.mlx.", Path(name).name, exc)
         else:
             _set_install_stats(fused_enabled=False, skip_reason="non-VLM model" if not is_vlm else "fusion disabled")
         return loaded
@@ -566,20 +567,21 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
 
 def serve(args: Any) -> int:
     """Invoke the installed CLI without editing its files or registering startup hooks."""
-    saved = sys.argv
-    if _is_help_request(list(args.arguments)):
+    from .ds41_engram_resolve import extract_omlx_engram_dir_arg
+    saved, raw_args = sys.argv, list(args.arguments)
+    if _is_help_request(raw_args):
         from omlx import cli
-
         try:
-            sys.argv = ["omlx", "serve", *args.arguments]
+            sys.argv = ["omlx", "serve", *raw_args]
             return int(cli.main() or 0)
         finally:
             sys.argv = saved
-
+    engram_dir, omlx_args = extract_omlx_engram_dir_arg(raw_args)
     import omlx
     from omlx.utils import model_loading
-
     with ExitStack() as hooks:
+        if engram_dir is not None:
+            hooks.enter_context(temporary_env({"UTQ_ENGRAM_DIR": str(Path(engram_dir).expanduser())}))
         original = getattr(model_loading, "maybe_load_custom_quantization", None)
         if callable(original):
             adapter = _adapter(getattr(omlx, "__version__", ""), original, hooks)
@@ -587,14 +589,11 @@ def serve(args: Any) -> int:
             hooks.callback(setattr, model_loading, "maybe_load_custom_quantization", original)
             if getattr(adapter, "_utq_fused_enabled", False):
                 from .kernels import _ultra_mlx_cmd_batch_defaults
-
-                defaults = _ultra_mlx_cmd_batch_defaults(allow_in_omlx=True)
-                if defaults:
+                if (defaults := _ultra_mlx_cmd_batch_defaults(allow_in_omlx=True)):
                     hooks.enter_context(temporary_env(defaults))
         else:
             _LOG.warning("Missing oMLX custom loader. Leaving oMLX unchanged.")
         from omlx import cli
-
-        sys.argv = ["omlx", "serve", *args.arguments]
+        sys.argv = ["omlx", "serve", *omlx_args]
         hooks.callback(setattr, sys, "argv", saved)
         return int(cli.main() or 0)

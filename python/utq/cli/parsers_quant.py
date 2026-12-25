@@ -5,8 +5,24 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from .._cli_util import add_debug_flag
+from .._cli_util import add_debug_flag, add_tui_flags
 from .cmd_quant import _cmd_calibrate, _cmd_quantize
+from .parsers_tune import add_pv_tune_flags
+
+
+def _add_mode_and_deterministic_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mode",
+        choices=["standard", "sequential"],
+        default=None,
+        help="Quantization mode: 'standard' or 'sequential' (default: sequential on --preset quality, standard on fast/balanced)",
+    )
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        default=False,
+        help="Enforce deterministic algorithms, fixed RNG seeds, and deterministic reduction order",
+    )
 
 
 def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.ArgumentParser:
@@ -58,7 +74,7 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         dest="bpw",
         default=None,
         metavar="SPEC",
-        help="Uniform bits per weight in bpw (1.5-6.0 in 0.5 steps) or layer map (e.g. 0-3:3.5,4-39:2.5)",
+        help="Uniform bits per weight in bpw (1.0-6.0 in 0.5 steps) or layer map (e.g. 0-3:3.5,4-39:2.5)",
     )
     rate_grp.add_argument(
         "--plan",
@@ -77,7 +93,7 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         dest="dense_bpw",
         default=None,
         metavar="BPW",
-        help="Dense projection bits per weight in 1.5-6.0 bpw for --scope all (e.g. 4.0 or 5.0; defaults to --bpw)",
+        help="Dense projection bits per weight in 1.0-6.0 bpw for --scope all (e.g. 4.0 or 5.0; defaults to --bpw)",
     )
     s_q.add_argument(
         "--dense-hessian-dir",
@@ -97,14 +113,14 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         dest="embed_bpw",
         default=None,
         metavar="BPW",
-        help="Quantize embed_tokens at half-bit bpw in 1.5-6.0 (e.g. 4.0) into model-utq-embed.safetensors",
+        help="Quantize embed_tokens at half-bit bpw in 1.0-6.0 (e.g. 4.0) into model-utq-embed.safetensors",
     )
     s_q.add_argument(
         "--lm-head-bpw",
         dest="lm_head_bpw",
         default=None,
         metavar="BPW",
-        help="Quantize lm_head at half-bit bpw in 1.5-6.0 (e.g. 5.0 or 6.0) into model-utq-lm_head.safetensors",
+        help="Quantize lm_head at half-bit bpw in 1.0-6.0 (e.g. 5.0 or 6.0) into model-utq-lm_head.safetensors",
     )
     s_q.add_argument(
         "--lm-head-hessian",
@@ -130,38 +146,14 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         default="balanced",
         help="Encoder quality/speed preset: fast, balanced, or quality (default: balanced)",
     )
-    s_q.add_argument(
-        "--scope",
-        default="auto",
-        choices=["auto", "experts", "dense", "all"],
-        help="Quantization scope: auto, experts, dense, or all (default: auto)",
-    )
-    s_q.add_argument(
-        "--gpus",
-        default=None,
-        help="Comma-separated CUDA device indices (e.g. 0,1; default: all visible GPUs)",
-    )
-    s_q.add_argument(
-        "--device",
-        default=None,
-        help="Quantization backend: 'auto' (default), 'cuda', 'cuda:N', 'metal', or 'mps'",
-    )
-    s_q.add_argument(
-        "--layers",
-        default=None,
-        help="Subset of layer indices or ranges to quantize (e.g. 0-3,19,24-25)",
-    )
-    s_q.add_argument(
-        "--shard-pool",
-        default=None,
-        metavar="DIR",
-        help="Content-addressed shard pool directory for hardlink reuse across runs",
-    )
-    s_q.add_argument(
-        "--json",
-        action="store_true",
-        help="Output quantization summary as JSON (progress is written to stderr)",
-    )
+    _add_mode_and_deterministic_flags(s_q)
+    s_q.add_argument("--scope", default="auto", choices=["auto", "experts", "dense", "all"], help="Quantization scope: auto, experts, dense, or all (default: auto)")
+    s_q.add_argument("--gpus", default=None, help="Comma-separated CUDA device indices (e.g. 0,1; default: all visible GPUs)")
+    s_q.add_argument("--device", default=None, help="Quantization backend: 'auto' (default), 'cuda', 'cuda:N', 'metal', or 'mps'")
+    s_q.add_argument("--layers", default=None, help="Subset of layer indices or ranges to quantize (e.g. 0-3,19,24-25)")
+    s_q.add_argument("--shard-pool", default=None, metavar="DIR", help="Content-addressed shard pool directory for hardlink reuse across runs")
+    s_q.add_argument("--json", action="store_true", help="Output quantization summary as JSON (progress is written to stderr)")
+    add_tui_flags(s_q)
 
     q_adv = s_q.add_argument_group("Advanced options")
     q_adv.add_argument(
@@ -177,6 +169,20 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         default="auto",
         choices=["auto", "hf_generic"],
         help="Model checkpoint adapter (default: auto)",
+    )
+    q_adv.add_argument(
+        "--encoder",
+        default="builtin",
+        metavar="NAME",
+        help="Encoder plugin name from 'utq.encoders' entry points or UTQ_ENCODER_PLUGINS (default: builtin)",
+    )
+    q_adv.add_argument(
+        "--encoder-opt",
+        dest="encoder_opt",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Repeatable plugin-specific option forwarded to --encoder",
     )
     q_adv.add_argument(
         "--hessian-damping",
@@ -246,6 +252,7 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         action="store_true",
         help="Allow quantizing a source directory without an upstream LICENSE file",
     )
+    add_pv_tune_flags(s_q)
     add_debug_flag(s_q)
     s_q.set_defaults(func=_cmd_quantize)
     return s_q
@@ -360,18 +367,14 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         default="balanced",
         help="Encoder quality/speed preset: fast, balanced, or quality (default: balanced)",
     )
-    s_cal.add_argument(
-        "--scope",
-        default="auto",
-        choices=["auto", "experts", "dense", "all"],
-        help="Quantization scope: auto, experts, dense, or all (default: auto)",
-    )
+    _add_mode_and_deterministic_flags(s_cal)
+    s_cal.add_argument("--scope", default="auto", choices=["auto", "experts", "dense", "all"], help="Quantization scope: auto, experts, dense, or all (default: auto)")
     s_cal.add_argument(
         "--dense-bpw",
         dest="dense_bpw",
         default=None,
         metavar="BPW",
-        help="Default dense projection bits per weight in 1.5-6.0 bpw for --scope all (e.g. 4.0 or 5.0)",
+        help="Default dense projection bits per weight in 1.0-6.0 bpw for --scope all (e.g. 4.0 or 5.0)",
     )
     s_cal.add_argument(
         "--dense-hessian-dir",
@@ -387,11 +390,21 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         help="Comma-separated dense projection short names to keep BF16 (e.g. linear_attn.out_proj)",
     )
     s_cal.add_argument(
+        "--embed-bpw",
+        dest="embed_bpw",
+        default=None,
+        metavar="BPW",
+        help=(
+            "Default embed_tokens bits per weight in 1.0-6.0 bpw (e.g. 4.0) "
+            "quantized inline into model-utq-embed.safetensors"
+        ),
+    )
+    s_cal.add_argument(
         "--lm-head-bpw",
         dest="lm_head_bpw",
         default=None,
         metavar="BPW",
-        help="Default lm_head bits per weight in 1.5-6.0 bpw (e.g. 6.0) quantized inline into model-utq-lm_head.safetensors",
+        help="Default lm_head bits per weight in 1.0-6.0 bpw (e.g. 6.0) quantized inline into model-utq-lm_head.safetensors",
     )
     s_cal.add_argument(
         "--lm-head-hessian",
@@ -435,6 +448,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         action="store_true",
         help="Output calibration summaries as JSON (progress is written to stderr)",
     )
+    add_tui_flags(s_cal)
 
     cal_adv = s_cal.add_argument_group("Advanced options")
     cal_adv.add_argument(
@@ -556,6 +570,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         action="store_true",
         help="Allow output without an upstream LICENSE file",
     )
+    add_pv_tune_flags(s_cal)
     add_debug_flag(s_cal)
     s_cal.set_defaults(func=_cmd_calibrate)
     return s_cal

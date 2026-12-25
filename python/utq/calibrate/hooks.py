@@ -340,6 +340,7 @@ def capture_wave_hessians(
     lm_head_mod: Any | None = None,
     lm_head_acc: LmHeadHessianAccumulator | None = None,
     capture_hybrid_dense: bool = False,
+    progress: Any | None = None,
 ) -> tuple[
     dict[tuple[int, str], Any],
     dict[int, Any],
@@ -351,6 +352,8 @@ def capture_wave_hessians(
     import torch
 
     t_w = time.time()
+    if progress is not None and wave:
+        progress.mark_layers(wave, "active")
     hooks, H_gpu, H_cnt, moe_H_gu, moe_H_dn, moe_hits, wave_linears = register_wave_hessian_hooks(
         layers_mod=layers_mod,
         layer_pfx=layer_pfx,
@@ -385,12 +388,18 @@ def capture_wave_hessians(
         if callable(cur_mem):
             vram_msg = f" (MPS={cur_mem()/1024**3:.1f} GiB)"
     lm_msg = " + lm_head" if (lm_head_mod is not None and lm_head_acc is not None) else ""
-    print(
+    wave_msg = (
         f"utq: wave {wave}: captured {len(H_gpu)} dense + {len(moe_H_gu)} MoE{lm_msg} "
-        f"FP64 Hessians in {dt_cal:.1f}s{vram_msg} -> staging to CPU",
-        file=sys.stderr,
-        flush=True,
+        f"FP64 Hessians in {dt_cal:.1f}s{vram_msg} -> staging to CPU"
     )
+    if progress is not None:
+        if getattr(progress, "live", False):
+            stg_k = "capture" if "capture" in getattr(progress, "_stages", {}) else "calibrate"
+            progress.update_stage(stg_k, detail=f"wave {wave[0]}..{wave[-1]} ({dt_cal:.1f}s)")
+        else:
+            progress.log(wave_msg)
+    else:
+        print(wave_msg, file=sys.stderr, flush=True)
     H_cpu = finalize_dense_wave_hessians(H_gpu, H_cnt)
     finalize_moe_wave_hessians(moe_H_gu, moe_H_dn, moe_hits)
     if dev_type == "cuda" and torch.cuda.is_available():

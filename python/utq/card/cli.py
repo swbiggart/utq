@@ -25,6 +25,8 @@ def _cmd_card(args: argparse.Namespace) -> int:
         title=args.title,
         spec_repo_url=args.spec_repo_url,
         x_handle=args.x_handle,
+        collection_url=args.collection_url,
+        family_table_path=args.family_table,
         eval_report_path=args.eval_report,
         measured_vram_gib=args.measured_vram_gib,
         strict_align=args.strict_align,
@@ -56,7 +58,9 @@ def register_cli(subparsers: argparse._SubParsersAction[Any]) -> argparse.Argume
         epilog=(
             "Examples:\n"
             "  utq card ./model-utq --repo-id org/Model-UTQ -o ./model-utq/README.md\n"
-            "  utq card ./model-utq --repo-id org/Model-UTQ --base-model org/Model --eval-report eval.json"
+            "  utq card ./model-utq --repo-id org/Model-UTQ --base-model org/Model --eval-report eval.json\n"
+            "  utq card ./model-utq --repo-id org/Model-UTQ "
+            "--collection-url https://huggingface.co/collections/org/utq --family-table ./sizes.md"
         ),
     )
     s_card.add_argument("dir", metavar="DIR", help="Verified complete utq.v1 checkpoint directory")
@@ -103,6 +107,18 @@ def register_cli(subparsers: argparse._SubParsersAction[Any]) -> argparse.Argume
         "--x-handle",
         default=DEFAULT_X_HANDLE,
         help=argparse.SUPPRESS,
+    )
+    s_card.add_argument(
+        "--collection-url",
+        default=None,
+        metavar="URL",
+        help="Optional Hugging Face collection URL badge to display in the model card header",
+    )
+    s_card.add_argument(
+        "--family-table",
+        default=None,
+        metavar="FILE",
+        help="Optional Markdown file containing a model-family size comparison table to embed",
     )
     s_card.add_argument(
         "--eval-report",

@@ -114,6 +114,7 @@ def _emit_calibrated_layer_shard(
     t_l: float,
     block_ldl: int,
     log_tag: str,
+    progress: Any | None = None,
 ) -> dict[str, Any]:
     if prov.expected_proj_rates is not None:
         unseen = sorted(set(prov.expected_proj_rates.keys()) - acc.seen_prefixes)
@@ -152,13 +153,23 @@ def _emit_calibrated_layer_shard(
         else f"{0.5 * r_vals[0]:.1f}..{0.5 * r_vals[-1]:.1f}b"
     )
     c_str = str(c_vals[0]) if len(c_vals) == 1 else "/".join(str(c) for c in c_vals)
-    print(
+    plain_line = (
         f"utq: L{lid:03d}{log_tag} r={r_str} cb={c_str} "
         f"bLDL={block_ldl} | SNR={mean_snr:.2f} dB H_err={mean_herr:.4f}% "
-        f"fb={fb_pct:.2f}% | {dt_l:.1f}s -> {shard_path.name}",
-        file=sys.stderr,
-        flush=True,
+        f"fb={fb_pct:.2f}% | {dt_l:.1f}s -> {shard_path.name}"
     )
+    if progress is not None:
+        progress.layer_done(
+            lid,
+            elapsed_s=dt_l,
+            snr_db=mean_snr,
+            h_err_pct=mean_herr,
+            fb_pct=fb_pct,
+            detail=f"{r_str} cb={c_str}",
+            plain_line=plain_line,
+        )
+    else:
+        print(plain_line, file=sys.stderr, flush=True)
     return {
         "shard": shard_path.name,
         "data_start": ds,
@@ -184,6 +195,7 @@ def quantize_moe_wave_layer(
     proj_ov_maps: dict[str, dict[tuple[int, str], tuple[int, int]]],
     make_prov: Callable[[str, int, str], ShardProvenance],
     layer_results: dict[str, dict[int, dict[str, Any]]],
+    progress: Any | None = None,
 ) -> None:
     """Validate captured MoE Hessians, optionally persist them, and emit all target bpw shards."""
     import torch
@@ -238,6 +250,7 @@ def quantize_moe_wave_layer(
             shard_path=shard_path, lid=lid, rspec=rspec, prov=prov, acc=acc,
             hessian_mode="moe_wave", shard_pool_dir=cfg.shard_pool_dir, t_l=t_l,
             block_ldl=cfg.block_ldl, log_tag=f" [MoE E={mspec.num_experts}]",
+            progress=progress,
         )
 
     del h_gu_eff, h_dn_eff, su_gu, su_dn
@@ -372,6 +385,7 @@ def quantize_dense_wave_layer(
     make_prov: Callable[[str, int, str], ShardProvenance],
     layer_results: dict[str, dict[int, dict[str, Any]]],
     layer_mod: Any | None = None,
+    progress: Any | None = None,
 ) -> None:
     """Precompute dense `(su_dev, H_rot, L_ldlq)` once per group and emit all target bpw shards."""
     import torch
@@ -429,6 +443,7 @@ def quantize_dense_wave_layer(
             shard_path=shard_path, lid=lid, rspec=rspec, prov=prov, acc=acc,
             hessian_mode=dense_hmode, shard_pool_dir=cfg.shard_pool_dir, t_l=t_l,
             block_ldl=cfg.block_ldl, log_tag=" [antithetic]" if ov_weights else "",
+            progress=progress,
         )
 
     ov_weights.clear()

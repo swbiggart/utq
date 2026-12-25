@@ -2,6 +2,9 @@
 """Frozen `utq.v1` format constants, codebook specs, dtype sizes, and kind helpers."""
 from __future__ import annotations
 
+from collections.abc import Iterable
+import json
+import pathlib
 from typing import Any
 
 UTQ_CROSS_SHARD_CORE_KEYS: tuple[str, ...] = ("model_dir_name", "model_fingerprint", "encoder_tag")
@@ -19,6 +22,62 @@ UTQ_CROSS_SHARD_LAYER_KEYS: tuple[str, ...] = (
     "cal_shuffle_seed",
 )
 UTQ_CROSS_SHARD_ALL_KEYS: tuple[str, ...] = UTQ_CROSS_SHARD_CORE_KEYS + UTQ_CROSS_SHARD_LAYER_KEYS
+
+
+def _load_equivalent_encoder_tag_groups() -> tuple[tuple[tuple[str, ...], ...], dict[str, int]]:
+    """Load verified equivalent-math encoder_tag groups and shared release ranks from non-.py package data."""
+    raw = json.loads(pathlib.Path(__file__).with_name("equivalent_encoder_tags.json").read_text(encoding="utf-8"))
+    groups = raw.get("groups") if isinstance(raw, dict) else None
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("Invalid equivalent_encoder_tags.json: expected non-empty 'groups' list")
+    out: list[tuple[str, ...]] = []
+    for grp in groups:
+        if not isinstance(grp, list) or not grp or any(not isinstance(t, str) or not t.strip() for t in grp):
+            raise ValueError("Invalid equivalent_encoder_tags.json group entry")
+        out.append(tuple(t.strip() for t in grp))
+    ranks_raw = raw.get("ranks") if isinstance(raw, dict) else None
+    ranks: dict[str, int] = {}
+    if isinstance(ranks_raw, dict):
+        for k, v in ranks_raw.items():
+            if not isinstance(k, str) or not k.strip() or isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError("Invalid equivalent_encoder_tags.json ranks entry")
+            ranks[k.strip()] = int(v)
+    return tuple(out), ranks
+
+
+# Verified equivalent-math scale-refit encoder_tag groups with shared cross-backend release ranks.
+# Cross-backend CUDA <-> Metal equivalence within one group is intentional for verified identical-math encoders.
+UTQ_EQUIVALENT_ENCODER_TAG_GROUPS, _EQUIVALENT_ENCODER_TAG_RANKS = _load_equivalent_encoder_tag_groups()
+
+
+def encoder_tags_equivalent(tags: Iterable[str]) -> bool:
+    """Return True iff all tags are non-empty and match or belong to one verified equivalent-math group."""
+    raw = [str(t).strip() if t is not None else "" for t in tags]
+    if not raw or any(not x for x in raw):
+        return False
+    norm = set(raw)
+    if len(norm) == 1:
+        return True
+    return any(norm.issubset(grp) for grp in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS)
+
+
+def canonical_equivalent_encoder_tag(tags: Iterable[str]) -> str:
+    """Return the sole tag, or highest shared-release-ranked tag from a verified group; else fail closed."""
+    raw = [str(t).strip() if t is not None else "" for t in tags]
+    if not raw or any(not x for x in raw):
+        raise ValueError("Empty or whitespace encoder_tag value provided")
+    norm = set(raw)
+    if len(norm) == 1:
+        return next(iter(norm))
+    for grp in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS:
+        if norm.issubset(grp):
+            def _rank(tag: str) -> tuple[int, int, int]:
+                if tag in _EQUIVALENT_ENCODER_TAG_RANKS:
+                    return (_EQUIVALENT_ENCODER_TAG_RANKS[tag], 0 if tag.startswith("metal_") else 1, grp.index(tag))
+                return (grp.index(tag), 0 if tag.startswith("metal_") else 1, grp.index(tag))
+
+            return max(norm, key=_rank)
+    raise ValueError(f"Incompatible encoder_tag values: {sorted(norm)}")
 
 
 def check_cross_shard_metadata_consistency(
@@ -45,6 +104,9 @@ def check_cross_shard_metadata_consistency(
                 f"but missing from {missing_sn[:3]}"
             )
             continue
+        uniq_vals = {v for _, v in vals}
+        if len(uniq_vals) > 1 and mk == "encoder_tag" and encoder_tags_equivalent(uniq_vals):
+            continue
         first_sn, first_v = vals[0]
         for sn, v in vals[1:]:
             if v != first_v:
@@ -59,6 +121,7 @@ UTQ_FORMAT_VERSION = 1
 UTQ_MIN_READER_VERSION = 1
 UTQ_MAX_READER_VERSION = 1
 UTQ_FEATURE_PER_EXPERT = "per_expert_bpw"
+UTQ_FEATURE_RATE_1P0 = "rate_1p0"
 UTQ_FEATURE_INT8_GS64 = "int8_gs64"
 UTQ_FEATURE_NF4_PLE_GS64 = "nf4_ple_gs64"
 UTQ_FEATURE_NF4_MTP_GS64 = "nf4_mtp_gs64"
@@ -69,6 +132,7 @@ UTQ_KNOWN_FEATURES: frozenset[str] = frozenset({
     "embedding",
     "tied_weights",
     UTQ_FEATURE_PER_EXPERT,
+    UTQ_FEATURE_RATE_1P0,
     UTQ_FEATURE_INT8_GS64,
     UTQ_FEATURE_NF4_PLE_GS64,
     UTQ_FEATURE_NF4_MTP_GS64,
@@ -138,6 +202,7 @@ PINNED_LUT_SHA256: dict[int, str] = {
 }
 
 DEFAULT_CB_SCALE: dict[int, float] = {
+    2: 0.90,
     3: 0.96,
     4: 1.00,
     5: 1.04,
@@ -171,17 +236,17 @@ DTYPE_ITEMSIZE: dict[str, int] = {
 
 
 def default_codebook_for_bpw_x2(rate_x2: int) -> int:
-    """Return canonical codebook ID for a bpw_x2 in 3..12 (1.5..6.0 bpw)."""
-    if rate_x2 < 3 or rate_x2 > 12:
-        raise ValueError(f"Unsupported bpw_x2={rate_x2} (expected 3..12)")
+    """Return canonical codebook ID for a bpw_x2 in 2..12 (1.0..6.0 bpw)."""
+    if rate_x2 < 2 or rate_x2 > 12:
+        raise ValueError(f"Unsupported bpw_x2={rate_x2} (expected 2..12)")
     if rate_x2 <= 7:
-        return 0  # gauss128_i8 (1.5-3.5 bpw)
+        return 0  # gauss128_i8 (1.0-3.5 bpw)
     return 2      # gauss1024_i8 (4.0-6.0 bpw, strictly optimal across Gate A & Gate C)
 
 
 def valid_bpw_codebook(rate_x2: int, cb_id: int) -> bool:
     """Return True iff `(bpw_x2, cb_id)` has a compiled CUDA + Metal 4 kernel in `utq.v1`."""
-    if rate_x2 < 3 or rate_x2 > 12:
+    if rate_x2 < 2 or rate_x2 > 12:
         return False
     if rate_x2 <= 7:
         return cb_id == 0

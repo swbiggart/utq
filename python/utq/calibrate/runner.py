@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import sys
 import time
 from typing import Any, Callable
 
@@ -16,6 +15,7 @@ from .._core.shard import (
     try_resume_or_pool_shard,
 )
 from ..allocate import shard_pool_key
+from .._core.encode_tui import EncodeProgressTUI, StageSpec
 from ..encode.cuda import UtqCudaEncoder, ensure_libutq_enc, get_encoder_source_tag
 from ..encode.math_ops import make_hadamard_128
 from ..pack import (
@@ -31,6 +31,7 @@ from ..pack import (
 from .data import (
     CalibrationConfig,
     _load_hf_model,
+    _validate_calibrate_config,
     build_calibration_provenance,
     load_mixed_calibration_tokens,
     resolve_calibration_paths,
@@ -79,60 +80,6 @@ def _empty_device_cache(torch_mod: Any, device: Any) -> None:
             empty_fn()
 
 
-def _validate_calibrate_config(cfg: CalibrationConfig) -> tuple[str, int]:
-    if cfg.chat_template not in ("off", "auto"):
-        raise ValueError(f"Unsupported chat_template={cfg.chat_template!r} (expected 'off' or 'auto')")
-    if cfg.dataset == "mix" and cfg.chat_template == "off":
-        raise ValueError(
-            "dataset='mix' includes chat 'messages' rows (OASST1) and cannot be combined with chat_template='off'"
-        )
-    has_lm_target = (cfg.lm_head_rate is not None) or any(":lm_head=" in r for r in cfg.out_dirs)
-    if cfg.capture_lm_head_fisher and cfg.save_hessians_dir is None and not has_lm_target:
-        raise ValueError("capture_lm_head_fisher=True requires save_hessians_dir (or --lm-head-bpw) to be specified")
-    if cfg.lm_head_fisher is not None and cfg.no_lm_head_fisher:
-        raise ValueError("Cannot combine lm_head_fisher and no_lm_head_fisher")
-    if cfg.hessians_only:
-        if cfg.save_hessians_dir is None:
-            raise ValueError("hessians_only=True requires save_hessians_dir to be specified")
-        if cfg.out_dirs:
-            raise ValueError("hessians_only=True cannot be combined with out_dirs quantization targets")
-    elif not cfg.out_dirs:
-        raise ValueError("At least one out_dirs target is required when hessians_only=False")
-    if cfg.gpus is not None:
-        if not cfg.gpus:
-            raise ValueError("gpus must not be empty when specified")
-        if len(set(cfg.gpus)) != len(cfg.gpus):
-            raise ValueError(f"Duplicate GPU indices in gpus={cfg.gpus!r}")
-        if any(int(g) < 0 for g in cfg.gpus):
-            raise ValueError(f"GPU indices must be non-negative, got gpus={cfg.gpus!r}")
-        if cfg.stream_layers and len(cfg.gpus) > 1:
-            raise ValueError("stream_layers=True streams onto a single GPU and cannot be combined with multi-GPU gpus")
-        if cfg.device is not None and str(cfg.device).strip().lower() not in ("", "auto"):
-            raise ValueError("Cannot combine device and gpus; specify either device or gpus")
-        return "cuda", int(cfg.gpus[0])
-    raw_dev = None if cfg.device is None else str(cfg.device).strip().lower()
-    if not raw_dev or raw_dev == "auto":
-        return "auto", int(cfg.device_id)
-    if raw_dev in ("mps", "mps:0", "metal"):
-        if not cfg.hessians_only:
-            raise ValueError("device='mps'/'metal' requires hessians_only=True (use utq quantize --device metal next)")
-        return "mps", 0
-    if raw_dev == "cpu":
-        if not cfg.hessians_only:
-            raise ValueError("device='cpu' requires hessians_only=True")
-        return "cpu", 0
-    if raw_dev == "cuda":
-        return "cuda", int(cfg.device_id)
-    if raw_dev.startswith("cuda:") or raw_dev.isdigit():
-        idx_s = raw_dev[5:].strip() if raw_dev.startswith("cuda:") else raw_dev
-        if not idx_s or not idx_s.isdigit():
-            raise ValueError(
-                f"Invalid device={cfg.device!r}: expected 'auto', 'cuda[:N]', 'N', 'mps', 'metal', or 'cpu'"
-            )
-        return "cuda", int(idx_s)
-    raise ValueError(f"Invalid device={cfg.device!r}: expected 'auto', 'cuda[:N]', 'N', 'mps', 'metal', or 'cpu'")
-
-
 def _run_calibration_waves(
     *,
     cfg: CalibrationConfig,
@@ -161,6 +108,7 @@ def _run_calibration_waves(
         None,
     ],
     use_dense_on_layer: dict[int, bool] | None = None,
+    progress: Any | None = None,
 ) -> None:
     import torch
 
@@ -174,6 +122,7 @@ def _run_calibration_waves(
             moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
             cal_docs=cal_docs, device=device, lm_head_acc=lm_head_acc, lm_head_mod=lm_mod,
             use_dense_on_layer=use_dense_on_layer, exclude_proj=cfg.exclude_proj, on_wave_captured=on_wave,
+            progress=progress,
         )
         return
 
@@ -186,6 +135,7 @@ def _run_calibration_waves(
             cal_docs=cal_docs, device=device, use_dense_on_layer=use_dense_on_layer,
             exclude_proj=cfg.exclude_proj,
             lm_head_mod=lm_mod if w0 == 0 else None, lm_head_acc=lm_head_acc if w0 == 0 else None,
+            progress=progress,
         )
         on_wave(wave, H_cpu, moe_H_gu, moe_H_dn, moe_hits, wave_linears)
         H_cpu.clear()
@@ -310,13 +260,11 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
     stream_tag = " stream=on" if cfg.stream_layers else ""
     gpus_tag = f" gpus={cfg.gpus}" if cfg.gpus is not None else ""
     dev_tag = f" dev={device}" if getattr(device, "type", "") != "cuda" else ""
-    print(
+    load_msg = (
         f"utq: loaded {model_name} ({n_total}L, prefix={layer_pfx!r}, scope={effective_scope}, "
         f"moe_layers={sum(use_moe_on_layer.values())}) | "
         f"calib={len(cal_docs)} docs ({tot_cal_toks} tok, sha={cal_sha}, shuf={cfg.cal_shuffle_seed}) | "
-        f"{mode_tag} | wave={cfg.layers_per_wave}L{stream_tag}{gpus_tag}{dev_tag}",
-        file=sys.stderr,
-        flush=True,
+        f"{mode_tag} | wave={cfg.layers_per_wave}L{stream_tag}{gpus_tag}{dev_tag}"
     )
 
     if cfg.save_hessians_dir is not None:
@@ -331,43 +279,59 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
             capture_fisher=cfg.capture_lm_head_fisher,
         )
         captured_only_layers: list[int] = []
+        with EncodeProgressTUI(
+            title=model_name, subtitle=f"hessians-only · {effective_scope} · {len(cal_docs)} docs",
+            backend=str(device).upper(),
+            stages=[
+                StageSpec("capture", "Capture Hessians", total=len(layer_ids), unit="layers"),
+                StageSpec("finalize", "Write pack", total=0, unit=""),
+            ],
+            layer_ids=layer_ids, no_tui=cfg.no_tui, progress_jsonl=cfg.progress_jsonl,
+        ) as tui:
+            tui.log(load_msg)
+            tui.start_stage("capture")
 
-        def _persist_wave(
-            wave: list[int],
-            H_cpu: dict[tuple[int, str], Any],
-            moe_H_gu: dict[int, Any],
-            moe_H_dn: dict[int, Any],
-            moe_hits: dict[int, Any],
-            wave_linears: dict[int, list[tuple[str, str, str, Any]]],
-        ) -> None:
-            persist_wave_hessians_only(
-                save_dir,
-                wave,
-                use_moe_on_layer=use_moe_on_layer,
-                moe_specs=moe_specs,
-                H_cpu=H_cpu,
-                moe_H_gu=moe_H_gu,
-                moe_H_dn=moe_H_dn,
-                moe_hits=moe_hits,
-                wave_linears=wave_linears,
+            def _persist_wave(
+                wave: list[int],
+                H_cpu: dict[tuple[int, str], Any],
+                moe_H_gu: dict[int, Any],
+                moe_H_dn: dict[int, Any],
+                moe_hits: dict[int, Any],
+                wave_linears: dict[int, list[tuple[str, str, str, Any]]],
+            ) -> None:
+                persist_wave_hessians_only(
+                    save_dir,
+                    wave,
+                    use_moe_on_layer=use_moe_on_layer,
+                    moe_specs=moe_specs,
+                    H_cpu=H_cpu,
+                    moe_H_gu=moe_H_gu,
+                    moe_H_dn=moe_H_dn,
+                    moe_hits=moe_hits,
+                    wave_linears=wave_linears,
+                )
+                captured_only_layers.extend(wave)
+                for w_lid in wave:
+                    tui.layer_done(w_lid, stage_key="capture", plain_line="")
+
+            _run_calibration_waves(
+                cfg=cfg, model=model, layers_mod=layers_mod, layer_pfx=layer_pfx, target_layers=layer_ids,
+                use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs, moe_act_mode=moe_act_mode,
+                moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta, cal_docs=cal_docs,
+                device=device, lm_mod=lm_mod, lm_head_acc=lm_head_acc, on_wave=_persist_wave,
+                use_dense_on_layer=use_dense_on_layer, progress=tui,
             )
-            captured_only_layers.extend(wave)
-
-        _run_calibration_waves(
-            cfg=cfg, model=model, layers_mod=layers_mod, layer_pfx=layer_pfx, target_layers=layer_ids,
-            use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs, moe_act_mode=moe_act_mode,
-            moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta, cal_docs=cal_docs,
-            device=device, lm_mod=lm_mod, lm_head_acc=lm_head_acc, on_wave=_persist_wave,
-            use_dense_on_layer=use_dense_on_layer,
-        )
-        lm_status, pack_info = finalize_saved_hessian_pack(
-            save_dir, lm_head_acc=lm_head_acc, lm_pfx=lm_pfx, lm_reason=lm_reason,
-            model_dir_name=model_name, model_fingerprint=model_fp, scope=effective_scope,
-            layer_ids=captured_only_layers, n_total=n_total, cal_docs_n=len(cal_docs), cal_len=cfg.cal_len,
-            cal_file_name=cal_file_name, cal_file_sha256=cal_sha, cal_shuffle_seed=cfg.cal_shuffle_seed,
-            trust_remote_code=cfg.trust_remote_code, stream_layers=cfg.stream_layers, gpus=cfg.gpus,
-            mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template,
-        )
+            tui.finish_stage("capture")
+            tui.start_stage("finalize", detail="MANIFEST.sha256")
+            lm_status, pack_info = finalize_saved_hessian_pack(
+                save_dir, lm_head_acc=lm_head_acc, lm_pfx=lm_pfx, lm_reason=lm_reason,
+                model_dir_name=model_name, model_fingerprint=model_fp, scope=effective_scope,
+                layer_ids=captured_only_layers, n_total=n_total, cal_docs_n=len(cal_docs), cal_len=cfg.cal_len,
+                cal_file_name=cal_file_name, cal_file_sha256=cal_sha, cal_shuffle_seed=cfg.cal_shuffle_seed,
+                trust_remote_code=cfg.trust_remote_code, stream_layers=cfg.stream_layers, gpus=cfg.gpus,
+                mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template,
+            )
+            tui.finish_stage("finalize")
         return {
             "mode": "hessians_only",
             "format": "utq.hessian_pack.v1",
@@ -461,10 +425,9 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
         if not all_done:
             pending_layers.append(lid)
 
-    print(
+    verified_msg = (
         f"utq: {len(layer_ids) - len(pending_layers)}/{len(layer_ids)} layers already verified; "
-        f"running {len(pending_layers)} layers in waves of {cfg.layers_per_wave}",
-        file=sys.stderr, flush=True,
+        f"running {len(pending_layers)} layers in waves of {cfg.layers_per_wave}"
     )
 
     need_inline_lm = any(tr.lm_head_rx2 is not None for tr in target_rate_specs.values())
@@ -480,112 +443,153 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
     )
     H128 = make_hadamard_128(device, dtype=torch.float32)
 
-    written_hessian_layers: list[int] = []
-    if pending_layers:
-        with UtqCudaEncoder(device_id=primary_gid, n_slots=0, so_path=so_path) as enc:
-
-            def _quantize_wave(
-                wave: list[int],
-                H_cpu: dict[tuple[int, str], Any],
-                moe_H_gu: dict[int, Any],
-                moe_H_dn: dict[int, Any],
-                moe_hits: dict[int, Any],
-                wave_linears: dict[int, list[tuple[str, str, str, Any]]],
-            ) -> None:
-                for lid in wave:
-                    l_specs = wave_linears.get(lid) or dense_specs_by_layer.get(lid, [])
-                    if cfg.dense_hessian_dir is not None and l_specs:
-                        H_cpu.update(load_dense_hessians_for_layer(cfg.dense_hessian_dir, lid, l_specs))
-                    if use_moe_on_layer[lid] and l_specs:
-                        quantize_hybrid_wave_layer(
-                            cfg=cfg, enc=enc, lid=lid, mspec=moe_specs[lid], l_specs=l_specs,
-                            h_gu_raw=moe_H_gu.pop(lid), h_dn_raw=moe_H_dn.pop(lid), hits_l=moe_hits.pop(lid),
-                            H_cpu=H_cpu, H128=H128, device=device, plan_objs=plan_objs,
-                            proj_ov_maps=proj_ov_maps, make_prov=_make_prov, layer_results=layer_results,
-                        )
-                    elif use_moe_on_layer[lid]:
-                        quantize_moe_wave_layer(
-                            cfg=cfg, enc=enc, lid=lid, mspec=moe_specs[lid],
-                            h_gu_raw=moe_H_gu.pop(lid), h_dn_raw=moe_H_dn.pop(lid), hits_l=moe_hits.pop(lid),
-                            device=device, plan_objs=plan_objs, proj_ov_maps=proj_ov_maps,
-                            make_prov=_make_prov, layer_results=layer_results,
-                        )
-                    else:
-                        quantize_dense_wave_layer(
-                            cfg=cfg, enc=enc, lid=lid, l_specs=l_specs,
-                            H_cpu=H_cpu, H128=H128, device=device, plan_objs=plan_objs,
-                            proj_ov_maps=proj_ov_maps, make_prov=_make_prov, layer_results=layer_results,
-                            layer_mod=layers_mod[lid],
-                        )
-                    if cfg.save_hessians_dir is not None and (cfg.save_hessians_dir / f"layer_{lid:03d}.pt").is_file():
-                        written_hessian_layers.append(lid)
-
-            _run_calibration_waves(
-                cfg=cfg, model=model, layers_mod=layers_mod, layer_pfx=layer_pfx,
-                target_layers=pending_layers, use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs,
-                moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
-                cal_docs=cal_docs, device=device, lm_mod=lm_mod, lm_head_acc=lm_head_acc, on_wave=_quantize_wave,
-                use_dense_on_layer=hook_dense_on_layer,
-            )
-    elif force_lm_cap and lm_head_acc is not None and lm_mod is not None:
-        if cfg.stream_layers:
-            stream_calibrate_layers(
-                model=model, layers_mod=layers_mod, layer_pfx=layer_pfx, capture_layer_ids=[],
-                layers_per_wave=cfg.layers_per_wave, use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs,
-                moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
-                cal_docs=cal_docs, device=device, lm_head_acc=lm_head_acc, lm_head_mod=lm_mod,
-                on_wave_captured=lambda *_a: None,
-            )
-        else:
-            capture_lm_head_only(
-                model=model, cal_docs=cal_docs, device=device, lm_head_mod=lm_mod, lm_head_acc=lm_head_acc
-            )
-
-    if cfg.save_hessians_dir is not None and (written_hessian_layers or lm_head_acc is not None):
-        finalize_saved_hessian_pack(
-            cfg.save_hessians_dir,
-            lm_head_acc=lm_head_acc, lm_pfx=lm_pfx, lm_reason=lm_reason,
-            model_dir_name=model_name, model_fingerprint=model_fp, scope=effective_scope,
-            layer_ids=written_hessian_layers, n_total=n_total, cal_docs_n=len(cal_docs), cal_len=cfg.cal_len,
-            cal_file_name=cal_file_name, cal_file_sha256=cal_sha, cal_shuffle_seed=cfg.cal_shuffle_seed,
-            trust_remote_code=cfg.trust_remote_code, stream_layers=cfg.stream_layers, gpus=cfg.gpus,
-            mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template,
+    need_inline_aux = any(tr.lm_head_rx2 is not None or tr.embed_rx2 is not None for tr in target_rate_specs.values())
+    cal_stages = [StageSpec("calibrate", "Calibrate waves", total=len(layer_ids), unit="layers")]
+    if need_inline_aux:
+        n_aux_t = sum(
+            int(tr.lm_head_rx2 is not None) + int(tr.embed_rx2 is not None)
+            for tr in target_rate_specs.values()
         )
+        cal_stages.append(StageSpec("lm_head", "Embed / LM head", total=n_aux_t, unit="shards"))
+    if cfg.finalize:
+        cal_stages.append(StageSpec("finalize", "Finalize", total=len(cfg.out_dirs), unit="targets"))
+    be_lbl = f"CUDA ({','.join(f'GPU{g}' for g in cfg.gpus)})" if cfg.gpus else str(device).upper()
 
-    aux_by_target = quantize_calibrated_lm_heads(
-        cfg=cfg, target_rate_specs=target_rate_specs, lm_head_acc=lm_head_acc,
-        primary_gid=primary_gid, so_path=so_path, model_fp=model_fp, enc_tag=enc_tag,
-    )
+    written_hessian_layers: list[int] = []
+    with EncodeProgressTUI(
+        title=model_name, subtitle=f"{effective_scope} · {len(cfg.out_dirs)} target(s) · {len(cal_docs)} docs",
+        backend=be_lbl, stages=cal_stages, layer_ids=layer_ids,
+        no_tui=cfg.no_tui, progress_jsonl=cfg.progress_jsonl,
+    ) as tui:
+        tui.log(load_msg)
+        tui.log(verified_msg)
+        tui.start_stage("calibrate")
+        pending_set = set(pending_layers)
+        resumed_done = [
+            lid for lid in layer_ids if lid not in pending_set and all(lid in skipped_map[r] for r in cfg.out_dirs)
+        ]
+        pooled_done = [lid for lid in layer_ids if lid not in pending_set and lid not in set(resumed_done)]
+        if resumed_done:
+            tui.mark_layers(resumed_done, "resumed", stage_key="calibrate")
+        if pooled_done:
+            tui.mark_layers(pooled_done, "pooled", stage_key="calibrate")
 
-    elapsed_tot = time.time() - t_start
-    summaries: dict[str, dict[str, Any]] = {}
-    for rspec, odir in cfg.out_dirs.items():
-        aux_res = aux_by_target.get(rspec)
-        if not cfg.finalize:
-            s_unfin: dict[str, Any] = {
-                "format": "utq.v1", "finalized": False, "out_dir": str(odir), "rate_spec": rspec,
-                "encoded_layers": len(layer_results[rspec]), "skipped_resumed_layers": skipped_map[rspec],
-                "reused_pool_layers": reused_map[rspec], "trust_remote_code": bool(cfg.trust_remote_code),
-                "total_elapsed_s": round(elapsed_tot, 2),
-            }
-            if aux_res:
-                s_unfin["embed_lm_head"] = aux_res
-            summaries[rspec] = s_unfin
-        else:
-            extra_c: dict[str, Any] = {
-                "block_ldl": cfg.block_ldl, "damp": cfg.damp, "warm_steps": cfg.warm_steps,
-                "seed": format_seed_hex(cfg.seed), "rate_spec": rspec,
-                "cal_docs": len(cal_docs), "cal_len": cfg.cal_len, "cal_file": cal_file_name,
-                "cal_file_sha256": cal_sha, "cal_shuffle_seed": cfg.cal_shuffle_seed,
-                "trust_remote_code": bool(cfg.trust_remote_code), "stream_layers": bool(cfg.stream_layers),
-                "skipped_resumed_layers": skipped_map[rspec], "reused_pool_layers": reused_map[rspec],
-                "encoded_layers": len(layer_results[rspec]), "copied_metadata": copied_meta_map[rspec],
-            }
-            if aux_res:
-                extra_c["embed_lm_head"] = aux_res
-            summaries[rspec] = finalize_utq_dir(
-                odir, model_dir=cfg.model_dir, extra_config=extra_c, plan=plan_objs[rspec],
-                expected_layers=layer_ids, layer_results_override=layer_results[rspec],
-                elapsed_s=elapsed_tot, require_license=cfg.require_license,
+        if pending_layers:
+            with UtqCudaEncoder(device_id=primary_gid, n_slots=0, so_path=so_path) as enc:
+
+                def _quantize_wave(
+                    wave: list[int],
+                    H_cpu: dict[tuple[int, str], Any],
+                    moe_H_gu: dict[int, Any],
+                    moe_H_dn: dict[int, Any],
+                    moe_hits: dict[int, Any],
+                    wave_linears: dict[int, list[tuple[str, str, str, Any]]],
+                ) -> None:
+                    for lid in wave:
+                        l_specs = wave_linears.get(lid) or dense_specs_by_layer.get(lid, [])
+                        if cfg.dense_hessian_dir is not None and l_specs:
+                            H_cpu.update(load_dense_hessians_for_layer(cfg.dense_hessian_dir, lid, l_specs))
+                        if use_moe_on_layer[lid] and l_specs:
+                            quantize_hybrid_wave_layer(
+                                cfg=cfg, enc=enc, lid=lid, mspec=moe_specs[lid], l_specs=l_specs,
+                                h_gu_raw=moe_H_gu.pop(lid), h_dn_raw=moe_H_dn.pop(lid), hits_l=moe_hits.pop(lid),
+                                H_cpu=H_cpu, H128=H128, device=device, plan_objs=plan_objs,
+                                proj_ov_maps=proj_ov_maps, make_prov=_make_prov, layer_results=layer_results,
+                                progress=tui,
+                            )
+                        elif use_moe_on_layer[lid]:
+                            quantize_moe_wave_layer(
+                                cfg=cfg, enc=enc, lid=lid, mspec=moe_specs[lid],
+                                h_gu_raw=moe_H_gu.pop(lid), h_dn_raw=moe_H_dn.pop(lid), hits_l=moe_hits.pop(lid),
+                                device=device, plan_objs=plan_objs, proj_ov_maps=proj_ov_maps,
+                                make_prov=_make_prov, layer_results=layer_results, progress=tui,
+                            )
+                        else:
+                            quantize_dense_wave_layer(
+                                cfg=cfg, enc=enc, lid=lid, l_specs=l_specs,
+                                H_cpu=H_cpu, H128=H128, device=device, plan_objs=plan_objs,
+                                proj_ov_maps=proj_ov_maps, make_prov=_make_prov, layer_results=layer_results,
+                                layer_mod=layers_mod[lid], progress=tui,
+                            )
+                        if cfg.save_hessians_dir is not None and (cfg.save_hessians_dir / f"layer_{lid:03d}.pt").is_file():
+                            written_hessian_layers.append(lid)
+
+                _run_calibration_waves(
+                    cfg=cfg, model=model, layers_mod=layers_mod, layer_pfx=layer_pfx,
+                    target_layers=pending_layers, use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs,
+                    moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
+                    cal_docs=cal_docs, device=device, lm_mod=lm_mod, lm_head_acc=lm_head_acc, on_wave=_quantize_wave,
+                    use_dense_on_layer=hook_dense_on_layer, progress=tui,
+                )
+        elif force_lm_cap and lm_head_acc is not None and lm_mod is not None:
+            if cfg.stream_layers:
+                stream_calibrate_layers(
+                    model=model, layers_mod=layers_mod, layer_pfx=layer_pfx, capture_layer_ids=[],
+                    layers_per_wave=cfg.layers_per_wave, use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs,
+                    moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
+                    cal_docs=cal_docs, device=device, lm_head_acc=lm_head_acc, lm_head_mod=lm_mod,
+                    on_wave_captured=lambda *_a: None, progress=tui,
+                )
+            else:
+                capture_lm_head_only(
+                    model=model, cal_docs=cal_docs, device=device, lm_head_mod=lm_mod, lm_head_acc=lm_head_acc
+                )
+        tui.finish_stage("calibrate")
+
+        if cfg.save_hessians_dir is not None and (written_hessian_layers or lm_head_acc is not None):
+            finalize_saved_hessian_pack(
+                cfg.save_hessians_dir,
+                lm_head_acc=lm_head_acc, lm_pfx=lm_pfx, lm_reason=lm_reason,
+                model_dir_name=model_name, model_fingerprint=model_fp, scope=effective_scope,
+                layer_ids=written_hessian_layers, n_total=n_total, cal_docs_n=len(cal_docs), cal_len=cfg.cal_len,
+                cal_file_name=cal_file_name, cal_file_sha256=cal_sha, cal_shuffle_seed=cfg.cal_shuffle_seed,
+                trust_remote_code=cfg.trust_remote_code, stream_layers=cfg.stream_layers, gpus=cfg.gpus,
+                mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template,
             )
-    return summaries
+
+        if need_inline_aux:
+            tui.start_stage("lm_head")
+        aux_by_target = quantize_calibrated_lm_heads(
+            cfg=cfg, target_rate_specs=target_rate_specs, lm_head_acc=lm_head_acc,
+            primary_gid=primary_gid, so_path=so_path, model_fp=model_fp, enc_tag=enc_tag,
+        )
+        if need_inline_aux:
+            tui.finish_stage("lm_head", done=len(aux_by_target))
+
+        elapsed_tot = time.time() - t_start
+        summaries: dict[str, dict[str, Any]] = {}
+        if cfg.finalize:
+            tui.start_stage("finalize")
+        for idx_t, (rspec, odir) in enumerate(cfg.out_dirs.items(), 1):
+            aux_res = aux_by_target.get(rspec)
+            if not cfg.finalize:
+                s_unfin: dict[str, Any] = {
+                    "format": "utq.v1", "finalized": False, "out_dir": str(odir), "rate_spec": rspec,
+                    "encoded_layers": len(layer_results[rspec]), "skipped_resumed_layers": skipped_map[rspec],
+                    "reused_pool_layers": reused_map[rspec], "trust_remote_code": bool(cfg.trust_remote_code),
+                    "total_elapsed_s": round(elapsed_tot, 2),
+                }
+                if aux_res:
+                    s_unfin["embed_lm_head"] = aux_res
+                summaries[rspec] = s_unfin
+            else:
+                extra_c: dict[str, Any] = {
+                    "block_ldl": cfg.block_ldl, "damp": cfg.damp, "warm_steps": cfg.warm_steps,
+                    "seed": format_seed_hex(cfg.seed), "rate_spec": rspec,
+                    "cal_docs": len(cal_docs), "cal_len": cfg.cal_len, "cal_file": cal_file_name,
+                    "cal_file_sha256": cal_sha, "cal_shuffle_seed": cfg.cal_shuffle_seed,
+                    "trust_remote_code": bool(cfg.trust_remote_code), "stream_layers": bool(cfg.stream_layers),
+                    "skipped_resumed_layers": skipped_map[rspec], "reused_pool_layers": reused_map[rspec],
+                    "encoded_layers": len(layer_results[rspec]), "copied_metadata": copied_meta_map[rspec],
+                }
+                if aux_res:
+                    extra_c["embed_lm_head"] = aux_res
+                summaries[rspec] = finalize_utq_dir(
+                    odir, model_dir=cfg.model_dir, extra_config=extra_c, plan=plan_objs[rspec],
+                    expected_layers=layer_ids, layer_results_override=layer_results[rspec],
+                    elapsed_s=elapsed_tot, require_license=cfg.require_license,
+                )
+                tui.update_stage("finalize", done=idx_t, detail=rspec)
+        if cfg.finalize:
+            tui.finish_stage("finalize")
+        return summaries

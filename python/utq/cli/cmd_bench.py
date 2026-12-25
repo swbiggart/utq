@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .._cli_util import CliUsageError
+from .._cli_util import CliUsageError, add_global_flags
 from .cmd_doctor import detect_hardware
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -400,4 +400,5 @@ def register_bench_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--api-key", default=None, help="Optional Bearer API key")
     p.add_argument("--timeout", type=int, default=180, help="Per-request HTTP timeout in seconds (default: 180)")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON receipt")
+    add_global_flags(p)
     p.set_defaults(func=_cmd_bench)

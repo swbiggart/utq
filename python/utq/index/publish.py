@@ -12,28 +12,15 @@ from typing import Any, Callable
 from .._core.compat import check_sources_compatible, shard_compat_fingerprint_from_header
 from ..pack.index_schemas import budget_component_warnings
 from ..pack import (
-    is_valid_hf_repo_id,
-    validate_recipe_doc,
-    verify_utq_safetensors,
-    verify_utq_safetensors_header,
+    is_valid_hf_repo_id, validate_recipe_doc, verify_utq_safetensors, verify_utq_safetensors_header,
 )
 from ._helpers import (
-    _check_all_layer_metadata_consistency,
-    _collect_shard_metadata,
-    _contained_shard_path,
-    _extract_source_proj_cb_rate,
-    _map_unique_4d_roles,
-    _needed_sources_for_layer,
-    _plan_unique_layer_destinations,
-    _resolve_required_overlay_base_sha,
-    _sha256_file,
-    _verify_base_dir_identity,
-    _verify_declared_wfp,
-    _verify_source_provenance_symmetric,
-    _verify_remote_shard_pin,
-    _verify_shard_tensor_layer_binding,
-    _verify_whole_layer_shard,
-    _write_config_and_index,
+    _check_all_layer_metadata_consistency, _collect_shard_metadata, _contained_shard_path,
+    _extract_source_proj_cb_rate, _map_unique_4d_roles, _needed_sources_for_layer,
+    _plan_unique_layer_destinations, _resolve_required_overlay_base_sha, _sha256_file,
+    _verify_base_dir_identity, _verify_declared_wfp, _verify_remote_shard_pin,
+    _verify_shard_tensor_layer_binding, _verify_source_provenance_symmetric,
+    _verify_whole_layer_shard, _write_config_and_index,
 )
 from ._sanitize import _sanitize_component_entry, _sanitize_recipe_for_hf  # noqa: F401
 from .mix import _mix_combined_shard
@@ -381,6 +368,12 @@ def publish_recipe_to_hf(
     else:
         recipe = json.loads(pathlib.Path(recipe_or_path).expanduser().read_text(encoding="utf-8"))
     validate_recipe_doc(recipe, allow_local=allow_local, allow_redacted=False)
+    jp = recipe.get("joint_plan")
+    if isinstance(jp, dict) and (jp.get("has_explicit_dense") or jp.get("embed") is not None or jp.get("lm_head") is not None):
+        raise ValueError(
+            "publish_recipe_to_hf does not yet support joint_plan recipes with explicit dense/embed/lm_head donors; "
+            "use local `utq mix --recipe <file> -o <dir>` instead."
+        )
     if not is_valid_hf_repo_id(repo_id):
         raise ValueError(f"Invalid target HF repo_id={repo_id!r}; expected safe 'owner/repo'")
 
@@ -497,6 +490,7 @@ def publish_recipe_to_hf(
     shard_sha_map: dict[str, str] = {}
     total_bytes = 0
     any_ragged = False
+    has_rate_1p0 = False
     layer_metas: list[tuple[str, dict[str, Any]]] = []
     repo_info_cache: dict[tuple[str, str], dict[str, tuple[int, str | None]] | None] = {}
 
@@ -552,9 +546,17 @@ def publish_recipe_to_hf(
                 _verify_base_dir_identity(eff_base_dir, [layer_metas[-1]], base_cache=base_cache)
             if int(vinfo.get("n_trellis_flat", 0)) > 0:
                 any_ragged = True
+            sh_meta = dict(vinfo.get("metadata") or {})
+            try:
+                if "rate_1p0" in json.loads(sh_meta.get("required_features_json", "[]")):
+                    has_rate_1p0 = True
+            except Exception:
+                pass
             shard_sha_map[fn] = sha_now
             total_bytes += dst_p.stat().st_size
             sh_tensors, sh_wmap = _collect_shard_metadata(dst_p, vinfo)
+            if any(isinstance(t, dict) and (t.get("bpw_x2") == 2 or 2 in (t.get("expert_bpw_x2") or ())) for t in sh_tensors.values()):
+                has_rate_1p0 = True
             tensors_cfg.update(sh_tensors)
             weight_map.update(sh_wmap)
 
@@ -566,7 +568,7 @@ def publish_recipe_to_hf(
             tmp_dir, base_model=str(clean_recipe.get("base_model") or ""),
             base_revision=str(clean_recipe.get("base_revision") or f"utq-compat:{compat_fp[:16]}"),
             compat_fp=compat_fp, recipe_sha=pub_recipe_sha, base_manifest_sha=eff_base_msha,
-            any_ragged=any_ragged, tensors_cfg=tensors_cfg, weight_map=weight_map,
+            any_ragged=any_ragged, has_rate_1p0=has_rate_1p0, tensors_cfg=tensors_cfg, weight_map=weight_map,
             shard_sha_map=shard_sha_map, total_bytes=total_bytes,
         )
         rfile = tmp_dir / "utq_recipe.json"

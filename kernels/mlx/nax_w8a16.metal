@@ -62,7 +62,7 @@
     constexpr uint nvec4       = 4u * uint(RATE_X2);
     constexpr uint k_even      = uint(RATE_X2) >> 1;
     constexpr uint k_odd       = (uint(RATE_X2) + 1u) >> 1;
-    constexpr bool TWO_WORD    = (RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
+    constexpr bool TWO_WORD    = (RATE_X2 == 2 || RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
     constexpr bool NONZERO_OFF = (RATE_X2 != 9);
     constexpr uint NTHREADS    = uint(KS_TG) * 32u;
     // Apple M5 NAX minimum hardware tile is 16x16, so BM=8, BN=32 still has cooperative capacity 16

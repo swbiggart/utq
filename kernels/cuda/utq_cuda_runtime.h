@@ -19,6 +19,10 @@
 extern "C" {
 #endif
 
+#ifndef UTQ_CUDA_ABI_VERSION
+#define UTQ_CUDA_ABI_VERSION        2u
+#endif
+
 // Named execution modes (ABI-stable `uint32_t` values).
 // Note: CUDA dense and CUDA MoE preserve their distinct numeric prefill mode assignments:
 //   - Dense: 0 = decode, 1 = BF16 TC prefill, 2 = INT8 TC prefill
@@ -28,10 +32,19 @@ extern "C" {
 #endif
 #define UTQ_CUDA_DENSE_PREFILL_BF16 1u
 #define UTQ_CUDA_DENSE_PREFILL_INT8 2u
+#ifndef UTQ_CUDA_DENSE_DECODE_EXACT
+#define UTQ_CUDA_DENSE_DECODE_EXACT 3u
+#endif
+#ifndef UTQ_CUDA_DENSE_PREFILL_FP8
+#define UTQ_CUDA_DENSE_PREFILL_FP8  4u
+#endif
 #define UTQ_CUDA_MOE_PREFILL_INT8   1u
 #define UTQ_CUDA_MOE_PREFILL_BF16   2u
 #ifndef UTQ_CUDA_MOE_DECODE_EXACT
 #define UTQ_CUDA_MOE_DECODE_EXACT   3u
+#endif
+#ifndef UTQ_CUDA_MOE_PREFILL_FP8
+#define UTQ_CUDA_MOE_PREFILL_FP8    4u
 #endif
 
 // Named activation modes (`act_mode`).
@@ -58,6 +71,9 @@ extern "C" {
 //   -4 = CUDA runtime / kernel launch error
 
 typedef struct UtqCudaCtx UtqCudaCtx;
+
+// Return runtime ABI version (`UTQ_CUDA_ABI_VERSION`).
+UTQ_API uint32_t    utq_cuda_abi_version(void);
 
 // Initialize a UTQ CUDA runtime context bound to `device_id` (0..N-1).
 UTQ_API UtqCudaCtx* utq_cuda_init(int device_id, char* err_buf, size_t err_cap);
@@ -115,6 +131,34 @@ UTQ_API int utq_cuda_load_moe_shard_tp(
     uint32_t codebook_id,
     char* err_buf,
     size_t err_cap
+);
+
+// Load an exact zero-requantization tile-aligned intermediate slice `[i_lo, i_lo + i_len)` of a
+// `utq.v1` MoE layer shard onto CUDA VRAM (supports non-uniform TP splits such as I=2304 at TP=4:
+// 640/640/512/512). Pass `i_lo=0, i_len=0` for the full unsharded layer.
+// Fails closed unless `i_lo % 128 == 0`, `i_len >= 128`, `i_len % 128 == 0`, and `i_lo + i_len <= I`.
+UTQ_API int utq_cuda_load_moe_shard_slice(
+    UtqCudaCtx* ctx,
+    uint32_t layer_idx,
+    const char* shard_path,
+    uint32_t i_lo,
+    uint32_t i_len,
+    uint32_t bpw_x2,
+    uint32_t codebook_id,
+    char* err_buf,
+    size_t err_cap
+);
+
+// Return 1 if `layer_idx` is loaded in `ctx`, 0 otherwise.
+UTQ_API int utq_cuda_has_layer(const UtqCudaCtx* ctx, uint32_t layer_idx);
+
+// Pre-warm MoE decode scratch for `(max_tokens * topk, H, I)` ahead of CUDA Graph capture.
+UTQ_API int utq_cuda_warm_decode_scratch(
+    UtqCudaCtx* ctx,
+    uint32_t max_tokens,
+    uint32_t topk,
+    uint32_t H,
+    uint32_t I
 );
 
 // Load a single named 2D dense projection (`proj_prefix`, e.g. `model.language_model.layers.0.mlp.gate_proj`)
@@ -292,6 +336,23 @@ UTQ_API int utq_cuda_dequant_dense_bf16(
     uint16_t* d_w_bf16
 );
 
+// Dequantize canonical [pad_n/32, pad_k/8, 4*rate_x2] trellis weights directly to unrotated
+// row-major BF16 [orig_n, orig_k] = ((W_rot @ H128) * s_u) * s_row (all 16 valid (cb, rate) pairs).
+UTQ_API int utq_cuda_dequant_trellis_to_bf16(
+    UtqCudaCtx* ctx,
+    void* cuda_stream,
+    const uint32_t* d_trellis_u32,
+    const float* d_srow_f32,
+    const uint32_t* d_su_u32,
+    uint32_t cb_id,
+    uint32_t rate_x2,
+    uint32_t pad_n,
+    uint32_t pad_k,
+    uint32_t orig_n,
+    uint32_t orig_k,
+    uint16_t* d_out_bf16
+);
+
 // Fused multi-projection dense decode writing directly to strided BF16 output:
 //   For each i in [0..num_projs-1]:
 //     d_y_bf16[m, col_offsets[i] : col_offsets[i] + orig_ns[i]] = (X[m, :orig_k] @ W_i^T)[:orig_ns[i]]
@@ -347,6 +408,116 @@ UTQ_API int utq_cuda_embed_lookup_bf16(
     uint32_t orig_v,
     uint32_t orig_k,
     uint16_t* d_out_bf16
+);
+
+// Element-wise in-place residual add: d_dst[i] += d_add_bf16[i] for i in [0, n).
+// `dst_is_bf16 != 0` writes BF16; `dst_is_bf16 == 0` writes F32. CUDA-Graph capture-safe.
+UTQ_API int utq_cuda_add_bf16_into_dev(
+    void* cuda_stream,
+    const uint16_t* d_add_bf16,
+    void* d_dst,
+    uint32_t dst_is_bf16,
+    uint64_t n
+);
+
+// Load all dense `*.trellis` projections from a single utq.v1 bundle safetensors into ctx (returns count loaded or <0).
+UTQ_API int utq_cuda_load_dense_bundle(
+    UtqCudaCtx* ctx,
+    const char* bundle_path,
+    char* err_buf,
+    size_t err_cap
+);
+
+// Exact zero-requantization tile-aligned slice descriptor for `utq_cuda_load_dense_bundle_slices`:
+//   - `row_lo`, `row_len`: 32-row aligned slice along output N (`row_len == 0` loads full `[0, N)`).
+//   - `col_lo`, `col_len`: 128-col aligned slice along input K (`col_len == 0` loads full `[0, K)`).
+typedef struct UtqDenseSliceSpec {
+    const char* proj_name;
+    uint32_t    row_lo;
+    uint32_t    row_len;
+    uint32_t    col_lo;
+    uint32_t    col_len;
+} UtqDenseSliceSpec;
+
+// Open `bundle_path` once and upload only the requested tile-aligned dense slices for this TP rank.
+// Missing projections in `bundle_path` receive `-1` in `out_handles[i]` without error.
+// Returns number of slices loaded (>= 0), or < 0 on error.
+UTQ_API int utq_cuda_load_dense_bundle_slices(
+    UtqCudaCtx* ctx,
+    const char* bundle_path,
+    const UtqDenseSliceSpec* specs,
+    uint32_t num_specs,
+    int* out_handles,
+    char* err_buf,
+    size_t err_cap
+);
+
+// Look up a dense projection handle by name loaded via `utq_cuda_load_dense_bundle` (-1 if not found).
+UTQ_API int utq_cuda_dense_handle(const UtqCudaCtx* ctx, const char* proj_name);
+
+// General strided UTQ dense linear: y[r, y_col..y_col+orig_n) = x[r, 0..orig_k) @ W^T.
+// Supports strided BF16 x (x_ld >= K), strided BF16/F32 y (y_ld, y_col), decode and BF16/FP8 prefill.
+// `prefill_mode`:
+//   - `UTQ_EXEC_DECODE` (0): fast decode path for all `m`
+//   - `UTQ_CUDA_DENSE_PREFILL_BF16` (1): cuBLAS BF16 TC prefill (falls back to UTQ BF16 TC)
+//   - `UTQ_CUDA_DENSE_DECODE_EXACT` (3): exact M=1-invariant scalar reduction order (for batch-invariant verify)
+//   - `UTQ_CUDA_DENSE_PREFILL_FP8` (4): cuBLASLt FP8 E4M3 TC on SM89+ when enabled, else cuBLAS BF16 TC
+//     (or UTQ FP8/BF16 TC fallback); setting `UTQ_CUDA_DENSE_FP8=0` forces BF16 across all dense prefill paths.
+// CUDA-Graph capture-safe for decode and exact paths (`m <= 64`, `UTQ_EXEC_DECODE`, or `UTQ_CUDA_DENSE_DECODE_EXACT`)
+// after `utq_cuda_load_dense_bundle` / `utq_cuda_load_dense_bundle_slices`; fails closed (-1) if capture reaches
+// the cuBLAS / large-M prefill path (`m > 64` in BF16/FP8 prefill modes).
+// Graph replay ownership: once any dense entry point is captured on a stream, external graph replay
+// bypasses runtime entry checks and MUST execute on that same captured stream (never replayed on a
+// different stream or concurrently with eager dense calls on another stream).
+UTQ_API int utq_cuda_dense_linear_dev(
+    UtqCudaCtx* ctx,
+    void* cuda_stream,
+    int proj_handle,
+    const uint16_t* d_x_bf16,
+    uint32_t x_ld,
+    void* d_y,
+    uint32_t y_ld,
+    uint32_t y_col,
+    uint32_t y_is_f32,
+    uint32_t m,
+    uint32_t orig_k,
+    uint32_t orig_n,
+    uint32_t prefill_mode
+);
+
+// Extended loaded MoE layer dimensions: physical (E, H, I), logical (orig_H, orig_I), and pre-slice full_I.
+UTQ_API int utq_cuda_layer_dims_ex(
+    const UtqCudaCtx* ctx,
+    uint32_t layer_idx,
+    uint32_t* out_experts,
+    uint32_t* out_hidden,
+    uint32_t* out_inter,
+    uint32_t* out_orig_hidden,
+    uint32_t* out_orig_inter,
+    uint32_t* out_full_inter
+);
+
+// Extended dense projection dimensions: physical (N, K), logical (orig_N, orig_K), and pre-slice (full_N, full_K).
+UTQ_API int utq_cuda_dense_dims_ex(
+    const UtqCudaCtx* ctx,
+    int proj_handle,
+    uint32_t* out_n,
+    uint32_t* out_k,
+    uint32_t* out_orig_n,
+    uint32_t* out_orig_k,
+    uint32_t* out_full_n,
+    uint32_t* out_full_k
+);
+
+// Element-wise SwiGLU on BF16 tensors: out[i] = silu(clamp(g[i], limit)) * clamp(u[i], -limit, limit).
+// `limit <= 0.0f` disables clamping. CUDA-Graph capture-safe.
+UTQ_API int utq_cuda_swiglu_bf16_dev(
+    void* cuda_stream,
+    const uint16_t* d_g_bf16,
+    const uint16_t* d_u_bf16,
+    uint16_t* d_out_bf16,
+    uint64_t numel,
+    float limit
 );
 
 #ifdef __cplusplus

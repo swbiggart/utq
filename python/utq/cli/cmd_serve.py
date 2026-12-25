@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-from .._cli_util import CliUsageError
+from .._cli_util import CliUsageError, add_global_flags
 from .._core.env import env_copy
 from .._ple_policy import resolve_vllm_ple_mmap
 from .cmd_doctor import detect_hardware
@@ -74,6 +74,17 @@ def _build_serve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], list[st
     env_overrides: dict[str, str] = {}
     warnings: list[str] = []
     extra = list(getattr(args, "extra_arg", None) or [])
+    raw_engram_dir = getattr(args, "engram_dir", None)
+    if raw_engram_dir is not None:
+        if backend not in ("omlx", "mlx"):
+            raise CliUsageError(
+                f"--engram-dir is only supported with --backend omlx or --backend mlx "
+                f"(backend {backend!r} does not load external Engram offload)"
+            )
+        cleaned_ed = str(raw_engram_dir).strip()
+        if not cleaned_ed:
+            raise CliUsageError("--engram-dir must not be empty")
+        env_overrides["UTQ_ENGRAM_DIR"] = str(pathlib.Path(cleaned_ed).expanduser())
 
     if host not in _LOOPBACK_HOSTS and not args.api_key:
         warnings.append(
@@ -217,8 +228,14 @@ def register_serve_parser(sub: argparse._SubParsersAction) -> None:
         default="auto",
         help="Disk-backed mmap NF4 PLE mode on Linux (auto enables below 24 GiB RAM with --enforce-eager)",
     )
+    p.add_argument(
+        "--engram-dir",
+        default=None,
+        help="External directory holding shared external Engram safetensors shards (sets UTQ_ENGRAM_DIR)",
+    )
     p.add_argument("--api-key", default=None, help="Optional API key for vLLM serving (redacted from logs/JSON)")
     p.add_argument("--extra-arg", action="append", default=[], help="Extra argument forwarded to backend (repeatable)")
     p.add_argument("--dry-run", action="store_true", help="Print resolved command and exit without starting server")
     p.add_argument("--json", action="store_true", help="Emit JSON output (requires --dry-run)")
+    add_global_flags(p)
     p.set_defaults(func=_cmd_serve)

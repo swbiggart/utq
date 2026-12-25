@@ -8,7 +8,7 @@
     constexpr uint nvec4       = 4u * uint(RATE_X2);
     constexpr uint k_even      = uint(RATE_X2) >> 1;
     constexpr uint k_odd       = (uint(RATE_X2) + 1u) >> 1;
-    constexpr bool TWO_WORD    = (RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
+    constexpr bool TWO_WORD    = (RATE_X2 == 2 || RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
     constexpr bool NONZERO_OFF = (RATE_X2 != 9);
     constexpr uint LD          = 36u;
 
@@ -106,7 +106,7 @@
     constexpr uint nwords      = 4u * uint(RATE_X2);
     constexpr uint k_even      = uint(RATE_X2) >> 1;
     constexpr uint k_odd       = (uint(RATE_X2) + 1u) >> 1;
-    constexpr bool TWO_WORD    = (RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
+    constexpr bool TWO_WORD    = (RATE_X2 == 2 || RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
     constexpr bool NONZERO_OFF = (RATE_X2 != 9);
 
     const uint n_cb   = params[0];
@@ -199,7 +199,7 @@
     constexpr uint nvec4       = 4u * uint(RATE_X2);
     constexpr uint k_even      = uint(RATE_X2) >> 1;
     constexpr uint k_odd       = (uint(RATE_X2) + 1u) >> 1;
-    constexpr bool TWO_WORD    = (RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
+    constexpr bool TWO_WORD    = (RATE_X2 == 2 || RATE_X2 == 3 || RATE_X2 == 4 || RATE_X2 == 5 || RATE_X2 == 6 || RATE_X2 == 8);
     constexpr bool NONZERO_OFF = (RATE_X2 != 9);
     constexpr uint LD          = 132u;
 

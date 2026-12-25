@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from .._cli_util import GIB, sgr, terminal_width, use_color
+from .._core.encode_tui import _build_layer_ruler
 
 _RICH_MIN_WIDTH = 80
 _SPARK_CHUNK = 64
 
 # Restrained height-graded bpw visual grammar using standard 16 ANSI colors.
 _RATE_STYLE: dict[int, tuple[str, str]] = {
+    2: ("dim", "▁"),           # 1.0 bpw
     3: ("dim", "▁"),           # 1.5 bpw
     4: ("dim", "▂"),           # 2.0 bpw
     5: ("cyan", "▂"),          # 2.5 bpw
@@ -62,36 +64,6 @@ def _extract_layer_entries(plan: dict[str, Any]) -> list[tuple[int, int, bool, t
                     is_mixed = True
         out.append((lid, rx2, is_mixed, (lo, hi)))
     return out
-
-
-def _build_layer_ruler(layer_ids: list[int]) -> str:
-    """Build a compact column-aligned ruler (`0, 16, 32, 48, last`) for up to 64 layers."""
-    n = len(layer_ids)
-    if n == 0:
-        return ""
-    buf = [" "] * n
-    placed_until = -1
-
-    def _place(pos: int, label: str) -> None:
-        nonlocal placed_until
-        if pos < 0 or pos + len(label) > n:
-            return
-        if pos <= placed_until:
-            return
-        for j, ch in enumerate(label):
-            buf[pos + j] = ch
-        placed_until = pos + len(label)
-
-    for offset in range(0, n, 16):
-        _place(offset, str(layer_ids[offset]))
-
-    if n > 1:
-        last_lbl = str(layer_ids[-1])
-        last_pos = n - len(last_lbl)
-        if last_pos > placed_until:
-            _place(last_pos, last_lbl)
-
-    return "".join(buf).rstrip()
 
 
 def _render_memory_bar(
@@ -170,8 +142,16 @@ def _render_plan_single_plain(
         f"Model:      {plan['model_dir_name']}",
         f"Target:     {target_str}",
         f"Resident:   {res_g:.2f} GiB ({', '.join(parts)})",
-        f"Bitrate:    {avg_bpw:.2f} bpw average ({n_layers} layers{dist_note})",
+        f"Weighted avg bpw: {avg_bpw:.2f} bpw ({n_layers} layers{dist_note})",
     ]
+    if isinstance(plan.get("memory_budget"), dict):
+        mb = plan["memory_budget"]
+        lines.append(
+            f"Hardware:   TP={mb['tensor_parallel_size']} x {mb['device_memory_bytes'] / GIB:.1f} GiB "
+            f"(util={mb['gpu_memory_utilization']:.2f}, max_len={mb['max_model_len']}, "
+            f"kv={mb['kv_cache_dtype']}, safe_w={mb['safe_weight_budget_bytes'] / GIB:.2f} GiB, "
+            f"margin={mb['fits_margin_bytes'] / GIB:.2f} GiB)"
+        )
     spec_lines = _wrap_rate_spec(str(plan["rate_spec"]), max(32, min(width, 96) - 12), " " * 12)
     lines.append(f"Rates:      {spec_lines[0]}")
     lines.extend(spec_lines[1:])
@@ -207,7 +187,7 @@ def _render_plan_single_rich(
     n_layers = len(entries)
 
     def _kv(label: str, val: str) -> str:
-        return "  " + sgr(f"{label:<14}", "dim", enabled=True) + val
+        return "  " + sgr(f"{label:<17}", "dim", enabled=True) + val
 
     title_l = str(plan["model_dir_name"])
     title_r = f"{plan['granularity']} plan · {n_layers} layers"
@@ -250,7 +230,7 @@ def _render_plan_single_rich(
         sgr(title_l, "bold", enabled=True) + (" " * pad) + sgr(title_r, "dim", enabled=True),
         "",
         _kv(
-            "Bitrate",
+            "Weighted avg bpw",
             sgr(f"{avg_bpw:.3f} bpw", "bold", enabled=True)
             + sgr("   KL ", "dim", enabled=True)
             + kl_str
@@ -258,8 +238,22 @@ def _render_plan_single_rich(
             + rec_str,
         ),
         _kv("Memory", f"{bar}  {mem_tail}"),
-        " " * 16 + "   ".join(legend_mem_parts),
+        " " * 19 + "   ".join(legend_mem_parts),
     ]
+    if isinstance(plan.get("memory_budget"), dict):
+        mb = plan["memory_budget"]
+        lines.append(
+            _kv(
+                "Hardware",
+                f"TP={mb['tensor_parallel_size']} x {mb['device_memory_bytes'] / GIB:.1f} GiB"
+                + sgr(
+                    f"  max_len={mb['max_model_len']} kv={mb['kv_cache_dtype']} "
+                    f"margin={mb['fits_margin_bytes'] / GIB:.2f} GiB",
+                    "dim",
+                    enabled=True,
+                ),
+            )
+        )
 
     # Print layer sparkline ONLY when rates vary or any layer has mixed projections!
     uniform_counts: dict[int, int] = {}
@@ -388,7 +382,7 @@ def _render_plan_multi_rich(plan: dict[str, Any], *, saved_path: str | None, wid
     sav = float(ps["encode_savings_pct"])
 
     def _kv(label: str, val: str) -> str:
-        return "  " + sgr(f"{label:<14}", "dim", enabled=True) + val
+        return "  " + sgr(f"{label:<17}", "dim", enabled=True) + val
 
     title_l = str(plan["model_dir_name"])
     title_r = f"multi-target plan · {len(plan['plans'])} budgets"
