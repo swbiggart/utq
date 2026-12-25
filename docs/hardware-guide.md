@@ -1,6 +1,6 @@
 # Choosing a Qwen4-35B-A3B checkpoint
 
-Encoding your own model instead? See [Encode a model](../README.md#encode-a-model).
+Encoding your own model instead? Use `utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16` as the default one-command path — see [Encode a model](../README.md#encode-a-model).
 
 Verified on UTQ 0.1.0 / 0.1.1 wheels across **RTX 5090**, **RTX PRO 6000 Max-Q**, **RTX 4090**, **RTX 5080**, **H100 PCIe**, **A100 SXM4**, **RTX 3090**, **M5 Ultra**, **M5 Max**, and **M4 Pro** (all five NVIDIA architectures sm_80, sm_86, sm_89, sm_90, sm_120 plus Apple Silicon). Run `utq doctor` locally for a zero-download hardware check and exact serve command. Wheel digests and full receipts are in [verification.md](verification.md).
 
@@ -32,18 +32,18 @@ utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 docker run --gpus all --rm -it --ipc=host -p 127.0.0.1:8000:8000 \
   -v "$PWD/qwen4-utq-4.0bpw-19G:/model:ro" \
   --entrypoint bash vllm/vllm-openai:nightly-x86_64 -c '
-    pip install -q utq==0.1.1 && \
+    pip install -q utq==0.2.0 && \
     vllm serve /model --trust-remote-code --max-model-len 16384
   '
 
-# 3. Apple Silicon: oMLX 0.8.7 wrapper (point --model-dir at the parent directory
+# 3. Apple Silicon: oMLX 0.8.7/0.8.8 wrapper (point --model-dir at the parent directory
 #    containing your checkpoint; review checkpoint code before setting UTQ_OMLX_TRUST_DIR)
-python -m pip install --no-deps utq==0.1.1
+python -m pip install --no-deps utq==0.2.0
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # 4. Standalone MLX for Qwen4 needs tiktoken and xgrammar
-python -m pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
 ```
 
 - **16 GB GPUs:** serve 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off.
@@ -73,7 +73,7 @@ python -m pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar
 | **RTX PRO 6000 Max-Q · 96 GB** (sm_120) | 5.0bpw-23G or 4.7bpw-22G | 4.0bpw-19G (`nightly` 0.1.1 / 0.1.0) | **227.1 / 311.5** · **238.3 / 333.6** | 614–650 C=4, 620–708 C=8 (`nightly`; 820 on `qwen4`), **16.5K long PF** (+11.6% cuBLAS; 18.1K at 4.4K via `utq bench`), 2.22M–2.24M KV, 15.5 GiB RSS, VLM PASS |
 | **M4 Pro · 48 GB** | 3.6bpw-18G or 4.0bpw-19G | 3.6bpw-18G · 4.0bpw-19G | **54.7 / 60.5** · **53.0** / — | SSD NF4 PLE, 3.0 / 3.1 GiB process RSS, 797 / 778 long PF, 8/8 exact cold==warm (384 / 236 ms), +0 MB swap |
 | **M5 Max · 128 GB** | 4.0bpw-19G or 4.7bpw-22G | 4.0bpw-19G · 4.5bpw (Sources) | **103.1 / 117.4** · **96.4 / 109.2** | Resident NF4 PLE, 23.3 GiB process RSS, 4,067 long PF (SSD mode: 98.8 tok/s, 4,289 long PF), 8/8 exact cold==warm (202 / 139 ms), 0 MB swap |
-| **M5 Ultra · 512 GB** | 4.7bpw-22G or 5.0bpw-23G | 4.0bpw-19G | **91.1 / 121.5** | Resident NF4 PLE, 23.5 GiB process RSS, 6,128 long PF, 0 MB swap; native HybridAFD Metal 4 smoke PASS |
+| **M5 Ultra · 512 GB** | 4.7bpw-22G or 5.0bpw-23G | 4.0bpw-19G | **91.1 / 121.5** | Resident NF4 PLE, 23.5 GiB process RSS, 6,128 long PF, 0 MB swap; native Metal 4 smoke PASS |
 
 **Measurement notes:** CUDA C=1 is the 3-trial median of a single code prompt including TTFT; Apple Silicon oMLX C=1 is a 7-prompt pooled decode rate excluding TTFT. KV is aggregate allocated KV-cache capacity in tokens under the configured per-request limit (`max-model-len` 12K on RTX 5080, 16K on RTX 3090/4090/5090/A100/H100/PRO 6000). Mac RSS figures are process RSS snapshots (not full unified-memory allocation; Metal GPU buffers live outside process RSS). Long PF is cold prefill tok/s on the long prompt.
 
@@ -86,6 +86,5 @@ python -m pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar
 - **Linux host RAM:** `utq.vllm` pins the 10.13 GiB NF4 PLE in host RAM with UVA zero-copy GPU gather. Total process RSS is **14.7–15.6 GiB** on `vllm:nightly` (~22.1 GiB on `vllm:qwen4`), so **32 GB of host RAM** is enough (vs 48–64 GB for FP8 PLE and ≥ 80 GB for BF16 PLE). On hosts with < 24 GiB total or < 15 GiB available RAM, `UTQ_VLLM_PLE_MMAP=auto` switches NF4 PLE to disk-backed `mmap` (with `--enforce-eager`, handled automatically by `utq serve`).
 - **Apple Silicon:** `UTQ_MLX_RESIDENT_PLE=auto` keeps the 10.13 GiB NF4 PLE resident in unified memory on 48–512 GB Macs when swap is zero and headroom fits; otherwise it streams from disk via `mmap` (force with `UTQ_MLX_RESIDENT_PLE=0`) with 0 MB added swap.
 - **Two machines:** pick a checkpoint that fits the smaller machine; the same directory runs on Linux CUDA and Apple Silicon without re-encoding.
-- **Resize or re-mix locally:** pass `utq mix --local-checkpoint <dir>` to shrink, expand, or domain re-mix an existing complete checkpoint on CPU without downloading the BF16 base (add `--minimize-diff` to minimize remote delta fetches).
 
 [Hardware coverage](verification.md) · [Quality and speed tables](benchmarks/qwen4-35b-a3b.md) · [Troubleshooting](faq.md)

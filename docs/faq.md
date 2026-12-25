@@ -2,7 +2,7 @@
 
 ## Can I move the same checkpoint from NVIDIA to a Mac?
 
-Yes. Every UTQ Qwen4 checkpoint — all 6 public slots and any custom `utq mix` build — runs unmodified on NVIDIA CUDA (vLLM, `utq.hf`, `libutq_cuda_runtime.so`) and Apple Silicon (`utq omlx serve`, `utq.mlx`, `libutq_metal_runtime.dylib`).
+Yes. Every UTQ `utq.v1` Qwen4 checkpoint — all 6 public slots and any custom `utq mix` build — runs unmodified on NVIDIA CUDA (vLLM, `utq.hf`, `libutq_cuda_runtime.so`) and Apple Silicon (`utq omlx serve`, `utq.mlx`, `libutq_metal_runtime.dylib`).
 
 Copy the full checkpoint directory with symlinks resolved and without macOS `._` files, then install the backend for each machine from the [run instructions](../README.md#run-a-utq-checkpoint). Generated token streams can differ across platforms because CUDA and Metal use different kernels and reduction orders.
 
@@ -32,16 +32,16 @@ Run `utq verify ./checkpoint --strict-align --check-sha256` on the complete loca
 
 ## Why does vLLM fail to start?
 
-Install `utq==0.1.1` inside the Qwen4 vLLM container (check with `python -m pip show utq`) and confirm the log shows `UTQMoEMethod` on all 40 MoE layers and `Qwen4ExpPLENf4EmbeddingMethod` for `nf4_ple_gs64`. A read-only weights mount still needs a writable Python module cache (pass `-e HF_MODULES_CACHE=/tmp/hf-modules` to Docker). Run `utq doctor` to verify hardware readiness and `utq serve <model> --dry-run` to inspect memory-safe defaults.
+Install `utq==0.2.0` inside the Qwen4 vLLM container (check with `python -m pip show utq`) and confirm the log shows `UTQMoEMethod` on all 40 MoE layers and `Qwen4ExpPLENf4EmbeddingMethod` for `nf4_ple_gs64`. A read-only weights mount still needs a writable Python module cache (pass `-e HF_MODULES_CACHE=/tmp/hf-modules` to Docker).
 
-For a memory error, check both host RAM (14.8–15.6 GiB RSS on `vllm:nightly`, ~22.1 GiB on `vllm:qwen4`, with NF4 PLE pinned on CPU) and GPU VRAM. On Linux hosts below 24 GiB total or 15 GiB available host RAM, `UTQ_VLLM_PLE_MMAP=auto` switches NF4 PLE to disk-backed `mmap` storage (with `--enforce-eager` added automatically by `utq serve`). On a 16 GB GPU (RTX 5080), launch 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off. Hyper-connections already stay packed by default (`UTQ_VLLM_INT8_HC=1`, saving ~337 MiB); on very tight VRAM, also set `UTQ_VLLM_INT8_GDN=1` (~248 MiB saved).
+For a memory error, check both host RAM (14.8–15.6 GiB RSS on `vllm:nightly`, ~22.1 GiB on `vllm:qwen4`, with NF4 PLE pinned on CPU) and GPU VRAM. On a 16 GB GPU (RTX 5080), launch 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off. Hyper-connections already stay packed by default (`UTQ_VLLM_INT8_HC=1`, saving ~337 MiB); on very tight VRAM, also set `UTQ_VLLM_INT8_GDN=1` (~248 MiB saved).
 
 ## Why does the Mac example report a missing module?
 
 Use a native arm64 Python 3.11+ environment on macOS 15 or later and install all extras into the same environment as `utq`:
 
 ```bash
-python -m pip install "utq[mlx,vlm]==0.1.1" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
 ```
 
 The standalone `utq.mlx` fleet checks were verified with Python 3.12, mlx 0.33.0, mlx-lm 0.32.2, mlx-vlm 0.8.5, `tiktoken`, and `xgrammar`.

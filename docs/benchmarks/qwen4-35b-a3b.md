@@ -335,7 +335,7 @@ Every row reports the 3-trial median of JIT-warmed single-prompt code trials wit
 | **M5 Max** (128 GB) | `utq omlx serve` | 4.0bpw-19G (res / SSD) | **103.08** / **98.78** | **117.42** (133.6 pk) | **4,067** / **4,289** | 23.3 / 3.7 GiB RSS | 8/8 exact cold==warm (10,854-tok warm 201.7 / 139.3 ms), 0.00 MB swap |
 | **M5 Max** (128 GB) | `utq omlx serve` | 4.5bpw-ref (res) | **96.41** | **109.22** (117.6 pk) | **3,343** | 23.4 GiB RSS | 0.00 → 0.00 MB swap, within 1.2% pure-text size of oQ4h-mtp |
 | **M5 Max** (128 GB) | oMLX 0.8.7 (native) | oQ4h / oQ3h *(peers)* | **133.17** / **136.41** | **158.21** (214.9 pk) / — | **5,102** / **4,695** | 32.5 / 28.6 GiB RSS | Identical `bench_omlx_utq.py` harness (2,750 / 10,850 tok PF), 0.00 MB swap |
-| **M5 Ultra** (512 GB) | `utq omlx serve` | 4.0bpw-19G (res) | **91.11** | **121.52** (141.7 pk) | **6,128** | 23.5 GiB RSS | 0.00 → 0.00 MB swap; HybridAFD Metal 4 smoke PASS |
+| **M5 Ultra** (512 GB) | `utq omlx serve` | 4.0bpw-19G (res) | **91.11** | **121.52** (141.7 pk) | **6,128** | 23.5 GiB RSS | 0.00 → 0.00 MB swap; native Metal 4 smoke PASS |
 | **M4 Pro** (48 GB) | `utq omlx serve` | 3.6bpw-18G / 4.0bpw-19G | **54.67** / **52.96** | **60.51** (68.5 pk) / — | **797** / **778** | 3.0 GiB RSS (SSD) | 8/8 exact cold==warm (10,854-tok warm 384.3 / 236.0 ms), Δswap = 0.00 MB |
 | **M4 Pro** (48 GB) | oMLX 0.8.7 (native) | oQ3h / oQ4h *(peers)* | **67.56** / **65.58** | — | **797** / **771** | 6.6 / 10.6 GiB RSS (SSD) | Identical `bench_omlx_utq.py` harness (`qwen4_ple_ssd_offload=true`), Δswap = 0.00 MB |
 
@@ -378,7 +378,7 @@ Earlier pre-release vLLM runs on H100 (80 GB), A100 (80 GB), and RTX 3090 (24 GB
 *(Note: `--dataset mix --max-docs 768` below is an abbreviated public quickstart calibration example; the published UTQ 0.1.0 Qwen4 source bank used an internal 1,516-document consensus calibration pack, so re-encoding with `--dataset mix --max-docs 768` will produce a fresh checkpoint rather than reproducing the published bank byte-for-byte.)*
 
 ```bash
-pip install "utq[hf]==0.1.0"
+pip install "utq[hf]==0.2.0"
 
 # 1. Abbreviated quickstart calibration example (768 docs)
 utq calibrate ./Qwen4-35B-A3B --dataset mix --max-docs 768 --scope all \
@@ -405,7 +405,7 @@ done
 Replaying a published `recipes/*.recipe.json` with `utq mix --recipe` reproduces a blind-OOD-verified public K=2 slot. Custom `--target-gib` / `--domain` mixes run the exact per-expert DP planner (charging total GPU-resident non-PLE bytes when `base_components` is present in `utq_index.json` and failing closed on unknown `--domain` names) and are **unvalidated until scored with `utq eval`**. Mixed layers with colocated dense tensors require `--dense-carrier <local-source-tier-dir>`, followed by `utq finalize --base-dir ... --ple-dir ...` to bundle passthrough weights and Official FP8 PLE.
 
 ```bash
-# Requires: pip install "utq[hub]==0.1.0" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.2.0" "numpy>=1.24"
 # Replay a verified published K=2 slot recipe
 hf download swbiggart/Qwen4-35B-A3B-UTQ-Sources recipes/Qwen4-35B-A3B-UTQ-3.6bpw-18G.recipe.json --local-dir .
 utq mix --recipe ./recipes/Qwen4-35B-A3B-UTQ-3.6bpw-18G.recipe.json --dense-carrier ./qwen4-utq-3.5bpw \
@@ -443,7 +443,7 @@ utq index stats ./qwen4-utq-3.5bpw --ref-dir ./qwen4-utq-5.0bpw --hessian-dir ./
 ### 3. Verify a downloaded checkpoint and score with `utq eval` / `utq compare`
 
 ```bash
-pip install "utq[hub]==0.1.0"
+pip install "utq[hub]==0.2.0"
 hf download swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --local-dir ./qwen4-utq-4.0bpw-19G
 utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 
@@ -463,21 +463,36 @@ utq eval ./qwen4-utq-4.0bpw-19G \
 ```bash
 # NVIDIA CUDA via vLLM (32 GB Full VLM e.g. RTX 5090, or 24 GB with --language-model-only;
 # on physical 24 GB RTX 4090 Full VLM, use 3.6bpw-18G)
-pip install utq==0.1.0
+pip install utq==0.2.0
 vllm serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code --max-model-len 16384
 
 # 16 GB VRAM GPU (e.g. RTX 5080) with 2.0bpw-12G (text-only, MTP OFF, ~48.4K KV tokens)
 vllm serve swbiggart/Qwen4-35B-A3B-UTQ-2.0bpw-12G --trust-remote-code \
   --language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8
 
-# Apple Silicon via utq omlx serve (recommended server, pinned oMLX 0.8.7 wrapper, fused resident or mmap NF4 PLE)
-python -m pip install --no-deps utq==0.1.0
+# Apple Silicon via utq omlx serve (recommended server, oMLX 0.8.7/0.8.8 wrapper, fused resident or mmap NF4 PLE)
+python -m pip install --no-deps utq==0.2.0
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # Or standalone MLX / mlx-vlm (macOS 15+, arm64, Python 3.11+; zero oMLX required)
-python -m pip install "utq[mlx,vlm]==0.1.0" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
 utq mlx generate swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code \
   -p "Explain Gated-DeltaNet in 3 bullets." -n 128
 utq mlx serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code --host 127.0.0.1 --port 8080
 ```
+
+## UTQ 0.2.0 Qwen4-35B-A3B updates (10-domain QuantMark `fast_core`, deployed NF4 PLE)
+
+- **Scope:** Public 70-prompt, 72,743-token, 10-domain QuantMark v1.0 `fast_core` split (`deployed_nf4_ple`, exact IEEE-754 FP64 full-vocab forward KL, Fidelity `% = 100 × exp(-Macro KL)`), gated by blind 6-genre `X_ood` (122,640 scored tokens) and `WikiText-2` (147,900 scored tokens). Stage-2 end-to-end KL PV-Tuning (`utq tune run`) used the eval-disjoint `pv-mix` 4K corpus with mandatory post-write overlap verification (`zero_overlap_verified = true`, `1,024` docs × `1,024` tokens, top-64 cached teacher logits).
+- **VRAM accounting:** All three tiers report decoder-only GPU VRAM (excluding vision `0.832 GiB` and NF4 MTP `0.426 GiB`), non-PLE payload (`decoder + vision + NF4 MTP`), and total `.safetensors` payload including `10.13 GiB` `nf4_ple_gs64`.
+
+| Tier | Mix & auxiliary setup | Decoder / Non-PLE / Total (GiB) | Pre-PV `fast_core` Macro KL (Fid%) | Final `fast_core` Macro KL (Fid%) | `fast_core` Micro KL | Blind `X_ood` KL | `WikiText-2` KL | Gate |
+|---|---|---:|---:|---:|---:|---:|---:|:---:|
+| **8 GB** | `{1.5, 2.0}` + `3.5` dense/embed/head (`Stage-2`, `128` steps) | `7.825 / 9.083 / 19.216` | `0.304604` (`73.74%`) | **`0.267258` (`76.55%`)** *(+2.81 pts)* | `0.272240` *(-12.49%)* | `0.342905` *(-10.65%)* | `0.322321` *(-14.04%)* | **PROMOTE** *(10/10 domains)* |
+| **12 GB** | `{2.5, 3.0}` + `5.0` dense/head + `3.5` embed (`Stage-2`, `128` steps, best `96`) | `11.833 / 13.091 / 23.224` | `0.102321` (`90.27%`) | **`0.097074` (`90.75%`)** *(+0.48 pts)* | `0.098529` *(-4.79%)* | `0.124348` *(-3.90%)* | `0.124517` *(-4.56%)* | **PROMOTE** *(10/10 domains)* |
+| **16 GB** | `{3.0..5.0}` + `5.0` dense/head + `4.0` embed (`joint mix`, pre-PV retained) | `15.853 / 17.111 / 27.244` | `0.051792` (`94.95%`) | **`0.051792` (`94.95%`)** | `0.050485` | `0.059339` | `0.059701` | **Pre-PV retained** |
+
+- **8 GB 1.0 bpw screening:** Additive 1.0 bpw (`bpw_x2=2`, `cb=0`) was evaluated on Qwen4 8 GB and rejected (70.54%–71.29% `fast_core` fidelity vs 73.74% pre-PV / 76.55% Stage-2 PV-Tuned `{1.5, 2.0}`).
+- **16 GB Stage-2 gate transparency:** Continuous low-variance Stage-2 PV-Tuning (`1,024` docs, `96` steps, `grad_accum=16`) over the `16 GB` joint mix improved blind `X_ood` (`0.059339 -> 0.058438`, `-1.52%`) and `WikiText-2` (`0.059701 -> 0.059165`, `-0.90%`) and nudged `fast_core` macro from `0.051792` to `0.051772`, while `fast_core` micro shifted `+0.000115` (`0.050485 -> 0.050599`). The strict 3-way promotion gate rejected the candidate and retained the pre-PV joint mix.
+- **Sequential and joint-mix `fast_core` gains at higher iso-byte slots (`deployed_nf4_ple`):** `10.14 GiB` (`2.0` slot) `81.16% -> 84.97%` (`0.208795 -> 0.162916`); `14.03 GiB` (`3.0` slot) `92.20% -> 93.42%` (`0.081177 -> 0.068079`); `14.39 GiB` (`3.0+` slot) `93.94%` (`0.062548`); `17.78 GiB` (`4.0` slot) `95.55% -> 95.90%` (`0.045530 -> 0.041848`).
