@@ -218,19 +218,17 @@ def _validate_and_plan(args: argparse.Namespace) -> dict[str, Any]:
     ]
     _assert_writable_disjoint(writable_paths, readonly_paths)
 
-    dry_run = bool(getattr(args, "dry_run", False))
     for ctx_lbl, dpath in (("--output", out_dir), ("--save-hessians-dir", save_h_dir), ("--shard-pool", shard_pool)):
         if dpath is not None:
             try:
-                if dry_run:
-                    _check_raw_dotdot_symlinks(dpath, f"utq convert({ctx_lbl})")
-                    _walk_check_no_symlinks(
-                        pathlib.Path(os.path.abspath(str(dpath))),
-                        f"utq convert({ctx_lbl})",
-                        allow_macos_os_root=True,
-                    )
-                else:
-                    assert_safe_output_dir(dpath, f"utq convert({ctx_lbl})")
+                _check_raw_dotdot_symlinks(dpath, f"utq convert({ctx_lbl})")
+                _walk_check_no_symlinks(
+                    pathlib.Path(os.path.abspath(str(dpath))),
+                    f"utq convert({ctx_lbl})",
+                    allow_macos_os_root=True,
+                )
+                if dpath.exists() and not dpath.is_dir():
+                    raise ValueError(f"utq convert({ctx_lbl}): destination path is not a regular directory: {dpath}")
             except ValueError as exc:
                 raise CliUsageError(str(exc)) from exc
 
@@ -258,7 +256,10 @@ def _validate_and_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     plan_obj: dict[str, Any] | None = None
     if plan_path is not None:
-        plan_obj = load_utq_plan(plan_path)
+        try:
+            plan_obj = load_utq_plan(plan_path)
+        except (ValueError, OSError) as exc:
+            raise CliUsageError(f"Invalid --plan {plan_path}: {exc}") from exc
     elif is_planning:
         raw_tp = getattr(args, "tensor_parallel_size", None)
         raw_kv = getattr(args, "kv_cache_dtype", None)
@@ -374,7 +375,12 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     tmp_plan_dir: pathlib.Path | None = None
     tmp_h_dir: pathlib.Path | None = None
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            assert_safe_output_dir(out_dir, "utq convert(--output)")
+            if ctx["shard_pool"] is not None:
+                assert_safe_output_dir(ctx["shard_pool"], "utq convert(--shard-pool)")
+        except ValueError as exc:
+            raise CliUsageError(str(exc)) from exc
         plan_path: pathlib.Path | None = ctx["plan_path"]
         if plan_path is None and plan_obj is not None:
             tmp_plan_dir = pathlib.Path(
@@ -403,7 +409,10 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             if ctx["route"] == "two_step":
                 if ctx["save_h_dir"] is not None:
                     h_dir_eff = ctx["save_h_dir"]
-                    h_dir_eff.mkdir(parents=True, exist_ok=True)
+                    try:
+                        assert_safe_output_dir(h_dir_eff, "utq convert(--save-hessians-dir)")
+                    except ValueError as exc:
+                        raise CliUsageError(str(exc)) from exc
                 else:
                     tmp_h_dir = pathlib.Path(
                         tempfile.mkdtemp(prefix=f".{out_dir.name}.utq_hessians.", dir=str(out_dir.parent))
@@ -421,6 +430,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                     gpus=ctx["gpus"], trust_remote_code=args.trust_remote_code,
                     mix_cal_paths=ctx["mix_cal_paths"], mix_weights=ctx["mix_weights"],
                     dataset=ctx["dataset_eff"], chat_template=ctx["chat_template"],
+                    exclude_proj=ctx["exclude_proj"],
                     capture_lm_head_fisher=ctx["auto_fisher"], no_lm_head_fisher=bool(args.no_lm_head_fisher),
                     no_tui=no_tui, progress_jsonl=progress_jsonl,
                 )

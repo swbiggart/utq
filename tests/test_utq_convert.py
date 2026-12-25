@@ -448,10 +448,14 @@ class TestUtqConvert(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
 
             seen_scopes: list[str] = []
+            seen_excludes: list[tuple[str, ...]] = []
             det_flags: list[tuple[bool, int | None]] = []
             fake_cal = mock.MagicMock()
             fake_cal.CalibrationConfig = lambda **kw: type("CC", (), kw)()
-            fake_cal.run_calibration.side_effect = lambda cfg: seen_scopes.append(getattr(cfg, "scope")) or {}
+            fake_cal.run_calibration.side_effect = lambda cfg: (
+                seen_scopes.append(getattr(cfg, "scope")),
+                seen_excludes.append(tuple(getattr(cfg, "exclude_proj") or ())),
+            ) and {}
             fake_pipe = mock.MagicMock()
             fake_pipe.QuantizeConfig = lambda **kw: type("QC", (), kw)()
             fake_pipe.quantize_model.side_effect = lambda cfg: seen_scopes.append(getattr(cfg, "scope")) or {}
@@ -461,24 +465,42 @@ class TestUtqConvert(unittest.TestCase):
                 det_flags.append((bool(enabled), seed))
                 yield
 
+            fake_seq_prog = mock.MagicMock()
+            fake_seq_prog.deterministic_execution.side_effect = _spy_det
+            fake_seq = mock.MagicMock()
+            fake_seq.progress = fake_seq_prog
+
             with (
                 mock.patch("utq.cli.cmd_convert.importlib.util.find_spec", return_value=object()),
                 mock.patch("utq.cli.cmd_convert._is_apple_silicon", return_value=True),
-                mock.patch("utq.sequential.progress.deterministic_execution", side_effect=_spy_det),
-                mock.patch.dict(sys.modules, {"utq.calibrate": fake_cal, "utq.pipeline": fake_pipe}),
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "utq.calibrate": fake_cal,
+                        "utq.pipeline": fake_pipe,
+                        "utq.sequential": fake_seq,
+                        "utq.sequential.progress": fake_seq_prog,
+                    },
+                ),
                 mock.patch(
                     "utq.cli.cmd_convert.finalize_utq_dir",
                     return_value={"total_bytes": 100, "packaging_mode": "complete"},
                 ),
                 mock.patch("utq.cli.cmd_convert.verify_utq_dir", return_value={"ok": True}),
             ):
-                rc, _, err = _run_cli([
+                rc, out, err = _run_cli([
                     "convert", str(mdir), "-o", str(odir), "--plan", str(plan_p),
                     "--deterministic", "--seed", "19", "--device", "auto", "--json",
                 ])
-            self.assertEqual(rc, 0, err)
-            self.assertEqual(seen_scopes, ["all", "all"])
-            self.assertEqual(det_flags, [(True, 19)])
+                rc_ex, out_ex, err_ex = _run_cli([
+                    "convert", str(mdir), "-o", str(root / "out_twostep_excl"), "-b", "3.0",
+                    "--exclude-proj", "self_attn.q_proj", "--seed", "23", "--device", "auto", "--json",
+                ])
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(rc_ex, 0, out_ex + err_ex)
+            self.assertEqual(seen_scopes, ["all", "all", "auto", "auto"])
+            self.assertEqual(seen_excludes, [(), ("self_attn.q_proj",)])
+            self.assertEqual(det_flags, [(True, 19), (False, 23)])
 
     def test_filesystem_alias_path_collisions(self) -> None:
         import os
@@ -564,6 +586,48 @@ class TestUtqConvert(unittest.TestCase):
                         ])
                     self.assertEqual(rc_u, 2)
                     self.assertFalse(out_nfc.exists())
+
+    def test_no_dirs_created_on_usage_plan_or_missing_dep_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            mdir = self._make_model_dir(root)
+            odir = root / "out_never"
+            hdir = root / "h_never"
+            pdir = root / "pool_never"
+            bad_plan = root / "bad_plan.json"
+            bad_plan.write_text("{not valid json", encoding="utf-8")
+
+            # 1. Invalid --chat-template off with default --dataset mix
+            rc1, _, _ = _run_cli([
+                "convert", str(mdir), "-o", str(odir), "-b", "3.0", "--chat-template", "off",
+                "--save-hessians-dir", str(hdir), "--shard-pool", str(pdir),
+            ])
+            self.assertEqual(rc1, 2)
+            for p in (odir, hdir, pdir):
+                self.assertFalse(p.exists(), f"{p} should not be created on usage error")
+
+            # 2. Malformed --plan JSON exits 2 and names the plan file
+            rc2, _, err2 = _run_cli([
+                "convert", str(mdir), "-o", str(odir), "--plan", str(bad_plan),
+                "--save-hessians-dir", str(hdir), "--shard-pool", str(pdir),
+            ])
+            self.assertEqual(rc2, 2)
+            self.assertIn(bad_plan.name, err2)
+            for p in (odir, hdir, pdir):
+                self.assertFalse(p.exists(), f"{p} should not be created on bad --plan")
+
+            # 3. Missing torch dependency leaves output dirs untouched
+            with mock.patch(
+                "utq.cli.cmd_convert.importlib.util.find_spec",
+                side_effect=lambda name: None if name == "torch" else object(),
+            ):
+                rc3, _, _ = _run_cli([
+                    "convert", str(mdir), "-o", str(odir), "-b", "3.0",
+                    "--save-hessians-dir", str(hdir), "--shard-pool", str(pdir),
+                ])
+            self.assertNotEqual(rc3, 0)
+            for p in (odir, hdir, pdir):
+                self.assertFalse(p.exists(), f"{p} should not be created when torch is missing")
 
 
 if __name__ == "__main__":

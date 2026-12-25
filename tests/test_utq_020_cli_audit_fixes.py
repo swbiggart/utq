@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -190,8 +191,10 @@ class TestUtq020CliAuditFixes(unittest.TestCase):
         bash_s = generate_completion_script("bash")
         zsh_s = generate_completion_script("zsh")
         fish_s = generate_completion_script("fish")
-        self.assertEqual(subprocess.run(["bash", "-n"], input=bash_s, text=True, check=False).returncode, 0)
-        self.assertEqual(subprocess.run(["zsh", "-n"], input=zsh_s, text=True, check=False).returncode, 0)
+        if shutil.which("bash"):
+            self.assertEqual(subprocess.run(["bash", "-n"], input=bash_s, text=True, check=False).returncode, 0)
+        if shutil.which("zsh"):
+            self.assertEqual(subprocess.run(["zsh", "-n"], input=zsh_s, text=True, check=False).returncode, 0)
         for text in (bash_s, zsh_s, fish_s):
             self.assertIn("serve", text)
             self.assertIn("engram-dir", text)
