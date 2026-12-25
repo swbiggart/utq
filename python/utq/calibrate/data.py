@@ -72,7 +72,9 @@ class CalibrationConfig:
             self.chat_template = "auto" if self.dataset == "mix" else "off"
 
 
-def _validate_calibrate_config(cfg: CalibrationConfig) -> tuple[str, int]:
+def _validate_calibrate_config(
+    cfg: CalibrationConfig, *, allow_mps_inline: bool = False
+) -> tuple[str, int]:
     """Validate `CalibrationConfig` flags and normalize `(device_kind, primary_gpu_id)`."""
     if cfg.chat_template not in ("off", "auto"):
         raise ValueError(f"Unsupported chat_template={cfg.chat_template!r} (expected 'off' or 'auto')")
@@ -110,7 +112,7 @@ def _validate_calibrate_config(cfg: CalibrationConfig) -> tuple[str, int]:
     if not raw_dev or raw_dev == "auto":
         return "auto", int(cfg.device_id)
     if raw_dev in ("mps", "mps:0", "metal"):
-        if not cfg.hessians_only:
+        if not cfg.hessians_only and not allow_mps_inline:
             raise ValueError("device='mps'/'metal' requires hessians_only=True (use utq quantize --device metal next)")
         return "mps", 0
     if raw_dev == "cpu":

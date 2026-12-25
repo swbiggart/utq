@@ -215,7 +215,7 @@ def run_sequential_calibration(
     from ..calibrate.quant import _resolve_proj_rate_cb
 
     eff_seed = int(cfg.seed if seed is None else seed)
-    dev_kind, primary_gid = _validate_calibrate_config(cfg)
+    dev_kind, primary_gid = _validate_calibrate_config(cfg, allow_mps_inline=True)
     if cfg.hessians_only:
         raise ValueError("Sequential mode cannot be combined with hessians_only=True")
     verify_lut_hashes()
@@ -226,11 +226,10 @@ def run_sequential_calibration(
         seq_cfg = SequentialConfig(mode="sequential", hyperparams=hp, deterministic=deterministic, seed=eff_seed)
         assert_legacy_reuse_disabled(seq_cfg, legacy_pool_dir=cfg.shard_pool_dir, legacy_resume=False)
         cal_paths, mix_weights = resolve_calibration_paths(cfg)
-        dev_str = (
-            f"cuda:{primary_gid}"
-            if dev_kind in ("cuda", "auto") and torch.cuda.is_available()
-            else ("mps" if dev_kind == "mps" else "cpu")
-        )
+        has_mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+        use_cuda = dev_kind in ("cuda", "auto") and torch.cuda.is_available()
+        use_mps = (dev_kind == "mps") or (dev_kind == "auto" and not use_cuda and has_mps)
+        dev_str = f"cuda:{primary_gid}" if use_cuda else ("mps" if use_mps else "cpu")
         device = torch.device(dev_str)
         tokenizer, model = _load_hf_model(
             cfg.model_dir, primary_gid, device=torch.device("cpu"),
@@ -283,7 +282,7 @@ def run_sequential_calibration(
         eng_hash = sequential_engine_source_hash()
         summaries: dict[str, Any] = {}
 
-        enc_dev_kind = "mps" if dev_kind == "mps" else "cuda"
+        enc_dev_kind = "mps" if use_mps else "cuda"
         with _open_seq_encoder(enc_dev_kind, primary_gid)[0] as enc:
             enc_tag = get_metal_encoder_source_tag() if enc_dev_kind == "mps" else get_encoder_source_tag()
             w_label = "Metal" if enc_dev_kind == "mps" else f"GPU{primary_gid}"

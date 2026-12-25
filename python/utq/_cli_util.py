@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import stat
 from typing import Any
 
 from ._core.term import (
@@ -118,6 +119,12 @@ def resolve_progress_jsonl(args: argparse.Namespace, ctx: str) -> pathlib.Path |
 
     p = pathlib.Path(s).expanduser()
     assert_safe_output_file(p, ctx)
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return p
+    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+        raise CliUsageError(f"--progress-jsonl refuses multiply linked file (st_nlink={st.st_nlink}): {p}")
     return p
 
 
@@ -125,20 +132,23 @@ def add_vram_budget_flags(
     parser: argparse.ArgumentParser,
     *,
     device_memory_group: Any | None = None,
+    target_conflict_help: str | None = None,
 ) -> None:
     """Attach vLLM/UTQ-native OOM-safe hardware-budget planning flags."""
     grp = parser.add_argument_group("Hardware memory budget options")
     dm_target = device_memory_group if device_memory_group is not None else grp
+    conflict_note = (
+        target_conflict_help
+        if target_conflict_help is not None
+        else "mutually exclusive with --target-gib/--target-bytes"
+    )
     dm_target.add_argument(
         "--device-memory-gib",
         dest="device_memory_gib",
         type=float,
         default=None,
         metavar="GIB",
-        help=(
-            "Per-device VRAM or Apple Silicon unified memory budget in GiB "
-            "(mutually exclusive with --target-gib/--target-bytes)"
-        ),
+        help=f"Per-device VRAM or Apple Silicon unified memory budget in GiB ({conflict_note})",
     )
     grp.add_argument(
         "--max-model-len",
@@ -223,12 +233,13 @@ def parse_calibrate_device(
     gpus: list[int] | None = None,
     *,
     hessians_only: bool = False,
+    allow_mps_inline: bool = False,
     flag: str = "--device",
 ) -> tuple[str | None, int]:
     """Validate and normalize `--device` for `utq calibrate`.
 
     Returns `(device_spec, device_id)` where `device_spec` is `None` (auto), `'auto'`,
-    `'cuda:N'`, `'mps'`, or `'cpu'`. Non-CUDA backends require `--hessians-only`.
+    `'cuda:N'`, `'mps'`, or `'cpu'`. Non-CUDA backends require `--hessians-only` unless `allow_mps_inline=True`.
     """
     if raw is not None and gpus is not None:
         raise CliUsageError("cannot combine --device and --gpus; pass either --device ... or --gpus 0,1")
@@ -240,7 +251,7 @@ def parse_calibrate_device(
     if s == "auto":
         return "auto", 0
     if s in ("mps", "mps:0", "metal"):
-        if not hessians_only:
+        if not hessians_only and not allow_mps_inline:
             raise CliUsageError(
                 f"{flag} {raw!r} requires --hessians-only --save-hessians-dir DIR; "
                 "run 'utq quantize --device metal --hessian-dir DIR ...' next to encode on Apple Silicon"

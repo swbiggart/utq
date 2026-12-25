@@ -23,6 +23,13 @@ if TYPE_CHECKING:
     from ..pv_tuning.corpus import HfDatasetLoader
 
 
+def run_pv_pipeline(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around `utq.pv_tuning.runner.run_pv_pipeline` to keep CLI startup fast."""
+    from ..pv_tuning.runner import run_pv_pipeline as _run_pv_pipeline
+
+    return _run_pv_pipeline(*args, **kwargs)
+
+
 def _resolve_norm_path(raw: str | pathlib.Path) -> pathlib.Path:
     return pathlib.Path(raw).expanduser().resolve()
 
@@ -228,13 +235,18 @@ def _cmd_tune_run(
             raise CliUsageError(str(exc)) from exc
     progress_jsonl = resolve_progress_jsonl(args, "utq tune run(--progress-jsonl)")
     from ..pv_tuning.corpus import CorpusContaminationError, CorpusGuardError, build_pv_corpus
-    from ..pv_tuning.runner import build_pv_plan, make_pv_horizon_tui, run_pv_pipeline
+    from ..pv_tuning.runner import build_pv_plan, make_pv_horizon_tui
     from ..pv_tuning.shard_write import PVGuardError
 
-    if dataset_arg and not getattr(args, "dry_run", False):
+    if mode == "stage1" and bool(getattr(args, "skip_stage1", False)):
+        raise CliUsageError("Cannot combine --mode stage1 with --skip-stage1")
+    if dataset_arg:
         eval_splits = _parse_eval_scrub_args(getattr(args, "eval_scrub", None))
         if not eval_splits:
             raise CliUsageError("--dataset pv-mix requires --eval-scrub <paths...> for fail-closed overlap scrubbing")
+    else:
+        eval_splits = []
+    if dataset_arg and not getattr(args, "dry_run", False):
         auto_corpus = out_dir.parent / f".{out_dir.name}.pv_mix_corpus.jsonl"
         auto_man = auto_corpus.with_name(auto_corpus.name + ".manifest.json")
         _assert_no_path_collisions([
@@ -452,8 +464,85 @@ def _cmd_tune_gate(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
+def _resolve_pv_device(raw_device: str | None, gpus: list[int] | None) -> str:
+    s = str(raw_device or "auto").strip()
+    s_low = s.lower()
+    if s_low != "auto":
+        if s_low in ("metal", "mps", "mps:0"):
+            return "mps"
+        if s_low == "cpu":
+            return "cpu"
+        if s_low == "cuda":
+            return f"cuda:{gpus[0]}" if gpus else "cuda:0"
+        if s.isdigit():
+            return f"cuda:{int(s)}"
+        if s_low.startswith("cuda:") and s_low[5:].strip().isdigit():
+            return f"cuda:{int(s_low[5:].strip())}"
+        return s_low
+    return f"cuda:{gpus[0]}" if gpus else _resolve_device("auto")
+
+
+def _validate_post_quant_pv_tune_args(
+    args: argparse.Namespace, *, hessians_only: bool = False, no_finalize: bool = False,
+) -> str | None:
+    pv_tune = bool(getattr(args, "pv_tune", False))
+    pv_corpus = getattr(args, "pv_corpus", None)
+    pv_preset = getattr(args, "pv_preset", None)
+    if not pv_tune:
+        if pv_corpus is not None:
+            raise CliUsageError("--pv-corpus requires --pv-tune")
+        if pv_preset is not None:
+            raise CliUsageError("--pv-preset requires --pv-tune")
+        return None
+    if hessians_only:
+        raise CliUsageError("--pv-tune cannot be combined with --hessians-only")
+    if no_finalize:
+        raise CliUsageError("--pv-tune requires finalization and cannot be combined with --no-finalize")
+    if not pv_corpus or not str(pv_corpus).strip():
+        raise CliUsageError("--pv-tune requires explicit --pv-corpus FILE (built with `utq tune build-corpus`)")
+    corp_p = pathlib.Path(str(pv_corpus).strip()).expanduser()
+    if not corp_p.is_file():
+        raise CliUsageError(f"--pv-corpus file not found: {corp_p}")
+    return str(corp_p)
+
+
+def _maybe_run_post_quant_pv_tune(
+    args: argparse.Namespace,
+    *,
+    model_dir: str,
+    ckpt_dir: pathlib.Path,
+    device: str | None,
+    gpus: list[int] | None,
+    deterministic: bool,
+    progress_jsonl: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    pv_corpus = _validate_post_quant_pv_tune_args(args)
+    if pv_corpus is None:
+        return None
+    from ..pv_tuning.config import PVTuningConfig, Stage1Config, Stage2Config, resolve_pv_preset
+
+    eff_dev = _resolve_pv_device(device, gpus)
+    pv_cycles, s2_steps = resolve_pv_preset(str(getattr(args, "pv_preset", None) or "balanced"))
+    pv_cfg = PVTuningConfig(
+        stage1=Stage1Config(pv_cycles=pv_cycles, deterministic=deterministic, seed=int(args.seed)),
+        stage2=Stage2Config(steps=s2_steps, deterministic=deterministic, seed=int(args.seed)),
+        device=eff_dev, deterministic=deterministic, seed=int(args.seed),
+    )
+    return run_pv_pipeline(
+        mode="run", checkpoint=ckpt_dir, base_model=model_dir, corpus=pv_corpus,
+        out_dir=ckpt_dir.with_name(f"{ckpt_dir.name}-pv"), config=pv_cfg,
+        cal_docs=int(getattr(args, "max_docs", 256)), cal_len=int(getattr(args, "tokens_per_doc", 1024)),
+        overwrite=False,
+        no_tui=bool(getattr(args, "no_tui", False)) or bool(getattr(args, "json", False)),
+        quiet=bool(getattr(args, "json", False)), progress_jsonl=progress_jsonl,
+    )
+
+
 __all__ = [
     "_cmd_tune_build_corpus",
     "_cmd_tune_gate",
     "_cmd_tune_run",
+    "_maybe_run_post_quant_pv_tune",
+    "_resolve_pv_device",
+    "_validate_post_quant_pv_tune_args",
 ]

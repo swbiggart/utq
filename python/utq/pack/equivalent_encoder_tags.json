@@ -15,6 +15,8 @@
       "6e17efa7f874",
       "316ed74d7ed4",
       "e006d5b231b6",
+      "e638ad2e2aa5",
+      "5c606fa222bd",
       "metal_552a6ed66e88",
       "metal_a4b3fdc5e2e1",
       "metal_ca398fdde7a3",
@@ -30,7 +32,9 @@
       "metal_f0bc949d7842",
       "metal_b1d8d656b03a",
       "metal_8e70bdced0e9",
-      "metal_e4d86893c880"
+      "metal_e4d86893c880",
+      "metal_d53208c42628",
+      "metal_d471c8442241"
     ]
   ],
   "ranks": {
@@ -63,6 +67,10 @@
     "316ed74d7ed4": 12,
     "metal_8e70bdced0e9": 12,
     "e006d5b231b6": 13,
-    "metal_e4d86893c880": 13
+    "metal_e4d86893c880": 13,
+    "e638ad2e2aa5": 14,
+    "metal_d53208c42628": 14,
+    "5c606fa222bd": 15,
+    "metal_d471c8442241": 15
   }
 }

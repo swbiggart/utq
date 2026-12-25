@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+from collections.abc import Collection
 from typing import Any
 
 from .._core.discovery import (
@@ -64,11 +65,12 @@ def analyze_checkpoint_geometry(
     *,
     strict_moe: bool = True,
     config: dict[str, Any] | None = None,
+    exclude_proj: Collection[str] | None = None,
 ) -> CheckpointGeometry:
     """Discover quantizable projections and exact fixed/offloaded byte totals from headers."""
     try:
         layer_prefix, discovered_by_layer, consumed = discover_targets(
-            headers, scope=scope, config=config, strict_moe=strict_moe
+            headers, scope=scope, config=config, strict_moe=strict_moe, exclude_proj=exclude_proj
         )
     except RuntimeError as exc:
         if "No transformer layers discovered" in str(exc):

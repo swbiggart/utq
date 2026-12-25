@@ -140,6 +140,12 @@ def _extract_eval_kl_domains_and_key(
                 return r1[0], r1[1], _extract_by_domain(tr), f"tracks:{tk}"
             if isinstance(tr.get("summary"), Mapping) and (r2 := _pick(tr["summary"], allow_ppl=is_wt2)) is not None:
                 return r2[0], r2[1], _extract_by_domain(tr["summary"]), f"tracks:{tk}"
+        if not is_wt2 and set(tracks.keys()) == {"panel"} and isinstance(tracks.get("panel"), Mapping):
+            tr_p = tracks["panel"]
+            if (r1 := _pick(tr_p, allow_ppl=False)) is not None:
+                return r1[0], r1[1], _extract_by_domain(tr_p), "tracks:panel"
+            if isinstance(tr_p.get("summary"), Mapping) and (r2 := _pick(tr_p["summary"], allow_ppl=False)) is not None:
+                return r2[0], r2[1], _extract_by_domain(tr_p["summary"]), "tracks:panel"
         raise ValueError(f"Split {split_name!r} missing from eval tracks={sorted(tracks.keys())}")
 
     modes = doc.get("modes")

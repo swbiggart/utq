@@ -29,6 +29,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         epilog=(
             "Examples:\n"
             "  utq plan ./model --target-gib 16 -o plan.json\n"
+            "  utq plan ./model --device-memory-gib 24 --max-model-len 16384 -tp 1 -o plan-24g.json\n"
             "  utq plan ./model --targets 16,24,32 --kv-gib 2.0"
         ),
     )
@@ -68,7 +69,11 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         metavar="LIST",
         help="Comma-separated multi-target budgets for shard-pool planning (e.g. 16,24,32)",
     )
-    add_vram_budget_flags(s_pl, device_memory_group=budget_grp)
+    add_vram_budget_flags(
+        s_pl,
+        device_memory_group=budget_grp,
+        target_conflict_help="mutually exclusive with --target-gib/--target-bpw/--targets",
+    )
     s_pl.add_argument(
         "--targets-mode",
         choices=["gib", "bpw"],

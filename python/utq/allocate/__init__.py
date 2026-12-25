@@ -4,7 +4,7 @@
 Reads Hugging Face `.safetensors` JSON headers ONLY (zero weight loading, zero torch/numpy),
 computes exact `utq.v1` resident byte footprints (including padding, `s_row`, deduplicated
 `signs_alias` groups, and 16 KB shard alignment), and solves for the globally near-optimal
-half-bit allocation (`1.5..6.0 bpw` in `0.5 bpw` steps) minimizing predicted KL divergence
+half-bit allocation (`1.0..6.0 bpw` in `0.5 bpw` steps) minimizing predicted KL divergence
 under either a strict resident memory budget (`--target-gib`) or average bits per weight (`--target-bpw`).
 """
 from __future__ import annotations
