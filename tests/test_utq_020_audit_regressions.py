@@ -374,7 +374,7 @@ class TestUtq020AuditRegressions(unittest.TestCase):
             self.assertIn("layer-major fallback", err.getvalue(), msg=cls.__name__)
             self.assertTrue(torch.equal(cached[0].top_idx_int32[..., 0].long(), ref), msg=cls.__name__)
 
-    def test_f0755667_recheck_budget_and_planner_regressions(self) -> None:
+    def test_vram_budget_and_planner_edge_regressions(self) -> None:
         from utq.allocate.mix_planner import plan_source_mix
         from utq.index._joint_donors import AuxDonorSpec, DenseDonorSpec, assemble_joint_recipe
 
@@ -454,7 +454,7 @@ class TestUtq020AuditRegressions(unittest.TestCase):
         )
         self.assertEqual(jrec["budget_scope"], "routed_shards_only")
 
-    def test_f0755667_recheck_gate_corpus_cache_cli_card_stats(self) -> None:
+    def test_pv_gate_corpus_cache_cli_card_stats_regressions(self) -> None:
         from utq._core.term import open_safe_progress_handle, sanitize_json_value
         from utq.card.render import _validate_collection_url, _validate_x_handle
         from utq.index.stats import compute_source_stats

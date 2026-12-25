@@ -317,12 +317,12 @@ def mix_from_recipe(
         )
 
     sel_comps = recipe.get("selected_components") or {}
-    ov_warns = set(budget_component_warnings(recipe))
+    ov_warns = budget_component_warnings(recipe)
     rec_warns = [str(w) for w in (recipe.get("warnings") or []) if isinstance(w, str) and w]
     if local_info is not None:
         warnings = [w for w in rec_warns if w not in ov_warns]
     else:
-        warnings = list(dict.fromkeys([*rec_warns, *ov_warns]))
+        warnings = list(dict.fromkeys([*ov_warns, *rec_warns]))
     if dry_run:
         dry_out: dict[str, Any] = {
             "ok": True, "dry_run": True, "out_dir": str(raw_odir),
@@ -332,6 +332,8 @@ def mix_from_recipe(
             "estimated_resident_gib": recipe.get("estimated_resident_gib"),
             "avg_quant_bpw": recipe.get("avg_quant_bpw"),
         }
+        if "budget_scope" in recipe:
+            dry_out["budget_scope"] = recipe["budget_scope"]
         if isinstance(recipe.get("joint_plan"), dict):
             dry_out["joint_plan"] = recipe["joint_plan"]
         if local_stats:
@@ -537,6 +539,8 @@ def mix_from_recipe(
                 "whole_layer_copies": actual_wl_copies,
                 **fin_res,
             }
+            if "budget_scope" in recipe:
+                out["budget_scope"] = recipe["budget_scope"]
             if sel_comps:
                 out["selected_components"] = sel_comps
             if warnings:
@@ -587,6 +591,8 @@ def mix_from_recipe(
         "mixed_layers": mixed_layers, "skipped_verified": skipped_verified,
         "bytes_fetched": bytes_fetched, "http_requests": http_requests,
     }
+    if "budget_scope" in recipe:
+        out["budget_scope"] = recipe["budget_scope"]
     if sel_comps:
         out["selected_components"] = sel_comps
     if warnings:

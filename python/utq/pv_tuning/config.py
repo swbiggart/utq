@@ -353,7 +353,7 @@ class PVTuningConfig:
         return asdict(self)
 
 
-# Backward-compatible aliases for lab shims and prior callers.
+# Backward-compatible aliases for compatibility shims and prior callers.
 PvGateConfig = PVGateConfig
 PvTuneConfig = PVTuningConfig
 

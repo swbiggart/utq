@@ -52,7 +52,7 @@ from .stage1_helpers import (
     split_train_val_indices,
 )
 
-# Backward-compatible private helper aliases used by stage2 and lab tests.
+# Backward-compatible private helper aliases used by stage2 and unit tests.
 _call_layer_with_doc = call_layer_with_doc
 _discover_norm_and_router_params = discover_norm_and_router_params
 _discover_stage1_projections = discover_stage1_projections

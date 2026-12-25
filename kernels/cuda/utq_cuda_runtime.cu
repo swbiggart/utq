@@ -4169,17 +4169,6 @@ static int run_moe_dev_impl(
     const int cublas_mode = (allow_cublas && eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 && !capturing)
         ? query_moe_cublas_mode() : -1;
     const uint32_t cublas_min_m_per_e = (cublas_mode == 0) ? query_moe_cublas_min_m_per_e() : 0u;
-    if (allow_cublas && eff_mode == UTQ_CUDA_MOE_PREFILL_BF16 && capturing) {
-        const uint64_t total_slots = uint64_t(n_tokens) * uint64_t(topk);
-        const uint64_t eager_max_slots = (env_cap_slots > 0u)
-            ? std::min<uint64_t>(total_slots, env_cap_slots)
-            : std::min<uint64_t>(total_slots, PRE_CHUNK_SLOTS_MAX);
-        if (cublas_mode == 1 ||
-            (cublas_mode == 0 &&
-             eager_max_slots >= uint64_t(E) * uint64_t(cublas_min_m_per_e))) {
-            return -1;
-        }
-    }
     const uint32_t alloc_want_slots = (capturing || ctx->pre_graph_captured)
         ? std::max(1u, topk)
         : choose_pre_chunk_slots(ctx, n_tokens * topk, topk, H, I, need_x_slots, need_i8);
@@ -4223,9 +4212,6 @@ static int run_moe_dev_impl(
                 ((cublas_mode == 1) ||
                  (cublas_mode == 0 &&
                   uint64_t(sub_slots) >= uint64_t(E) * uint64_t(cublas_min_m_per_e)));
-            if (capturing && want_cublas) {
-                return -1;
-            }
             bool try_cublas = !capturing && want_cublas && ensure_cublas_moe_ready(ctx, E, max_exp_bytes, &e_chunk);
             CublasMoeScratch& cm = ctx->cublas_moe;
 
