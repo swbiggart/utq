@@ -15,15 +15,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## Python package `utq` [0.3.0] - 2026-12-26
+## Python package `utq` [0.3.0] - 2026-12-30
 
 ### Added
 
+- Feature-gated `rate_high` extension (`6.5–8.0 bpw`, `bpw_x2` `13..16`) for encoding, decoding, and shard mixing across CUDA, Metal, and MLX.
+- Exact joint dense, embedding, `lm_head`, and routed MoE allocation under explicit GPU and host-RAM PLE budgets.
+- Portable `utq.release.v1` checkpoint manifests for verifying assembled releases.
+- Opt-in `--allow-cross-hessian` flag for mixing Hessian-calibrated sources with distinct `hessian_fingerprint` values while keeping default mixing fail-closed.
 - `--config FILE` launches TOML jobs with CLI overrides. `utq plan` writes `utq.plan.v1` files in TOML or JSON,
   and `convert`, `quantize`, `calibrate` and `finalize` accept both formats.
 - Roofline CUDA runtime upgrades isolate shared-expert scratch for vLLM CUDA Graphs, extend `launch_moe128` to uniform and mixed codebooks, align active decode byte estimates and planning profiles, and pin local expert hashes during index builds.
 - Tile-aligned dense and vocabulary tensor parallelism (`TP >= 2`) for `utq.vllm` (column-parallel, row-parallel, QKV, merged projections, and padded partial-vocab embeddings/heads).
-- Header-only checkpoint discovery (`utq discover`) and signed local remote-code approvals (`utq approve-code`) enforced across Transformers and MLX CLI loaders, including overlay bases and server backend pins.
+- Header-only checkpoint discovery (`utq discover`) and signed local remote-code approvals (`utq discover --approve-remote-code`) enforced across Transformers and MLX CLI loaders, including overlay bases and server backend pins.
 - Vision linear weight quantization (`--vision-bpw`) with strict resume, provenance checks, and explicit text-only evaluation reporting.
 - Multi-GPU `utq index tune --gpus-per-worker` candidate scoring across disjoint CUDA groups and optional trailing MTP layer exclusion.
 - Document-buffered stacked MoE Hessian calibration (`UTQ_MOE_HESSIAN_FLUSH_DOCS`, `UTQ_MOE_HESSIAN_FLUSH_MIB`), VRAM-gated CUDA lookup-table placement (`UTQ_CALIBRATE_NO_PLACE_ON_GPU`), and same-backend shard-pool reuse.
