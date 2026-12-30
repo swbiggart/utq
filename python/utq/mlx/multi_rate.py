@@ -22,6 +22,7 @@ from .multi_rate_storage import (
     build_multi_rate_storage,
     build_per_expert_storage,
 )
+from .nax_moe import _multi_prefill_kernel, _nax_moe_enabled
 
 __all__ = [
     "MAX_MULTI_RATE_BUCKETS",
@@ -76,18 +77,7 @@ def _get_mr_kernels() -> dict[str, Any]:
             source=_load_mr_shader("_UTQ_MLX_MULTI_DEC_PROJ_SRC"),
             ensure_row_contiguous=True,
         ),
-        "pre": mx.fast.metal_kernel(
-            name="utq_mlx_mr_pre",
-            input_names=[
-                "x", "x_scale", "tok_order", "order", "tiles",
-                "wg_flat", "wu_flat", "g_word_off", "u_word_off", "e_rate_cb",
-                "gs_row", "us_row", "g_bias", "u_bias", "lut_all", "params",
-            ],
-            output_names=["out"],
-            header=hdr,
-            source=_load_mr_shader("_UTQ_MLX_MULTI_PRE_SRC"),
-            ensure_row_contiguous=True,
-        ),
+        "pre": _multi_prefill_kernel(False),
     }
 
 
@@ -272,6 +262,9 @@ class MultiRate:
             return mx.zeros((*indices.shape, orig_h_out), dtype=x.dtype)
         slots = rows * top_k
         eids_flat = indices.reshape(-1)
+        if eids_flat.dtype in (mx.uint64, mx.int64):
+            # Clamp before narrowing so a large invalid ID cannot wrap to a valid expert.
+            eids_flat = mx.minimum(eids_flat, mx.array(self.num_e, dtype=eids_flat.dtype))
         if eids_flat.dtype in (mx.uint8, mx.uint16, mx.uint32, mx.uint64):
             eids_u32 = eids_flat.astype(mx.uint32)
         else:
@@ -432,7 +425,17 @@ class MultiRate:
         sorted_idx = eids_clamped[order]
         tok_order = (order // top_k).astype(mx.uint32)
 
-        bm = 32
+        # Crossover measured on M5 Ultra for Qwen4 MultiRate (0.76x at 1024, 0.97x at 3072, 1.04x at 4096, 1.47x at 8192).
+        use_nax = (
+            slots >= 4096
+            and g["pad_n"] % (64 if self.can_fuse_gu else 128) == 0
+            and u["pad_n"] % (64 if self.can_fuse_gu else 128) == 0
+            and d["pad_n"] % 128 == 0
+            and _nax_moe_enabled(mx)
+        )
+        if use_nax:
+            mrk = {"pre": _multi_prefill_kernel(True)}
+        bm = 64 if use_nax else 32
         max_tiles = min(slots, self.num_e + 1 + (slots // bm))
         p_tiles = self._pcache.get_or_make(mx, ("mr_tiles", slots, bm, max_tiles), [slots, bm, max_tiles, 0])
         tiles, _ = kernels["moe_build_tiles"](
@@ -463,6 +466,8 @@ class MultiRate:
                 output_shapes=[(n_rows, proj["pad_k"]), (n_rows,)],
                 output_dtypes=[mx.float16, mx.float32],
             )
+            if use_nax and use_tok:
+                xr = xr[tok_order]
             return xr, xsc, use_tok
 
         xg_rot, xg_sc, g_use_tok = _prep(x2d, g, use_tok_map=True)

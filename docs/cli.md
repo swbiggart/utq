@@ -1312,9 +1312,10 @@ Standalone `utq.mlx.load(..., backend="mlx_vlm")` selects the same parity-verifi
 dual-rate experts for compatible Qwen4 layers (`UTQ_MLX_DUAL_RATE=0` disables the
 dual-rate fast path; `UTQ_MLX_SHARED_FUSED=0` disables fused shared-expert + scalar-gate
 + routed combine inside `utq omlx serve`). On Apple Silicon M5+ (Metal 4 NAX), grouped
-MoE prefill uses FP16-operand NAX `matmul2d` for both dual-rate and generic lane-major
-MoE blocks (`UTQ_MLX_NAX_MOE=0` falls back to Metal 3.2 `simdgroup_half8x8`). Other
-layouts keep the general bucket implementation.
+MoE prefill uses FP16-operand NAX `matmul2d` for eligible single-rate, dual-rate and
+`MultiRate` lane-major blocks. `MultiRate` uses NAX from 4,096 routed slots with
+2–8 active buckets. Set `UTQ_MLX_NAX_MOE=0` to use Metal 3.2 `simdgroup_half8x8`.
+Other layouts keep the general bucket implementation.
 With `mlx-vlm==0.8.5`, the local five-layer causal Qwen4-35B DFlash2 checkpoint needs
 the explicit Python adapter below. It sets causal attention before constructing the
 draft layers, checks the result and keeps the upstream registry unchanged.

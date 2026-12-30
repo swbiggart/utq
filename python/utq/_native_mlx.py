@@ -52,7 +52,7 @@ _FILE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("nax_moe_prefill.metal", (
         "_UTQ_MLX_NAX_MOE_HEADER",
         "_UTQ_MLX_NAX_DUAL_TILES_SRC", "_UTQ_MLX_NAX_DUAL_PRE_SRC",
-        "_UTQ_MLX_NAX_MOE_GU_SRC", "_UTQ_MLX_NAX_MOE_DN_SRC",
+        "_UTQ_MLX_NAX_MOE_GU_SRC", "_UTQ_MLX_NAX_MOE_DN_SRC", "_UTQ_MLX_NAX_MULTI_PRE_SRC",
     )),
     ("exact_verify_can.metal", (
         "_UTQ_MLX_EXACT_CAN_EXT", "_UTQ_MLX_DEC_EXACT_1_SRC",
