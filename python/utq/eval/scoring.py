@@ -11,10 +11,11 @@ from typing import Any, Callable
 
 from .._core.model_specs import is_visual_key
 from .._core.paths import require_safe_rel_path
+from ..vision.detect import detect_vision_quantization
 from .constants import POSITION_BUCKETS
 from .kl import kl_metrics_fp64_torch
 from .ppl import bootstrap_arm_ci
-from .teacher_cache import _reconstruct_teacher_logits
+from .teacher_cache import _reconstruct_teacher_logits, validated_logit_postproc
 
 
 def verify_loaded_utq_modules(
@@ -45,10 +46,9 @@ def verify_loaded_utq_modules(
     if not isinstance(tensors_cfg, dict):
         raise ValueError("utq_config.json is missing a valid 'tensors' mapping.")
 
-    has_visual_tower = (
-        getattr(student_model, "visual", None) is not None
-        or getattr(getattr(student_model, "model", None), "visual", None) is not None
-    )
+    from ..hf.model_paths import _has_visual_submodule
+
+    has_visual_tower = _has_visual_submodule(student_model)
 
     expected_dense = 0
     expected_embed = 0
@@ -153,6 +153,7 @@ def _score_student_against_cache(
         allowed_snapshot_subdirs=allowed_subdirs,
     )
     t_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    logit_postproc = validated_logit_postproc(t_manifest)
     lm_p = require_safe_rel_path(
         teacher_cache_dir,
         str(t_manifest["lm_head"]["exported_file"]),
@@ -225,7 +226,9 @@ def _score_student_against_cache(
                 allowed_snapshot_subdirs=allowed_subdirs,
             )
             shard_data = load_file(str(shard_p), device="cpu")
-            t_logits = _reconstruct_teacher_logits(shard_data["hidden_states"], lm_w_eval, lm_b_eval, device=device)
+            t_logits = _reconstruct_teacher_logits(
+                shard_data["hidden_states"], lm_w_eval, lm_b_eval, device=device, logit_postproc=logit_postproc
+            )
             res = kl_metrics_fp64_torch(
                 t_logits,
                 s_logits,
@@ -534,9 +537,12 @@ def build_evaluation_identity(
     add_bos: bool | None,
     source_ple_encoding: str | None = None,
     runtime_ple_dtype: str | None = None,
+    utq_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build deterministic `evaluation_identity` provenance block binding teacher, panels, runtime, and PLE dtype."""
+    vision = detect_vision_quantization(utq_cfg or {})
     body: dict[str, Any] = {
+        "vision_quantization": vision, "eval_scope": vision["eval_scope"],
         "active_ple_dtype": str(active_ple_dtype),
         "teacher": teacher,
         "teacher_revision": teacher_revision,
@@ -557,6 +563,13 @@ def build_evaluation_identity(
         "enable_thinking": enable_thinking,
         "add_bos": add_bos,
     }
+    postproc = {
+        tk: transform
+        for tk, m in sorted(cached_manifests.items())
+        if isinstance(m, dict) and (transform := (m.get("lm_head") or {}).get("logit_postproc")) is not None
+    }
+    if postproc:
+        body["teacher_logit_postproc"] = postproc
     if source_ple_encoding is not None:
         body["source_ple_encoding"] = str(source_ple_encoding)
     if runtime_ple_dtype is not None:

@@ -168,7 +168,7 @@ def evaluate_utq_checkpoint(
         if m_obj is not None:
             validate_teacher_cache_manifest(
                 m_obj,
-                expected_track=tname,
+                expected_track=tname, require_floor=True,
                 panel_path=ppath,
                 teacher_spec=teacher_spec,
                 teacher_revision=teacher_revision,
@@ -428,6 +428,7 @@ def evaluate_utq_checkpoint(
                     rt_lib_sha = sha256_file(rt_p)
         engine_kind = "utq_hf_native" if native_rt is not None else "utq_hf_materialized"
         eval_identity = build_evaluation_identity(
+            utq_cfg=ple_utq_cfg,
             active_ple_dtype=active_ple_dtype,
             source_ple_encoding=source_ple_encoding,
             runtime_ple_dtype=runtime_ple_dtype,
@@ -453,10 +454,13 @@ def evaluate_utq_checkpoint(
             "source_ple_encoding": source_ple_encoding,
             "runtime_ple_dtype": runtime_ple_dtype,
             "evaluation_identity": eval_identity,
+            "vision_quantization": eval_identity["vision_quantization"], "eval_scope": eval_identity["eval_scope"],
             "kl_precision": "fp64_unclamped",
             "clamped": False,
             "footprint": footprint,
             "metadata": {
+                **({"teacher_logit_postproc": eval_identity["teacher_logit_postproc"]}
+                   if "teacher_logit_postproc" in eval_identity else {}),
                 "teacher": eff_teacher,
                 "teacher_revision": eff_teacher_rev,
                 "active_ple_dtype": active_ple_dtype,

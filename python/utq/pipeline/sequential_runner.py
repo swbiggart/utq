@@ -11,7 +11,6 @@ from .._core.shard import (
     LayerShardAccumulator,
     ShardProvenance,
     _scan_checkpoint_shard_keys,
-    format_seed_hex,
     layer_weight_content_fingerprint,
 )
 from ..encode.cuda import UtqCudaEncoder, ensure_libutq_enc, get_encoder_source_tag
@@ -19,19 +18,22 @@ from ..encode.math_ops import make_rademacher_su, pad_up, quantize_weight_utq
 from ..encode.metal import UtqMetalEncoder, ensure_libutq_metal_enc, get_metal_encoder_source_tag
 from ..pack import (
     UTQ_BIT_ORDER, UTQ_FORMAT_VERSION, UTQ_MUL_CONST, TensorWriteSpec, checkpoint_fingerprint,
-    default_codebook_for_bpw_x2, detect_moe_activation, finalize_utq_dir, valid_bpw_codebook,
+    default_codebook_for_bpw_x2, detect_moe_activation, valid_bpw_codebook,
     verify_lut_hashes, verify_utq_safetensors, write_aligned_safetensors_streaming,
 )
 from ..sequential.accumulators import DenseDualGramAccumulator, MoeDualGramAccumulator, select_dual_moe_accum_device
+from ..sequential.aux_embed import finalize_sequential_targets, run_sequential_aux_embed_head
 from ..sequential.config import (
-    LayerDiagnostics, QepHyperparams, SequentialConfig, TrajectoryManifest,
-    assert_legacy_reuse_disabled, format_seq_hessian_fingerprint, resolve_layer_su_seed,
-    sequential_engine_source_hash,
+    QepHyperparams, SequentialConfig, TrajectoryManifest, assert_legacy_reuse_disabled,
+    format_seq_hessian_fingerprint, resolve_layer_su_seed, sequential_engine_source_hash,
 )
 from ..sequential.dual_stream import get_peak_rss_gib, run_dual_stream_layers, run_ordered_layer_subblocks
 from ..sequential.engine import encode_weight_qep
 from ..sequential.hooks import discover_sequential_layer_targets
-from ..sequential.progress import create_sequential_tui, deterministic_execution, format_scale_refit_summary
+from ..sequential.progress import (
+    build_layer_diagnostics, create_sequential_tui, deterministic_execution,
+    maybe_warn_low_expert_hits, summarize_refit_metrics,
+)
 from ..sequential.qep_math import normalize_and_shrink_gram_and_cross
 
 
@@ -39,7 +41,7 @@ def build_layer_provenance_hfp(raw_hfp: str, cfg: Any, *, is_moe: bool) -> str:
     """Attach antithetic or sequential provenance suffixes so sequential shards never collide with standard pools."""
     hfp = f"{raw_hfp}+antithetic_b128" if (cfg.antithetic_mlp and not is_moe) else raw_hfp
     if getattr(cfg, "mode", "standard") == "sequential":
-        hp = QepHyperparams(shrink_alpha=float(cfg.shrink_alpha), lambda_rel=float(cfg.damp))
+        hp = QepHyperparams(shrink_alpha=float(cfg.shrink_alpha))
         return format_seq_hessian_fingerprint(
             hfp,
             hyperparams=hp,
@@ -70,6 +72,7 @@ def encode_pipeline_target(
     cfg: Any,
     row_swt: Any | None = None,
     quantize_fn: Any | None = None,
+    seed: int | None = None,
 ) -> tuple[Any, dict[str, float] | None]:
     """Encode one pipeline target in `'standard'` or `'sequential'` mode."""
     q_extra: dict[str, Any] = {}
@@ -81,12 +84,13 @@ def encode_pipeline_target(
         c_mat = lookup_cross_gram(h_dict, tgt.hessian_key)
         if c_mat is None:
             raise ValueError(f"Sequential mode requires cross-Gram matrix for {tgt.prefix!r} ({tgt.hessian_key}_cross / C_{tgt.hessian_key} / {tgt.hessian_key}.C).")
-        hp = QepHyperparams(shrink_alpha=float(cfg.shrink_alpha), lambda_rel=float(cfg.damp))
+        hp = QepHyperparams(shrink_alpha=float(cfg.shrink_alpha))
+        eff_seed = int(cfg.seed) if seed is None else int(seed)
         return encode_weight_qep(
             enc=enc, W_ref=tgt.weight, H_tilde=H, C=c_mat, su_f32=su_f32, rate_x2=t_rx2, hyperparams=hp, cb_id=t_cid,
             damp=cfg.damp, block_ldl=cfg.block_ldl, shared_H=shared_H, chunk_experts=cfg.chunk_experts,
             warm_steps=cfg.warm_steps, return_wq=False, deterministic=bool(getattr(cfg, "deterministic", False)),
-            seed=int(cfg.seed), **q_extra,
+            is_gdn="linear_attn" in tgt.prefix.split("."), seed=eff_seed, **q_extra,
         )
     q_fn = quantize_weight_utq if quantize_fn is None else quantize_fn
     qres = q_fn(
@@ -94,20 +98,6 @@ def encode_pipeline_target(
         shared_H=shared_H, chunk_experts=cfg.chunk_experts, warm_steps=cfg.warm_steps, return_wq=False, **q_extra,
     )
     return qres, None
-
-
-def summarize_refit_metrics(metrics_list: list[dict[str, float]]) -> str:
-    """Aggregate per-target scale-refit acceptance metrics into a compact TUI detail string."""
-    if not metrics_list:
-        return ""
-    n = float(len(metrics_list))
-    agg = {
-        "scale_beta_clip_rate": sum(float(m.get("scale_beta_clip_rate", 0.0)) for m in metrics_list) / n,
-        "scale_beta_reject_rate": sum(float(m.get("scale_beta_reject_rate", 0.0)) for m in metrics_list) / n,
-        "scale_beta_min": min(float(m.get("scale_beta_min", 1.0)) for m in metrics_list),
-        "scale_beta_max": max(float(m.get("scale_beta_max", 1.0)) for m in metrics_list),
-    }
-    return format_scale_refit_summary(agg)
 
 
 def _open_seq_encoder(dev_kind: str, gpu_id: int) -> tuple[Any, str, str]:
@@ -172,7 +162,7 @@ def _encode_dense_group(
             enc=enc, W_ref=w_ref, H_tilde=h_t, C=c_t, su_f32=su_cache[(sg, pad_k)],
             rate_x2=p_rx2, hyperparams=hp, cb_id=p_cid, damp=cfg.damp, block_ldl=cfg.block_ldl,
             shared_H=True, chunk_experts=cfg.chunk_experts, warm_steps=cfg.warm_steps,
-            return_wq=True, deterministic=deterministic, seed=seed,
+            is_gdn=("linear_attn" in tgt.rel_name), return_wq=True, deterministic=deterministic, seed=seed,
         )
         refit_list.append(m_refit)
         if qres.Wq_orig is not None:
@@ -222,8 +212,14 @@ def run_sequential_calibration(
     t_start = time.time()
 
     with deterministic_execution(deterministic, seed=eff_seed):
-        hp = QepHyperparams(lambda_rel=float(cfg.damp), shrink_alpha=float(cfg.shrink_alpha))
-        seq_cfg = SequentialConfig(mode="sequential", hyperparams=hp, deterministic=deterministic, seed=eff_seed)
+        hp = QepHyperparams(shrink_alpha=float(cfg.shrink_alpha))
+        seq_cfg = SequentialConfig(
+            mode="sequential",
+            hyperparams=hp,
+            apply_int8_aux_in_student=bool(getattr(cfg, "apply_int8_aux_in_student", True)),
+            deterministic=deterministic,
+            seed=eff_seed,
+        )
         assert_legacy_reuse_disabled(seq_cfg, legacy_pool_dir=cfg.shard_pool_dir, legacy_resume=False)
         cal_paths, mix_weights = resolve_calibration_paths(cfg)
         has_mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
@@ -283,18 +279,19 @@ def run_sequential_calibration(
         summaries: dict[str, Any] = {}
 
         enc_dev_kind = "mps" if use_mps else "cuda"
+        layer_results_by_target: dict[str, dict[int, dict[str, Any]]] = {}
         with _open_seq_encoder(enc_dev_kind, primary_gid)[0] as enc:
             enc_tag = get_metal_encoder_source_tag() if enc_dev_kind == "mps" else get_encoder_source_tag()
             w_label = "Metal" if enc_dev_kind == "mps" else f"GPU{primary_gid}"
             enc_dev = getattr(enc, "torch_device", None) or device
 
             for rspec, out_dir in cfg.out_dirs.items():
-                copied_meta = copied_meta_map[rspec]
                 layer_results: dict[int, dict[str, Any]] = {}
                 layer_diags: list[dict[str, Any]] = []
                 l_rates, l_cbs = rate_maps[rspec], cb_maps[rspec]
                 strict_p = plan_by_target.get(rspec) is not None and plan_by_target[rspec].get("granularity") == "projection"
                 want_set = set(layer_ids)
+                low_hit_warned = [False]
 
                 with create_sequential_tui(
                     title=cfg.model_dir.name,
@@ -340,17 +337,18 @@ def run_sequential_calibration(
                         timings = {"accum": 0.0, "viterbi": 0.0, "write": 0.0}
                         moe_state: dict[str, Any] = {}
 
-                        def _on_mlp_in(c_mi: Any, q_mi: Any, c_moe: list[Any], q_moe: list[Any]) -> dict[str, Any]:
-                            st = (
-                                _encode_dense_group(
-                                    enc=enc, enc_dev=enc_dev, lid=lid, linears=tgts.mlp_in_linears,
-                                    c_in=c_mi, q_in=q_mi, resolve_pair=_pair, hp=hp, cfg=cfg,
-                                    deterministic=deterministic, seed=eff_seed, su_cache=su_cache,
-                                    acc=acc, refit_list=refit_list, timings=timings,
-                                )
-                                if use_dense
-                                else {}
+                        def _dense(linears: tuple[Any, ...], clean: Any, student: Any) -> dict[str, Any]:
+                            if not use_dense:
+                                return {}
+                            return _encode_dense_group(
+                                enc=enc, enc_dev=enc_dev, lid=lid, linears=linears,
+                                c_in=clean, q_in=student, resolve_pair=_pair, hp=hp, cfg=cfg,
+                                deterministic=deterministic, seed=eff_seed, su_cache=su_cache,
+                                acc=acc, refit_list=refit_list, timings=timings,
                             )
+
+                        def _on_mlp_in(c_mi: Any, q_mi: Any, c_moe: list[Any], q_moe: list[Any]) -> dict[str, Any]:
+                            st = _dense(tgts.mlp_in_linears, c_mi, q_mi)
                             mspec = tgts.moe_spec
                             if use_moe and mspec is not None and c_moe and q_moe:
                                 t_a = time.monotonic()
@@ -358,15 +356,14 @@ def run_sequential_calibration(
                                 m_acc = MoeDualGramAccumulator(
                                     mspec.num_experts, mspec.hidden_dim, mspec.intermediate_dim,
                                     accum_device=adev, compute_device=device, allocate_down=False,
+                                    weight_by_routing=hp.weight_by_routing,
                                 )
-                                paired6 = [
-                                    (cd.hidden_2d, qd.hidden_2d, qd.top_k_idx, cd.top_k_idx, cd.top_k_weights, qd.top_k_weights)
-                                    for cd, qd in zip(c_moe, q_moe)
-                                ]
+                                paired6 = [(cd.hidden_2d, qd.hidden_2d, qd.top_k_idx, cd.top_k_idx, cd.top_k_weights, qd.top_k_weights) for cd, qd in zip(c_moe, q_moe)]
                                 m_acc.accumulate_gate_up_docs(paired6, chunk_experts=cfg.chunk_experts)
+                                low_hit_warned[0] = maybe_warn_low_expert_hits(m_acc.hits, mspec.hidden_dim, tui, already_warned=low_hit_warned[0])
                                 h_gu, c_gu = normalize_and_shrink_gram_and_cross(
                                     m_acc.H_gu, m_acc.C_gu, m_acc.hits, shrink_alpha=hp.shrink_alpha,
-                                    shrink_c_to_pool=True, chunk_experts=cfg.chunk_experts,
+                                    shrink_c_to_pool=hp.pool_moe_c, chunk_experts=cfg.chunk_experts,
                                 )
                                 timings["accum"] += max(0.0, time.monotonic() - t_a)
                                 moe_state["m_acc"] = m_acc
@@ -404,24 +401,19 @@ def run_sequential_calibration(
                             return st
 
                         def _on_mlp_out(c_mo: Any, q_mo: Any, c_moe: list[Any], q_moe: list[Any]) -> dict[str, Any]:
-                            st = (
-                                _encode_dense_group(
-                                    enc=enc, enc_dev=enc_dev, lid=lid, linears=tgts.mlp_out_linears,
-                                    c_in=c_mo, q_in=q_mo, resolve_pair=_pair, hp=hp, cfg=cfg,
-                                    deterministic=deterministic, seed=eff_seed, su_cache=su_cache,
-                                    acc=acc, refit_list=refit_list, timings=timings,
-                                )
-                                if use_dense
-                                else {}
-                            )
+                            st = _dense(tgts.mlp_out_linears, c_mo, q_mo)
                             m_acc = moe_state.get("m_acc")
                             mspec = moe_state.get("mspec")
                             if m_acc is not None and mspec is not None and len(mspec.proj_names) >= 3:
                                 d_role = mspec.proj_names[2]
                                 t_a = time.monotonic()
-                                paired3 = [(cd.hidden_2d, qd.hidden_2d, qd.top_k_idx) for cd, qd in zip(c_moe, q_moe)]
+                                down_docs = [
+                                    (cd.hidden_2d, qd.hidden_2d, qd.top_k_idx, qd.top_k_weights)
+                                    if hp.weight_by_routing else (cd.hidden_2d, qd.hidden_2d, qd.top_k_idx)
+                                    for cd, qd in zip(c_moe, q_moe)
+                                ]
                                 m_acc.accumulate_down_docs(
-                                    paired3, moe_state["w_gate_clean"], moe_state["w_up_clean"],
+                                    down_docs, moe_state["w_gate_clean"], moe_state["w_up_clean"],
                                     moe_state["w_gate_quant"], moe_state["w_up_quant"],
                                     moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit,
                                     moe_linear_beta=moe_linear_beta, chunk_experts=cfg.chunk_experts,
@@ -459,26 +451,8 @@ def run_sequential_calibration(
 
                         sub_res = run_ordered_layer_subblocks(
                             ctx, tgts,
-                            on_attn_in=(
-                                lambda c, q: _encode_dense_group(
-                                    enc=enc, enc_dev=enc_dev, lid=lid, linears=tgts.attn_in_linears,
-                                    c_in=c, q_in=q, resolve_pair=_pair, hp=hp, cfg=cfg,
-                                    deterministic=deterministic, seed=eff_seed, su_cache=su_cache,
-                                    acc=acc, refit_list=refit_list, timings=timings,
-                                )
-                                if use_dense
-                                else {}
-                            ),
-                            on_attn_out=(
-                                lambda c, q: _encode_dense_group(
-                                    enc=enc, enc_dev=enc_dev, lid=lid, linears=tgts.attn_out_linears,
-                                    c_in=c, q_in=q, resolve_pair=_pair, hp=hp, cfg=cfg,
-                                    deterministic=deterministic, seed=eff_seed, su_cache=su_cache,
-                                    acc=acc, refit_list=refit_list, timings=timings,
-                                )
-                                if use_dense
-                                else {}
-                            ),
+                            on_attn_in=lambda c, q: _dense(tgts.attn_in_linears, c, q),
+                            on_attn_out=lambda c, q: _dense(tgts.attn_out_linears, c, q),
                             on_mlp_in=_on_mlp_in,
                             on_mlp_out=_on_mlp_out,
                             config=seq_cfg,
@@ -500,6 +474,7 @@ def run_sequential_calibration(
                         )
                         seq_hfp = format_seq_hessian_fingerprint(
                             cal_hfp_base, hyperparams=hp, mode="sequential",
+                            apply_int8_aux_in_student=seq_cfg.apply_int8_aux_in_student,
                             deterministic=deterministic, engine_source_hash=eng_hash,
                         )
                         prov = ShardProvenance(
@@ -508,6 +483,7 @@ def run_sequential_calibration(
                             damp=cfg.damp, warm_steps=cfg.warm_steps, model_dir_name=cfg.model_dir.name,
                             model_fingerprint=model_fp, scope=eff_scope, adapter="calibrate_sequential",
                             encoder_tag=enc_tag, shrink_alpha=cfg.shrink_alpha, hessian_mode="sequential_qep",
+                            exclude_proj=(*cfg.exclude_proj, "linear_attn.out_proj"), quant_mode="sequential",
                             weight_content_fp=wfp, **cal_prov,
                         )
                         meta = prov.build_metadata(
@@ -530,13 +506,11 @@ def run_sequential_calibration(
                             "tb_fallback_pct": round(fb_pct, 4), "elapsed_s": round(dt, 2),
                             "targets": acc.target_stats, "timings": timings,
                         }
-                        layer_diags.append(
-                            LayerDiagnostics(
-                                layer_idx=lid, layer_type="moe" if tgts.moe_spec is not None else "dense",
-                                elapsed_s=dt, stream_bytes_cpu=ctx.stream_bytes_cpu(),
-                                peak_rss_gib=get_peak_rss_gib(),
-                            ).to_dict()
-                        )
+                        layer_diags.append(build_layer_diagnostics(
+                            layer_idx=lid, is_moe=tgts.moe_spec is not None, refit_list=refit_list,
+                            m_acc=moe_state.get("m_acc"), elapsed_s=dt,
+                            stream_bytes_cpu=ctx.stream_bytes_cpu(), peak_rss_gib=get_peak_rss_gib(),
+                        ).to_dict())
                         return {
                             "layer_idx": lid, "timings": timings, "detail": detail,
                             "snr_db": None if math.isnan(mean_snr) else mean_snr,
@@ -544,10 +518,16 @@ def run_sequential_calibration(
                             "fb_pct": fb_pct,
                         }
 
+                    want_final = (max_lid == n_total - 1) and (
+                        any(getattr(tr, "lm_head_rx2", None) is not None for tr in target_rate_specs.values())
+                        or bool(getattr(cfg, "capture_lm_head_fisher", False) or getattr(cfg, "capture_lm_head_hessian", False))
+                    )
+                    final_clean: list[Any] = []
                     run_dual_stream_layers(
                         model=model, layers_mod=layers_mod, layer_pfx=layer_pfx, cal_docs=cal_docs,
                         device=device, on_layer=_on_layer, max_stream_lid=max_lid, config=seq_cfg,
                         tui=tui, progress_cb=progress_cb, stage_key="sequential", worker_label=w_label,
+                        on_final_docs=(lambda ds: final_clean.extend(d.clean_hidden_cpu for d in ds)) if want_final else None,
                     )
                     tui.finish_stage("sequential", detail=f"{len(layer_results)} layers")
 
@@ -555,27 +535,21 @@ def run_sequential_calibration(
                     mode="sequential", engine_source_hash=eng_hash, base_cal_hfp=cal_hfp_base,
                     hyperparams=hp.to_dict(), layer_diagnostics=layer_diags, deterministic=deterministic,
                 ).write_atomic(out_dir / "trajectory_manifest.json")
+                layer_results_by_target[rspec] = layer_results
 
-                elapsed_tot = time.time() - t_start
-                if cfg.finalize:
-                    extra = {
-                        "mode": "sequential", "deterministic": deterministic, "block_ldl": cfg.block_ldl,
-                        "damp": cfg.damp, "shrink_alpha": cfg.shrink_alpha, "warm_steps": cfg.warm_steps,
-                        "seed": format_seed_hex(eff_seed), "rate_spec": rspec, "encoded_layers": len(layer_results),
-                        "copied_metadata": copied_meta,
-                    }
-                    summaries[rspec] = finalize_utq_dir(
-                        out_dir, model_dir=cfg.model_dir, extra_config=extra,
-                        plan=plan_by_target.get(rspec), expected_layers=layer_ids,
-                        layer_results_override=layer_results, elapsed_s=elapsed_tot,
-                        require_license=cfg.require_license,
-                    )
-                else:
-                    summaries[rspec] = {
-                        "format": "utq.v1", "finalized": False, "mode": "sequential",
-                        "deterministic": deterministic, "out_dir": str(out_dir),
-                        "encoded_layers": len(layer_results), "total_elapsed_s": round(elapsed_tot, 2),
-                    }
+            aux_by_target = run_sequential_aux_embed_head(
+                cfg=cfg, model=model, cal_docs=cal_docs, device=device,
+                target_rate_specs=target_rate_specs, primary_gid=primary_gid,
+                enc=enc, enc_dev_kind=enc_dev_kind, model_fp=model_fp, enc_tag=enc_tag,
+                final_clean_tensors=final_clean or None, layer_pfx=layer_pfx,
+            )
+            final_clean.clear()
+            summaries = finalize_sequential_targets(
+                cfg=cfg, apply_int8_aux_in_student=seq_cfg.apply_int8_aux_in_student,
+                deterministic=deterministic, eff_seed=eff_seed, layer_ids=layer_ids,
+                layer_results_by_target=layer_results_by_target, copied_meta_map=copied_meta_map,
+                plan_by_target=plan_by_target, aux_by_target=aux_by_target, t_start=t_start,
+            )
         del model
         gc.collect()
     return summaries

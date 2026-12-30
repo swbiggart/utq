@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import csv
+import email
 import hashlib
 import io
+import os
 import pathlib
 import tarfile
 import unittest
@@ -51,22 +53,31 @@ def _verify_wheel_record(whl_path: pathlib.Path) -> tuple[list[str], str, str, s
         )
 
 
-_SDIST_PATH = _find_dist_file("utq-*.tar.gz")
-_LINUX_WHL_PATH = _find_dist_file("utq-*-py3-none-manylinux_2_28_x86_64.whl")
-_MACOS_WHL_PATH = _find_dist_file("utq-*-py3-none-macosx_15_0_arm64.whl")
-
-
 class TestBuiltDistArtifacts(unittest.TestCase):
-    @unittest.skipUnless(_SDIST_PATH is not None, "dist/utq-*.tar.gz not built")
+    def _artifact(self, pattern: str) -> pathlib.Path:
+        path = _find_dist_file(pattern)
+        if path is None:
+            reason = f"Missing dist/{pattern}"
+            if os.getenv("UTQ_REQUIRE_DIST_ARTIFACTS", "").strip().lower() in {"1", "true", "yes", "on"}:
+                self.fail(reason)
+            self.skipTest(reason)
+        return path
+
+    def _check_dependencies(self, pkg_meta: str) -> None:
+        requirements = email.message_from_string(pkg_meta).get_all("Requires-Dist", [])
+        hard_reqs = [req for req in requirements if "extra ==" not in req]
+        self.assertEqual(hard_reqs, [])
+
     def test_sdist_contents_and_purity(self) -> None:
-        assert _SDIST_PATH is not None
-        with tarfile.open(_SDIST_PATH, "r:gz") as tf:
+        sdist = self._artifact("utq-*.tar.gz")
+        with tarfile.open(sdist, "r:gz") as tf:
             names = tf.getnames()
         self.assertFalse(
             any(n.endswith((".so", ".dylib", ".metallib")) for n in names),
             f"sdist must not bundle platform binaries: {[n for n in names if n.endswith(('.so', '.dylib', '.metallib'))]}",
         )
         for suffix in (
+            "/docker/Dockerfile.vllm", "/docker/README.md",
             "/SPEC.md", "/INTEGRATING.md", "/LICENSE", "/NOTICE", "/THIRD_PARTY_NOTICES.md",
             "/include/utq_v1.h", "/quantizer/utq_trellis_enc.cu", "/quantizer/utq_trellis_enc.metal",
             "/quantizer/utq_metal_enc.mm", "/kernels/cuda/utq_cuda_runtime.cu",
@@ -82,17 +93,25 @@ class TestBuiltDistArtifacts(unittest.TestCase):
             "/python/utq/vllm/__init__.py", "/scripts/lint.sh",
         ):
             self.assertTrue(any(n.endswith(suffix) for n in names), f"sdist missing {suffix}")
-        _verify_sdist_tar_ownership(_SDIST_PATH)
+        _verify_sdist_tar_ownership(sdist)
 
-    @unittest.skipUnless(_LINUX_WHL_PATH is not None, "manylinux_2_28 CUDA wheel not built in dist/")
     def test_manylinux_cuda_wheel_integrity(self) -> None:
-        import email
+        self._check_linux_wheel("manylinux_2_28_x86_64")
 
-        assert _LINUX_WHL_PATH is not None
-        names, wheel_meta, pkg_meta, ep_text = _verify_wheel_record(_LINUX_WHL_PATH)
+    def test_manylinux_aarch64_cuda_wheel_integrity(self) -> None:
+        self._check_linux_wheel("manylinux_2_28_aarch64")
+
+    def _check_linux_wheel(self, platform: str) -> None:
+        tag = f"py3-none-{platform}"
+        path = self._artifact(f"utq-*-{tag}.whl")
+        names, wheel_meta, pkg_meta, ep_text = _verify_wheel_record(path)
+        with zipfile.ZipFile(path) as zf:
+            for lib in ("libutq_cuda_runtime.so", "libutq_selector2.so", "libutq_trellis_enc.so"):
+                with zf.open(f"utq/_libs/{lib}") as stream:
+                    self.assertEqual(stream.read(4), b"\x7fELF", lib)
         for req in (
-            "utq/_libs/libutq_selector2.so", "utq/vllm/replay.py", "utq/vllm/fixed_batch.py",
-            "utq/_libs/libutq_cuda_runtime.so", "utq/_native.py", "utq/_core/__init__.py", "utq/pack/__init__.py",
+            "utq/vllm/replay.py", "utq/vllm/fixed_batch.py",
+            "utq/_native.py", "utq/_core/__init__.py", "utq/pack/__init__.py",
             "utq/allocate/__init__.py", "utq/calibrate/__init__.py", "utq/card/__init__.py", "utq/cli/__init__.py",
             "utq/eval/__init__.py", "utq/embed_head/__init__.py", "utq/hf/__init__.py",
             "utq/mlx/__init__.py", "utq/mlx/exact_verify.py", "utq/_native_mlx/exact_verify_lm.metal",
@@ -103,26 +122,16 @@ class TestBuiltDistArtifacts(unittest.TestCase):
         self.assertTrue(any(n.endswith("share/utq/tools/build_reuse_hashes.py") for n in names))
         wheel_msg = email.message_from_string(wheel_meta)
         self.assertEqual(wheel_msg.get("Root-Is-Purelib"), "false")
-        self.assertEqual(wheel_msg.get_all("Tag"), ["py3-none-manylinux_2_28_x86_64"])
+        self.assertEqual(wheel_msg.get_all("Tag"), [tag])
         self.assertEqual(wheel_msg.get_payload().strip(), "")
-        # Core package has zero mandatory runtime dependencies (optional extras use `; extra ==`).
-        hard_reqs = [
-            ln for ln in pkg_meta.splitlines()
-            if ln.startswith("Requires-Dist:") and "extra ==" not in ln
-        ]
-        self.assertEqual(hard_reqs, [], f"Unexpected mandatory Requires-Dist: {hard_reqs}")
+        self._check_dependencies(pkg_meta)
         self.assertIn("[vllm.general_plugins]", ep_text)
         self.assertIn("utq = utq.vllm:register_plugin", ep_text)
-        with zipfile.ZipFile(_LINUX_WHL_PATH, "r") as zf:
-            magic = zf.read("utq/_libs/libutq_cuda_runtime.so")[:4]
-        self.assertEqual(magic, b"\x7fELF")
 
-    @unittest.skipUnless(_MACOS_WHL_PATH is not None, "macosx_15_0_arm64 Metal wheel not built in dist/")
     def test_macos_metal_wheel_integrity(self) -> None:
-        import email
-
-        assert _MACOS_WHL_PATH is not None
-        names, wheel_meta, _, _ = _verify_wheel_record(_MACOS_WHL_PATH)
+        path = self._artifact("utq-*-py3-none-macosx_15_0_arm64.whl")
+        names, wheel_meta, pkg_meta, _ = _verify_wheel_record(path)
+        self._check_dependencies(pkg_meta)
         for req in (
             "utq/_libs/utq_metal32.metallib", "utq/_libs/utq_metal4.metallib",
             "utq/_libs/libutq_metal_runtime.dylib", "utq/_libs/utq_trellis_enc_m32.metallib",
@@ -137,7 +146,7 @@ class TestBuiltDistArtifacts(unittest.TestCase):
         self.assertEqual(wheel_msg.get("Root-Is-Purelib"), "false")
         self.assertEqual(wheel_msg.get_all("Tag"), ["py3-none-macosx_15_0_arm64"])
         self.assertEqual(wheel_msg.get_payload().strip(), "")
-        osvers = _verify_macos_wheel_metallibs(_MACOS_WHL_PATH)
+        osvers = _verify_macos_wheel_metallibs(path)
         self.assertLessEqual(osvers["utq_metal32.metallib"], (15, 0))
         self.assertLessEqual(osvers["utq_trellis_enc_m32.metallib"], (15, 0))
         self.assertLessEqual(osvers["utq_metal4.metallib"], (26, 0))

@@ -22,6 +22,7 @@ from .._core.enc_common import MetalToolchainError
 from .._core.term import cli_display_prefs, restore_all_cursors
 from .cmd_bench import register_bench_parser
 from .cmd_completion import register_completion_parser
+from .cmd_discover import register_discover_parser
 from .cmd_doctor import register_doctor_parser
 from .cmd_inspect import (  # noqa: F401
     _cmd_build_encoder,
@@ -63,6 +64,7 @@ from .parsers_quant import (
     register_quantize_parser,
 )
 from .parsers_tune import register_tune_parser
+from .toml_config import expand_toml_config_argv
 
 
 def _load_agent_guide() -> str:
@@ -96,7 +98,8 @@ class _AgentGuideAction(argparse.Action):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="utq",
-        usage="utq [-h] [-V] [--agent-guide] [-q] [--color {auto,always,never}] [--debug] COMMAND ...",
+        usage=("utq [-h] [-V] [--agent-guide] [-q] [--color {auto,always,never}] [--debug] "
+               "[--config FILE] [COMMAND ...]"),
         description="UTQ (Unified Trellis Quantization, utq.v1) command-line interface.",
         epilog=_ROOT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -127,9 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Show full Python tracebacks on error",
     )
+    p.add_argument("--config", metavar="FILE", help="Load a TOML job or plan. CLI options take precedence.")
     sub = p.add_subparsers(
         dest="cmd",
-        required=True,
+        required=False,
         prog="utq",
         metavar="COMMAND",
         title=argparse.SUPPRESS,
@@ -148,13 +152,17 @@ def build_parser() -> argparse.ArgumentParser:
     register_index_parsers(sub)
 
     # --- Inspect & Verify ---
+    register_discover_parser(sub)
     register_inspect_verify_parsers(sub)
 
     from ..card import register_cli as register_card_cli
     from ..eval import register_cli as register_eval_cli
     from ..mlx import register_cli as register_mlx_cli
 
+    from .cmd_publish import register_publish_parsers
+
     register_card_cli(sub)
+    register_publish_parsers(sub)
     register_eval_cli(sub)
     register_mlx_cli(sub)
 
@@ -276,10 +284,10 @@ def _scoped_sigterm_cursor_restore() -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    wants_json_parse = "--json" in raw_argv and "--help" not in raw_argv and "-h" not in raw_argv
     parser = build_parser()
     try:
-        if wants_json_parse:
+        raw_argv = expand_toml_config_argv(raw_argv, parser)
+        if "--json" in raw_argv and "--help" not in raw_argv and "-h" not in raw_argv:
             err_buf = io.StringIO()
             try:
                 with contextlib.redirect_stderr(err_buf):
@@ -309,6 +317,11 @@ def main(argv: list[str] | None = None) -> int:
                     except BrokenPipeError:
                         _silence_broken_stdout()
                 raise
+        if not args.cmd:
+            raise CliUsageError("specify a command or --config FILE")
+    except CliUsageError as exc:
+        _emit_cli_error("", str(exc), use_json="--json" in raw_argv, code="ERR_INVALID_ARGS")
+        return 2
     except BrokenPipeError:
         _silence_broken_stdout()
         return 0
@@ -316,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "cmd", "") == "omlx":
         # argparse consumes a leading option terminator even with REMAINDER.
         args.arguments = raw_argv[raw_argv.index("serve") + 1 :]
+    args._raw_argv = list(raw_argv)
     use_json = bool(getattr(args, "json", False))
     debug = bool(getattr(args, "debug", False))
     quiet = bool(getattr(args, "quiet", False))

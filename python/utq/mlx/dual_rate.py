@@ -9,187 +9,15 @@ from .._core.env import temporary_env
 from .._native_mlx import load_mlx_shader
 from ._state import _exact_fp32_enabled, _float_to_u32, _pkg
 from .kernels import _choose_moe_dec_sk_tg, _get_kernels, _get_lut_f16
-from .layout import _mark_lm_trellis, _valid_mlx_bpw_codebook, transcode_to_lane_major
+from .dual_rate_storage import _PAIRS as _PAIRS, _valid_bank_pair, build_dual_bank_storage as build_dual_bank_storage
+from .moe_ops import _default_prefill_rows
 from .nax_moe import _nax_dual_prefill_kernel, _nax_dual_tile_kernel, _nax_moe_enabled
 
-# Supported K=2 (cb_id, bpw_x2) bank pairs covering Qwen4 and DeepSeek-V4.1 Beat 1 mixes.
-_PAIRS = (
-    ((0, 2), (0, 3)),
-    ((0, 2), (0, 4)),
-    ((0, 2), (0, 5)),
-    ((0, 3), (0, 4)),
-    ((0, 3), (0, 5)),
-    ((0, 3), (0, 6)),
-    ((0, 4), (0, 5)),
-    ((0, 4), (0, 6)),
-    ((0, 5), (0, 6)),
-    ((0, 6), (0, 7)),
-    ((0, 7), (2, 8)),
-    ((2, 8), (2, 9)),
-    ((2, 9), (2, 10)),
-)
-_SUPPORTED_GEOMS: dict[tuple[int, int, int], int] = {
+_DEFAULT_TOP_K: dict[tuple[int, int, int], int] = {
     (256, 2048, 512): 8,    # Qwen4
     (384, 5120, 2304): 6,   # DeepSeek-V4.1
 }
 _VERIFIED_TEMPLATES: set[tuple[Any, ...]] = set()
-
-
-def _valid_bank_pair(pair: tuple[tuple[int, int], tuple[int, int]]) -> bool:
-    (c0, r0), (c1, r1) = pair
-    if not (_valid_mlx_bpw_codebook(r0, c0) and _valid_mlx_bpw_codebook(r1, c1)):
-        return False
-    return pair in _PAIRS or (c0 == c1 and r0 == r1)
-
-
-def build_dual_bank_storage(
-    mx: Any,
-    gn: dict[str, Any],
-    un: dict[str, Any],
-    dn: dict[str, Any],
-    *,
-    slice_fn: Any,
-    shared_gu_su: bool,
-    eff_layout: str,
-    strict_bounds: bool,
-    has_bias: bool,
-    act_mode: int | None,
-    activation: Any | None,
-) -> tuple[dict[str, Any], list[tuple[Any, list[int], Any]]] | None:
-    """Build zero-copy 2-bank GU and 2-bank DN lane-major storage + contiguous triplet slices.
-
-    Returns `(dual_banks, triplet_specs)` when experts have `<= 2` distinct GU `(cb, rate)` pairs
-    and `<= 2` distinct DN `(cb, rate)` pairs (with `gate == up` per expert and `len(triplets) >= 2`).
-    Every triplet bucket is a zero-copy axis-0 slice of its GU and DN bank (1.00x GPU memory).
-    """
-    num_e = int(gn["E"])
-    h, inter, h_out = int(gn["orig_k"]), int(gn["orig_n"]), int(dn["orig_n"])
-    if (
-        eff_layout != "lane_major"
-        or strict_bounds
-        or has_bias
-        or activation is not None
-        or act_mode not in (0, 1)
-        or h != h_out
-        or gn["pad_k"] != h
-        or gn["pad_n"] != inter
-        or dn["pad_k"] != inter
-        or dn["pad_n"] != h
-        or gn["su_per_e"]
-        or un["su_per_e"]
-        or dn["su_per_e"]
-        or not shared_gu_su
-        or num_e > 512
-        or (h % 128) != 0
-        or (inter % 128) != 0
-    ):
-        return None
-
-    gu_set: set[tuple[int, int]] = set()
-    dn_set: set[tuple[int, int]] = set()
-    cells: dict[tuple[tuple[int, int], tuple[int, int]], list[int]] = {}
-    for e in range(num_e):
-        gs = (int(gn["cbs"][e]), int(gn["rates"][e]))
-        us = (int(un["cbs"][e]), int(un["rates"][e]))
-        ds = (int(dn["cbs"][e]), int(dn["rates"][e]))
-        if gs != us:
-            return None
-        gu_set.add(gs)
-        dn_set.add(ds)
-        cells.setdefault((gs, ds), []).append(e)
-
-    if len(cells) < 2 or len(gu_set) > 2 or len(dn_set) > 2:
-        return None
-    gu_pairs = sorted(gu_set)
-    dn_pairs = sorted(dn_set)
-    gu_pair_2 = (gu_pairs[0], gu_pairs[1] if len(gu_pairs) == 2 else gu_pairs[0])
-    dn_pair_2 = (dn_pairs[0], dn_pairs[1] if len(dn_pairs) == 2 else dn_pairs[0])
-    if not (_valid_bank_pair(gu_pair_2) and _valid_bank_pair(dn_pair_2)):
-        return None
-
-    gu_banks: list[tuple[Any, Any, Any, Any]] = []
-    gu_slices: dict[tuple[int, int], tuple[int, int]] = {}
-    routes_gu = [-1] * num_e
-    gu_su = None
-    for gi, gp in enumerate(gu_pairs):
-        order: list[int] = []
-        for di, dp in enumerate(dn_pairs):
-            exps = cells.get((gp, dp), [])
-            lo = len(order)
-            order.extend(exps)
-            gu_slices[(gi, di)] = (lo, len(order))
-        gtw, gsr, gsu, _ = slice_fn(mx, gn, order, gp[1])
-        utw, usr, _usu, _ = slice_fn(mx, un, order, gp[1])
-        gtw = transcode_to_lane_major(gtw, rate_x2=gp[1])
-        utw = transcode_to_lane_major(utw, rate_x2=gp[1])
-        gsr = gsr if gsr.dtype == mx.float32 else gsr.astype(mx.float32)
-        usr = usr if usr.dtype == mx.float32 else usr.astype(mx.float32)
-        if gu_su is None:
-            gu_su = gsu if gsu.dtype == mx.uint32 else gsu.astype(mx.uint32)
-        mx.eval(gtw, gsr, utw, usr, gu_su)
-        gu_banks.append((gtw, gsr, utw, usr))
-        for local_i, global_e in enumerate(order):
-            routes_gu[global_e] = (gi << 16) | local_i
-
-    dn_banks: list[tuple[Any, Any]] = []
-    dn_slices: dict[tuple[int, int], tuple[int, int]] = {}
-    routes_dn = [-1] * num_e
-    dn_su = None
-    for di, dp in enumerate(dn_pairs):
-        order = []
-        for gi, gp in enumerate(gu_pairs):
-            exps = cells.get((gp, dp), [])
-            lo = len(order)
-            order.extend(exps)
-            dn_slices[(gi, di)] = (lo, len(order))
-        dtw, dsr, dsu, _ = slice_fn(mx, dn, order, dp[1])
-        dtw = transcode_to_lane_major(dtw, rate_x2=dp[1])
-        dsr = dsr if dsr.dtype == mx.float32 else dsr.astype(mx.float32)
-        if dn_su is None:
-            dn_su = dsu if dsu.dtype == mx.uint32 else dsu.astype(mx.uint32)
-        mx.eval(dtw, dsr, dn_su)
-        dn_banks.append((dtw, dsr))
-        for local_i, global_e in enumerate(order):
-            routes_dn[global_e] = (di << 16) | local_i
-
-    if -1 in routes_gu or -1 in routes_dn:
-        raise ValueError("incomplete dual-bank expert partition")
-
-    if len(gu_banks) == 1:
-        gu_banks.append(gu_banks[0])
-    if len(dn_banks) == 1:
-        dn_banks.append(dn_banks[0])
-
-    triplet_specs = []
-    for gi, gp in enumerate(gu_pairs):
-        gtw_b, gsr_b, utw_b, usr_b = gu_banks[gi]
-        for di, dp in enumerate(dn_pairs):
-            exps = cells.get((gp, dp), [])
-            if not exps:
-                continue
-            glo, ghi = gu_slices[(gi, di)]
-            dlo, dhi = dn_slices[(gi, di)]
-            dtw_b, dsr_b = dn_banks[di]
-            gtw_s = gtw_b if (glo == 0 and ghi == int(gtw_b.shape[0])) else _mark_lm_trellis(gtw_b[glo:ghi])
-            utw_s = utw_b if (glo == 0 and ghi == int(utw_b.shape[0])) else _mark_lm_trellis(utw_b[glo:ghi])
-            gsr_s = gsr_b if (glo == 0 and ghi == int(gsr_b.shape[0])) else gsr_b[glo:ghi]
-            usr_s = usr_b if (glo == 0 and ghi == int(usr_b.shape[0])) else usr_b[glo:ghi]
-            dtw_s = dtw_b if (dlo == 0 and dhi == int(dtw_b.shape[0])) else _mark_lm_trellis(dtw_b[dlo:dhi])
-            dsr_s = dsr_b if (dlo == 0 and dhi == int(dsr_b.shape[0])) else dsr_b[dlo:dhi]
-            sig = (gp, gp, dp)
-            triplet_specs.append((sig, list(exps), (gtw_s, gsr_s, gu_su, utw_s, usr_s, gu_su, dtw_s, dsr_s, dn_su)))
-
-    dual_banks = {
-        "gu_banks": gu_banks,
-        "dn_banks": dn_banks,
-        "gu_pair": gu_pair_2,
-        "dn_pair": dn_pair_2,
-        "routes_gu": routes_gu,
-        "routes_dn": routes_dn,
-        "gu_su": gu_su,
-        "dn_su": dn_su,
-    }
-    return dual_banks, triplet_specs
 
 
 def _route_table(switch: Any) -> tuple[list[int], list[int], tuple[int, int, int, int], tuple[int, int, int, int]]:
@@ -237,11 +65,11 @@ def _route_table(switch: Any) -> tuple[list[int], list[int], tuple[int, int, int
     )
 
 
-def _validate_buckets_common(switch: Any) -> tuple[int, int, int, int, int, int]:
+def _validate_buckets_common(switch: Any) -> tuple[int, int, int, int, int]:
     """Validate unsharded, bias-free lane-major geometry shared across all buckets."""
     num_e = int(switch.num_experts)
     h, inter, h_out = int(switch.input_dims), int(switch.hidden_dims), int(switch.output_dims)
-    if h != h_out or (num_e, h, inter) not in _SUPPORTED_GEOMS:
+    if h != h_out or not (2 <= num_e <= 512 and h > 0 and inter > 0 and h % 128 == inter % 128 == 0):
         raise ValueError(f"unsupported DualRate geometry E={num_e}, H={h}, I={inter}")
     a = switch.buckets[0]
     act_mode = a.act_mode
@@ -270,7 +98,7 @@ def _validate_buckets_common(switch: Any) -> tuple[int, int, int, int, int, int]
             or sub.down_s_u is not a.down_s_u
         ):
             raise ValueError("expected unsharded, bias-free lane-major experts with shared signs")
-    return num_e, h, inter, _SUPPORTED_GEOMS[(num_e, h, inter)], act_mode, lim_u32
+    return num_e, h, inter, act_mode, lim_u32
 
 
 @functools.lru_cache(maxsize=4)
@@ -355,10 +183,15 @@ def _wide_kernel() -> Any:
 class DualRate:
     """One global expert permutation per stage (GU & DN). Plans are local to the loaded model."""
 
-    def __init__(self, switch: Any):
+    def __init__(self, switch: Any, *, top_k: int | None = None):
         self.mx, _ = _pkg()._require_mlx()
         routes_gu, routes_dn, (gc0, gr0, gc1, gr1), (dc0, dr0, dc1, dr1) = _route_table(switch)
-        self.num_e, self.h, self.i, self.top_k, self.act_mode, self.lim_u32 = _validate_buckets_common(switch)
+        self.num_e, self.h, self.i, self.act_mode, self.lim_u32 = _validate_buckets_common(switch)
+        if top_k is None:
+            top_k = getattr(switch, "top_k", _DEFAULT_TOP_K.get((self.num_e, self.h, self.i)))
+        if top_k is None or not 1 <= top_k <= min(self.num_e, 32):
+            raise ValueError(f"unsupported DualRate top_k={top_k}")
+        self.top_k = top_k
         self.gu_tpl = [("C0", gc0), ("R0", gr0), ("C1", gc1), ("R1", gr1)]
         self.dn_tpl = [("C0", dc0), ("R0", dr0), ("C1", dc1), ("R1", dr1)]
         self.geom_tpl = [
@@ -386,8 +219,10 @@ class DualRate:
         self.dn = [r_dn, _get_lut_f16(dc0), _get_lut_f16(dc1), d0, ds0, d1, ds1]
         self.geometry = tuple(sub._geom_sig for sub in switch.buckets)
         nax_large = _nax_moe_enabled(self.mx) and self.num_e >= 384
-        self.minimum = 96 if nax_large else max(16, (self.num_e + self.top_k - 1) // self.top_k)
+        self.minimum = 96 if nax_large else _default_prefill_rows(self.num_e, self.top_k)
         self.wide_min = 96 if nax_large else 256
+        if _DEFAULT_TOP_K.get((self.num_e, self.h, self.i)) != self.top_k:
+            self.wide_min = max(self.wide_min, (1024 + self.top_k - 1) // self.top_k)
         self.decode = []
         for gate, tiles, blocks, (r0, r1), tpl in (
             (True, self.i // 32, self.h // 128, (gr0, gr1), self.gu_tpl),
@@ -414,17 +249,19 @@ class DualRate:
             grp = exps_all[k_i % len(exps_all)]
             dec_ids.append(grp[(k_i // len(exps_all)) % len(grp)])
         max_be = max(sub.num_experts for sub in switch.buckets)
-        pre_rows = min(255, max(self.minimum, (2 * max_be + self.top_k - 1) // self.top_k))
+        pre_rows = max(self.minimum, _default_prefill_rows(max_be, self.top_k))
         pre_ids = (mx.arange(pre_rows * self.top_k, dtype=mx.uint32) % self.num_e).reshape(1, pre_rows, self.top_k)
         dec_sent_u = mx.array([*dec_ids[:-1], self.num_e], dtype=mx.uint32).reshape(1, 1, self.top_k)
         dec_sent_s = mx.array([-1, *dec_ids[1:]], dtype=mx.int32).reshape(1, 1, self.top_k)
+        wide_rows = max(257, self.wide_min + 1, pre_rows)
         cases = (
             (1, mx.array(dec_ids, dtype=mx.uint32).reshape(1, 1, self.top_k), False),
             (1, dec_sent_u, False),
             (1, dec_sent_s, False),
             (pre_rows, pre_ids, False),
-            (257, mx.broadcast_to(mx.array(dec_ids, dtype=mx.uint32), (1, 257, self.top_k)), True),
-            (257, (mx.arange(257 * self.top_k, dtype=mx.uint32) % (self.num_e + 1)).reshape(1, 257, self.top_k), True),
+            (wide_rows, mx.broadcast_to(mx.array(dec_ids, dtype=mx.uint32), (1, wide_rows, self.top_k)), True),
+            (wide_rows, (mx.arange(wide_rows * self.top_k, dtype=mx.uint32)
+                         % (self.num_e + 1)).reshape(1, wide_rows, self.top_k), True),
         )
         for rows, ids, vary in cases:
             x = mx.broadcast_to((mx.arange(self.h) % 31 - 15).astype(mx.bfloat16), (1, rows, self.h))

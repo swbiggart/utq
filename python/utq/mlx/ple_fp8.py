@@ -70,7 +70,7 @@ def _get_offloaded_fp8_ngram_embedding_cls() -> type:
                     f"PLE row slice [{r_off}:{r_off + n_rows}] exceeds shard rows {total_rows}"
                 )
 
-            scale_arr = scale.reshape(())
+            scale_arr = scale if scale.shape == () else scale.reshape(())
             mx.eval(scale_arr)
             out_dtype = mx.result_type(mx.bfloat16, scale_arr.dtype)
             # Store arrays via object.__setattr__ so `model.parameters()` omits them (0 GB eager eval).
@@ -323,6 +323,10 @@ def prepare_mlx_ple_offload(
         )
     else:
         nf4_files, nf4_keys = set(), set()
+    if fp8_keys and not nf4_keys:
+        from .ple_resident_fp8 import install_resident_fp8_ple
+
+        install_resident_fp8_ple(model, extra_required_bytes=extra_required_bytes)
     handled = fp8_keys | nf4_keys
     skip_files = fp8_files | nf4_files
     if fp8_keys and nf4_keys:

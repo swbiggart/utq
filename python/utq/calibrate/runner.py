@@ -7,27 +7,19 @@ import time
 from typing import Any, Callable
 
 from .._core.shard import (
-    ShardProvenance,
-    _scan_checkpoint_shard_keys,
-    format_seed_hex,
-    hessian_source_fingerprint,
-    layer_weight_content_fingerprint,
-    try_resume_or_pool_shard,
+    ShardProvenance, _scan_checkpoint_shard_keys, format_seed_hex,
+    hessian_source_fingerprint, layer_weight_content_fingerprint, try_resume_or_pool_shard,
 )
 from ..allocate import shard_pool_key
 from .._core.encode_tui import EncodeProgressTUI, StageSpec
 from ..encode.cuda import UtqCudaEncoder, ensure_libutq_enc, get_encoder_source_tag
 from ..encode.math_ops import make_hadamard_128
+from ..pack.constants import compatible_pool_tags
 from ..pack import (
-    checkpoint_fingerprint,
-    default_codebook_for_bpw_x2,
-    detect_moe_activation,
-    finalize_utq_dir,
-    inspect_utq_safetensors,
-    valid_bpw_codebook,
-    verify_lut_hashes,
-    verify_utq_safetensors,
+    checkpoint_fingerprint, default_codebook_for_bpw_x2, detect_moe_activation,
+    finalize_utq_dir, inspect_utq_safetensors, valid_bpw_codebook, verify_lut_hashes, verify_utq_safetensors,
 )
+from ..sequential.progress import deterministic_execution
 from .data import (
     CalibrationConfig,
     _load_hf_model,
@@ -122,40 +114,42 @@ def _run_calibration_waves(
             moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
             cal_docs=cal_docs, device=device, lm_head_acc=lm_head_acc, lm_head_mod=lm_mod,
             use_dense_on_layer=use_dense_on_layer, exclude_proj=cfg.exclude_proj, on_wave_captured=on_wave,
-            progress=progress,
+            stage_moe_to_cpu=not cfg.hessians_only, progress=progress,
         )
         return
 
     for w0 in range(0, len(target_layers), cfg.layers_per_wave):
         wave = target_layers[w0 : w0 + cfg.layers_per_wave]
+        head = w0 + len(wave) == len(target_layers) and lm_head_acc is not None and lm_mod is not None
         H_cpu, moe_H_gu, moe_H_dn, moe_hits, wave_linears = capture_wave_hessians(
             model=model, layers_mod=layers_mod, layer_pfx=layer_pfx, wave=wave,
             use_moe_on_layer=use_moe_on_layer, moe_specs=moe_specs,
             moe_act_mode=moe_act_mode, moe_swiglu_limit=moe_swiglu_limit, moe_linear_beta=moe_linear_beta,
             cal_docs=cal_docs, device=device, use_dense_on_layer=use_dense_on_layer,
-            exclude_proj=cfg.exclude_proj,
-            lm_head_mod=lm_mod if w0 == 0 else None, lm_head_acc=lm_head_acc if w0 == 0 else None,
+            exclude_proj=cfg.exclude_proj, lm_head_mod=lm_mod if head else None, lm_head_acc=lm_head_acc if head else None,
+            stage_moe_to_cpu=not cfg.hessians_only, early_stop_after_layer=None if head else max(wave),
             progress=progress,
         )
         on_wave(wave, H_cpu, moe_H_gu, moe_H_dn, moe_hits, wave_linears)
-        H_cpu.clear()
-        moe_H_gu.clear()
-        moe_H_dn.clear()
-        moe_hits.clear()
+        for tensors in (H_cpu, moe_H_gu, moe_H_dn, moe_hits):
+            tensors.clear()
         gc.collect()
         _empty_device_cache(torch, device)
 
 
 def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
-    """Run wave-chunked FP32->FP64 calibration (`--hessians-only` or inline multi-bpw `utq.v1`).
+    """Run wave-chunked FP32->FP64 calibration (`--hessians-only` or inline multi-bpw `utq.v1`)."""
+    with deterministic_execution(bool(cfg.deterministic), seed=int(cfg.seed)):
+        return _run_calibration_body(cfg)
 
-    Supports dense, hybrid linear-attention, and routed MoE (`stacked` and per-expert `ModuleList`)
-    Hugging Face models across CUDA, Apple Silicon MPS (`--hessians-only`), multi-GPU (`--gpus`),
-    and CPU-offloaded layer streaming (`--stream-layers`).
-    """
+
+def _run_calibration_body(cfg: CalibrationConfig) -> dict[str, Any]:
     import torch
 
+    from .._core.target_coverage import target_shapes
+    from .coverage import calibration_targets, validate_bindings
     dev_kind, primary_gid = _validate_calibrate_config(cfg)
+    targets = calibration_targets(cfg)
     verify_lut_hashes()
     t_start = time.time()
 
@@ -217,30 +211,31 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
 
     _validate_calibrate_layer_specs(
         layers_mod, layer_pfx, moe_specs, effective_scope=effective_scope,
-        layer_ids=layer_ids, hf_cfg=getattr(model, "config", None), model_name=model_name,
+        layer_ids=layer_ids, hf_cfg=getattr(model, "config", None), model_name=model_name, exclude_proj=cfg.exclude_proj,
     )
 
     use_moe_on_layer = {lid: (lid in moe_specs and effective_scope != "dense") for lid in layer_ids}
-    need_dense_specs = (
-        effective_scope == "all"
-        or cfg.dense_hessian_dir is not None
-        or any(tr.dense_rx2 is not None for tr in target_rate_specs.values())
-    )
-    dense_specs_by_layer: dict[int, list[tuple[str, str, str, Any]]] = {}
-    if need_dense_specs:
-        for lid in layer_ids:
-            if effective_scope == "all" or not use_moe_on_layer[lid]:
-                dense_specs_by_layer[lid] = _iter_layer_linear_groups(
-                    layers_mod[lid], f"{layer_pfx}.{lid}",
-                    allow_moe=use_moe_on_layer[lid], allow_empty=use_moe_on_layer[lid],
-                    exclude_proj=cfg.exclude_proj,
-                )
-        use_dense_on_layer = {lid: bool(dense_specs_by_layer.get(lid)) for lid in layer_ids}
-    else:
-        use_dense_on_layer = {lid: (not use_moe_on_layer[lid]) for lid in layer_ids}
+    need_specs = (targets is not None or effective_scope == "all" or cfg.dense_hessian_dir is not None
+                  or (effective_scope == "dense" and (moe_specs or cfg.exclude_proj))
+                  or any(tr.dense_rx2 is not None for tr in target_rate_specs.values()))
+    dense_specs_by_layer = {
+        lid: _iter_layer_linear_groups(
+            layers_mod[lid], f"{layer_pfx}.{lid}", allow_moe=lid in moe_specs,
+            allow_empty=use_moe_on_layer[lid] or bool(cfg.exclude_proj), exclude_proj=cfg.exclude_proj,
+        )
+        for lid in layer_ids if need_specs and (effective_scope == "all" or not use_moe_on_layer[lid])
+    }
+    if cfg.exclude_proj and (targets or effective_scope == "dense"):
+        layer_ids = [i for i in layer_ids if i in (targets or {}) or use_moe_on_layer[i] or dense_specs_by_layer.get(i)]
+    validate_bindings(targets, layers_mod, layer_ids, layer_pfx, {} if effective_scope == "dense" else moe_specs,
+                      dense_specs_by_layer, capture_only=cfg.hessians_only)
+    use_dense_on_layer = {lid: lid in dense_specs_by_layer or not use_moe_on_layer[lid] for lid in layer_ids}
     hook_dense_on_layer = {lid: (use_dense_on_layer[lid] and cfg.dense_hessian_dir is None) for lid in layer_ids}
     shrink_alpha_meta: float | None = cfg.shrink_alpha if any(use_moe_on_layer.values()) else None
 
+    if cfg.dense_hessian_dir is not None:
+        for lid, groups in dense_specs_by_layer.items():
+            load_dense_hessians_for_layer(cfg.dense_hessian_dir, lid, groups, shapes_only=True)
     cal_paths, norm_weights = resolve_calibration_paths(cfg)
     cal_docs = load_mixed_calibration_tokens(
         cal_paths,
@@ -329,7 +324,7 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
                 layer_ids=captured_only_layers, n_total=n_total, cal_docs_n=len(cal_docs), cal_len=cfg.cal_len,
                 cal_file_name=cal_file_name, cal_file_sha256=cal_sha, cal_shuffle_seed=cfg.cal_shuffle_seed,
                 trust_remote_code=cfg.trust_remote_code, stream_layers=cfg.stream_layers, gpus=cfg.gpus,
-                mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template,
+                mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template, deterministic=cfg.deterministic, seed=cfg.seed,
             )
             tui.finish_stage("finalize")
         return {
@@ -386,13 +381,13 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
             dhfp = hessian_source_fingerprint(cfg.dense_hessian_dir, lid, cfg.shrink_alpha, hash_cache=hash_cache)
             layer_hfp = f"{layer_hfp}:dense_h={dhfp}"
         wfp = layer_wfps.setdefault(
-            lid,
-            layer_weight_content_fingerprint(
-                cfg.model_dir, lid, hash_cache=hash_cache, shard_map_cache=shard_map_cache
-            ),
+            lid, layer_weight_content_fingerprint(cfg.model_dir, lid, hash_cache=hash_cache,
+                                                  shard_map_cache=shard_map_cache),
         )
         return ShardProvenance(
             expected_rx2=rx2, expected_cid=cid, expected_proj_rates=pr, expected_proj_cbs=pc,
+            exclude_proj=cfg.exclude_proj, quant_mode="standard",
+            expected_shapes=target_shapes(targets[lid]) if targets else None,
             block_ldl=cfg.block_ldl, used_hessian=True, hessian_fingerprint=layer_hfp, seed=cfg.seed,
             damp=cfg.damp, warm_steps=cfg.warm_steps, model_dir_name=model_name, model_fingerprint=model_fp,
             scope=effective_scope, adapter="hf_calibrate", encoder_tag=enc_tag, shrink_alpha=shrink_alpha_meta,
@@ -413,6 +408,7 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
             sp = odir / f"model-utq-L{lid:03d}.safetensors"
             reused = try_resume_or_pool_shard(
                 sp, prov=_make_prov(rspec, lid, layer_hmode), layer_idx=lid,
+                pool_tags=compatible_pool_tags(enc_tag),
                 resume=cfg.resume, pool_dir=cfg.shard_pool_dir,
                 verify_fn=verify_utq_safetensors, inspect_fn=inspect_utq_safetensors, pool_key_fn=shard_pool_key,
             )
@@ -544,7 +540,7 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
                 layer_ids=written_hessian_layers, n_total=n_total, cal_docs_n=len(cal_docs), cal_len=cfg.cal_len,
                 cal_file_name=cal_file_name, cal_file_sha256=cal_sha, cal_shuffle_seed=cfg.cal_shuffle_seed,
                 trust_remote_code=cfg.trust_remote_code, stream_layers=cfg.stream_layers, gpus=cfg.gpus,
-                mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template,
+                mix_cal_files=mix_cal_meta, chat_template=cfg.chat_template, deterministic=cfg.deterministic, seed=cfg.seed,
             )
 
         if need_inline_aux:
@@ -587,6 +583,7 @@ def run_calibration(cfg: CalibrationConfig) -> dict[str, Any]:
                 summaries[rspec] = finalize_utq_dir(
                     odir, model_dir=cfg.model_dir, extra_config=extra_c, plan=plan_objs[rspec],
                     expected_layers=layer_ids, layer_results_override=layer_results[rspec],
+                    expected_prefixes={i: list(target_shapes(ts)) for i, ts in targets.items()} if targets else None,
                     elapsed_s=elapsed_tot, require_license=cfg.require_license,
                 )
                 tui.update_stage("finalize", done=idx_t, detail=rspec)

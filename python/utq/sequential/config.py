@@ -41,6 +41,8 @@ _LAYER_PREFIX_STRIP_RX = re.compile(r"^(?:[A-Za-z0-9_.]+\.)?layers\.\d+\.")
 
 _PIPELINE_SIGN_TAGS: dict[str, str] = {
     "self_attn.q_proj": "qkv",
+    "self_attn.qkv_proj": "qkv",
+    "self_attn.gate_proj": "qkv",
     "self_attn.k_proj": "qkv",
     "self_attn.v_proj": "qkv",
     "self_attn.q_a_proj": "qkv",
@@ -52,6 +54,7 @@ _PIPELINE_SIGN_TAGS: dict[str, str] = {
     "linear_attn.in_proj_z": "lin_in",
     "linear_attn.out_proj": "lin_out",
     "mlp.gate_proj": "gu",
+    "mlp.gate_up_proj": "gu",
     "mlp.up_proj": "gu",
     "mlp.down_proj": "dn",
     "mlp.shared_expert.gate_proj": "sh_gu",
@@ -70,6 +73,8 @@ _PIPELINE_SIGN_TAGS: dict[str, str] = {
 
 _CALIBRATE_SIGN_TAGS: dict[str, str] = {
     "self_attn.q_proj": "attn_in",
+    "self_attn.qkv_proj": "attn_in",
+    "self_attn.gate_proj": "attn_in",
     "self_attn.k_proj": "attn_in",
     "self_attn.v_proj": "attn_in",
     "self_attn.q_a_proj": "attn_in",
@@ -81,6 +86,7 @@ _CALIBRATE_SIGN_TAGS: dict[str, str] = {
     "linear_attn.in_proj_z": "lin_in",
     "linear_attn.out_proj": "lin_out",
     "mlp.gate_proj": "mlp_in",
+    "mlp.gate_up_proj": "mlp_in",
     "mlp.up_proj": "mlp_in",
     "mlp.down_proj": "mlp_dn",
     "mlp.shared_expert.gate_proj": "sh_gu",
@@ -107,9 +113,9 @@ def _check_finite_ge(name: str, val: float, lo: float) -> None:
 class QepHyperparams:
     """Hyperparameters controlling sequential QEP updates and cross-Gram / Gram-free scale refit."""
 
-    alpha: float = 1.0
-    alpha_gdn: float | None = None
-    lambda_rel: float = 1e-3
+    alpha: float = 0.25
+    alpha_gdn: float | None = 0.15
+    lambda_rel: float = 0.05
     n0: float = 200.0
     shrink_alpha: float = 200.0
     scale_shrink_n0: float = 50.0
@@ -122,6 +128,7 @@ class QepHyperparams:
     alpha_down: float | None = None
     pool_moe_c: bool = False
     weight_by_routing: bool = False
+    max_step_rel: float | None = 0.15
 
     def __post_init__(self) -> None:
         _check_finite_ge("alpha", self.alpha, 0.0)
@@ -135,6 +142,12 @@ class QepHyperparams:
             raise ValueError(f"pool_moe_c must be a bool, got {self.pool_moe_c!r}")
         if not isinstance(self.weight_by_routing, bool):
             raise ValueError(f"weight_by_routing must be a bool, got {self.weight_by_routing!r}")
+        if self.max_step_rel is not None and (
+            isinstance(self.max_step_rel, bool)
+            or not math.isfinite(float(self.max_step_rel))
+            or float(self.max_step_rel) <= 0.0
+        ):
+            raise ValueError(f"max_step_rel must be finite and > 0 (or None), got {self.max_step_rel!r}")
         if isinstance(self.lambda_rel, bool) or not math.isfinite(self.lambda_rel) or self.lambda_rel <= 0.0:
             raise ValueError(f"lambda_rel must be finite and > 0, got {self.lambda_rel!r}")
         _check_finite_ge("n0", self.n0, 0.0)
@@ -239,12 +252,14 @@ class LayerDiagnostics:
     c_over_h_norm: float = 0.0
     qep_step_rel_norm: float = 0.0
     scale_beta_clip_rate: float = 0.0
+    scale_beta_reject_rate: float = 0.0
     scale_beta_min: float = 1.0
     scale_beta_max: float = 1.0
     elapsed_s: float = 0.0
     stream_bytes_cpu: int = 0
     peak_rss_gib: float = 0.0
     accum_device: str = "cpu"
+    qep_step_rel_max: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -395,6 +410,20 @@ def resolve_layer_su_seed(seed: int, layer_idx: int, proj_name: str, mode: str =
     return derive_layer_su_seed(int(seed), int(layer_idx), tag)
 
 
+def resolve_aux_sim_flag(aux_sim: str, passthrough_quant: str) -> bool:
+    """Resolve `--aux-sim` (`auto`|`int8`|`none`) against `--passthrough-quant` into a boolean flag."""
+    if not isinstance(aux_sim, str):
+        raise ValueError(f"Unsupported aux_sim={aux_sim!r} (expected 'auto', 'int8', or 'none')")
+    mode = aux_sim.strip().lower()
+    if mode == "auto":
+        return str(passthrough_quant).strip().lower() == "int8_gs64"
+    if mode == "int8":
+        return True
+    if mode == "none":
+        return False
+    raise ValueError(f"Unsupported aux_sim={aux_sim!r} (expected 'auto', 'int8', or 'none')")
+
+
 __all__ = [
     "HEAL_META_ALLOWLIST",
     "HEAL_META_CAL_SIG",
@@ -411,6 +440,7 @@ __all__ = [
     "VALID_SIGN_SEED_MODES",
     "assert_legacy_reuse_disabled",
     "format_seq_hessian_fingerprint",
+    "resolve_aux_sim_flag",
     "resolve_layer_su_seed",
     "resolve_layer_su_tag",
     "resolve_sign_group_tag",

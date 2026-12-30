@@ -19,8 +19,6 @@ from .._cli_util import (
     style_warn,
     use_color,
 )
-from .._core.paths import write_json_atomic
-from ..allocate import load_utq_plan, plan_allocation, plan_multi_target
 from ..pack import (
     CB_SPECS,
     finalize_utq_dir,
@@ -30,7 +28,10 @@ from ..pack import (
     verify_utq_dir,
     verify_utq_safetensors,
 )
+from ..vision.cli_hooks import preflight_finalize_vision
+from ..vision.detect import shard_vision, vision_label
 from .plan_render import render_plan
+from .toml_config import load_plan_file, write_plan_file
 
 
 def _dir_has_existing_complete_checkpoint(odir: pathlib.Path) -> bool:
@@ -53,9 +54,7 @@ def _dir_has_existing_complete_checkpoint(odir: pathlib.Path) -> bool:
     return False
 
 
-def _collect_inspect_bitrate_and_cb(
-    path: pathlib.Path, meta: dict[str, Any]
-) -> dict[str, Any]:
+def _collect_inspect_bitrate_and_cb(path: pathlib.Path, meta: dict[str, Any]) -> dict[str, Any]:
     """Union rectangular shard metadata with flat per-expert U8 tables for both human and JSON output."""
     rates_x2: set[int] = set()
     raw_rx2 = meta.get("bpw_x2")
@@ -200,14 +199,14 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     if not p.exists():
         raise FileNotFoundError(f"Shard file does not exist: {p}")
     if p.is_dir():
-        raise IsADirectoryError(
-            f"{p} is a directory; 'utq inspect' expects a .safetensors file "
-            f"(use 'utq verify {p}' to inspect a checkpoint directory)"
-        )
+        from ._active_bytes import inspect_directory
+        print(inspect_directory(p, sha256=args.sha256, as_json=args.json))
+        return 0
     info = inspect_utq_safetensors(p, compute_sha256=bool(args.sha256))
     meta = info.get("metadata") or {}
     prec = _collect_inspect_bitrate_and_cb(p, meta)
-    info.update(prec)
+    vision, has_vision = shard_vision(p, meta)
+    info.update(prec, vision_quantization=vision)
     if args.json:
         print(json.dumps(info, indent=2))
         return 0
@@ -239,6 +238,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     ]
     if cb_str is not None:
         lines.append(_kv("Codebook:", cb_str))
+    if has_vision:
+        lines.append(_kv("Vision:", vision_label(vision)))
     lines.append(_kv("Alignment:", align_str))
     if args.sha256 and info.get("sha256"):
         lines.append(_kv("SHA-256:", sgr(str(info["sha256"]), "dim", enabled=tty)))
@@ -247,7 +248,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    target = pathlib.Path(args.path)
+    from .._checkpoint import checkpoint_path
+    target = checkpoint_path(args.path)
     if not target.exists():
         raise FileNotFoundError(f"Path does not exist: {target}")
 
@@ -354,6 +356,10 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
     odir = pathlib.Path(target_dir)
     if not odir.is_dir():
         raise FileNotFoundError(f"Output directory does not exist: {odir}")
+    if bool(getattr(args, "repackage_ple", False)):
+        from .cmd_repackage import run_repackage_ple_cli
+
+        return run_repackage_ple_cli(args, odir)
 
     if ple_dir is not None and (base_dir is None or (req_mode is not None and req_mode != "complete")):
         raise CliUsageError("--ple-dir requires --base-dir DIR and --mode complete")
@@ -388,9 +394,7 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
         complete_from = None
         model_dir_arg = base_dir
 
-    aux_xform = None
-    aux_rec = None
-    aux_ple_fn = None
+    aux_xform = aux_rec = aux_ple_fn = None
     if passthrough_quant != "none" or mtp_quant != "none":
         from ..index.aux_repack import build_aux_passthrough_transformer
 
@@ -402,7 +406,11 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
 
         aux_ple_fn = stage_nf4_ple_shards
 
-    plan_obj = load_utq_plan(args.plan) if args.plan else None
+    try:
+        plan_obj = load_plan_file(args.plan) if args.plan else None
+    except (ValueError, OSError) as exc:
+        raise CliUsageError(f"Invalid --plan {args.plan}: {exc}") from exc
+    preflight_finalize_vision(odir, base_dir, exclude_prefixes=args.exclude_prefix, complete=complete_from is not None)
     summary = finalize_utq_dir(
         odir,
         model_dir=model_dir_arg,
@@ -451,10 +459,20 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             "cannot combine positional MODEL / --model-dir with --index or --source; "
             "use either a local base checkpoint or source-index planning"
         )
+    plan_mode = getattr(args, "mode", "standard") or "standard"
+    raw_excl = getattr(args, "exclude_proj", None)
+    profile = getattr(args, "plan_profile", None)
+    args.granularity = args.granularity or ("projection" if profile else "layer")
     if has_index or has_source:
+        if profile:
+            raise CliUsageError("--plan-profile requires checkpoint headers and cannot use --index or --source")
+        if plan_mode != "standard" or raw_excl:
+            raise CliUsageError("--mode and --exclude-proj apply only to local planning, not --index/--source")
         from .cmd_index import _cmd_plan_source
 
         return _cmd_plan_source(args)
+    if all(v is None for v in (args.target_bpw, args.target_gib, args.targets, args.device_memory_gib)):
+        raise CliUsageError("specify --target-bpw, --target-gib, --targets or --device-memory-gib")
     if getattr(args, "granularity", "layer") == "expert":
         raise CliUsageError("--granularity expert requires --index <utq_index.json|owner/repo>")
     model_dir = resolve_single_value(
@@ -466,30 +484,25 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     out_path = getattr(args, "output", None)
     cb_id = getattr(args, "codebook_id", None)
 
-    mpath = pathlib.Path(model_dir)
-    if not mpath.exists():
-        raise CliUsageError(f"model directory does not exist: {mpath}")
-    if not mpath.is_dir():
-        raise CliUsageError(f"model path is not a directory: {mpath}")
+    from ._plan_profiles import plan_checkpoint
 
-    offload_pats = list(args.offload_pattern or [])
+    from .._core.discovery import normalize_exclude_proj
+    try:
+        excl = normalize_exclude_proj(raw_excl)
+    except ValueError as exc:
+        raise CliUsageError(str(exc)) from exc
+    plan_excl = tuple(dict.fromkeys((*excl, "linear_attn.out_proj"))) if plan_mode == "sequential" else excl
     common = {
-        "kv_gib": args.kv_gib,
-        "fixed_overhead_gib": args.fixed_overhead_gib,
-        "scope": args.scope,
-        "granularity": args.granularity,
+        "kv_gib": args.kv_gib, "fixed_overhead_gib": args.fixed_overhead_gib,
+        "scope": args.scope, "granularity": args.granularity,
         "min_bpw": 2.0 if args.min_bpw is None else args.min_bpw,
         "max_bpw": 6.0 if args.max_bpw is None else args.max_bpw,
-        "sensitivity": args.sensitivity,
-        "sensitivity_combine": getattr(args, "sensitivity_combine", "max"),
-        "gamma": args.gamma,
-        "distortion_curve": getattr(args, "distortion_curve", "power"),
-        "pin_spec": args.pin,
-        "offload_patterns": offload_pats or None,
-        "min_predicted_gain_pct": args.min_predicted_gain,
-        "cb_id_override": cb_id,
-        "embed_bpw": getattr(args, "embed_bpw", None),
-        "lm_head_bpw": getattr(args, "lm_head_bpw", None),
+        "sensitivity": args.sensitivity, "sensitivity_combine": getattr(args, "sensitivity_combine", "max"),
+        "gamma": args.gamma, "distortion_curve": getattr(args, "distortion_curve", "power"),
+        "pin_spec": args.pin, "offload_patterns": list(args.offload_pattern or []) or None,
+        "min_predicted_gain_pct": args.min_predicted_gain, "cb_id_override": cb_id,
+        "embed_bpw": getattr(args, "embed_bpw", None), "lm_head_bpw": getattr(args, "lm_head_bpw", None),
+        "exclude_proj": plan_excl or None, "profile": profile,
     }
     from ..allocate.vram_budget import (
         DEFAULT_GPU_MEMORY_UTILIZATION,
@@ -513,13 +526,13 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         if any(not math.isfinite(v) or v <= 0.0 for v in tvals):
             raise CliUsageError(f"invalid --targets {args.targets!r}: all targets must be positive numbers")
         mode = "target_bpw" if args.targets_mode == "bpw" else "target_gib"
-        result = plan_multi_target(model_dir, tvals, mode=mode, **common)
+        result = plan_checkpoint(model_dir, targets=tvals, mode=mode, **common)
     else:
         raw_tp = getattr(args, "tensor_parallel_size", None)
         raw_kv = getattr(args, "kv_cache_dtype", None)
         raw_util = getattr(args, "gpu_memory_utilization", None)
         try:
-            result = plan_allocation(
+            result = plan_checkpoint(
                 model_dir,
                 target_gib=args.target_gib,
                 target_bpw=args.target_bpw,
@@ -550,7 +563,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             raise
 
     if out_path:
-        write_json_atomic(pathlib.Path(out_path), result)
+        write_plan_file(out_path, result)
 
     if args.json:
         print(json.dumps(result, indent=2))

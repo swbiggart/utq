@@ -15,7 +15,7 @@ from .._core.cuda_ops import materialize_embedding_requested
 from .._core.model_specs import is_mtp_key, is_replaced_by_utq, is_utq_packed_tensor
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR
 from .._core.paths import require_safe_rel_path
-from .aux_quant import int8_weights, mtp_weights
+from .aux_quant import int8_weights, is_hc_key, mtp_weights
 from .compat import _import_vllm_fused_moe_types
 from .config import _make_vllm_config_class
 from .methods import _make_int8_method, _make_vllm_method_classes
@@ -266,13 +266,25 @@ def _prepare_utq_overlay_loader_hook(utq_config_cls: type) -> tuple[type, Any, A
     if getattr(orig_get_all_weights, "_utq_overlay_hooked", False):
         return None
 
+    try:
+        from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+        has_quant_mapper = callable(getattr(QuantizationConfig, "get_checkpoint_weight_mapper", None))
+    except Exception:
+        has_quant_mapper = False
+
     @functools.wraps(orig_get_all_weights)
     def _utq_get_all_weights(loader_self: Any, *args: Any, **kwargs: Any) -> Any:
+        model = args[1] if len(args) > 1 else kwargs.get("model")
+        local = getattr(model, "quant_config", None)
         qcfg: Any = None
         cand: Any = None
         try:
-            vcfg = _vllm_config.get_current_vllm_config_or_none()
-            cand = getattr(vcfg, "quant_config", None) if vcfg is not None else None
+            if local is not None:
+                cand = local
+            else:
+                vcfg = _vllm_config.get_current_vllm_config_or_none()
+                cand = getattr(vcfg, "quant_config", None) if vcfg is not None else None
             if (
                 isinstance(cand, utq_config_cls)
                 and getattr(cand, "packaging_mode", None) == "overlay"
@@ -286,10 +298,6 @@ def _prepare_utq_overlay_loader_hook(utq_config_cls: type) -> tuple[type, Any, A
         weights = orig_get_all_weights(loader_self, *args, **kwargs)
         if qcfg is not None:
             weights = _stream_overlay_weights(qcfg, weights)
-        model = args[1] if len(args) > 1 else kwargs.get("model")
-        local = getattr(model, "quant_config", None)
-        if isinstance(local, utq_config_cls) and (local.nf4_mtp_gs64_tensors or local.int8_promoted_tensors):
-            cand = local
         if isinstance(cand, utq_config_cls):
             is_draft = _is_mtp_draft_model(model)
             if cand.int8_promoted_tensors and not is_draft:
@@ -302,6 +310,8 @@ def _prepare_utq_overlay_loader_hook(utq_config_cls: type) -> tuple[type, Any, A
             if cand.nf4_mtp_gs64_tensors:
                 # Draft loaders rename mtp.* before applying the quantization mapper.
                 weights = mtp_weights(cand, weights, skip=not is_draft, require_complete=is_draft)
+            if not has_quant_mapper and qcfg is None and not is_draft:
+                weights = cand._make_weights_transform()(weights)
         return weights
 
     _utq_get_all_weights._utq_overlay_hooked = True  # type: ignore[attr-defined]
@@ -331,7 +341,7 @@ def _ensure_utq_runtime_hooks(utq_config_cls: type, config: Any = None) -> None:
     with _HOOK_LOCK:
         qwen4_patches: list[tuple[type, str, Any, Any]] = []
         if config is not None and (
-            (getattr(config, "use_int8_hc", False) and config.int8_gs64_tensors)
+            (getattr(config, "use_int8_hc", False) and any(map(is_hc_key, config.int8_gs64_tensors)))
             or config.ple_embedding_dtype == "nf4_gs64"
         ):
             from .qwen4_aux import prepare_qwen4_hooks

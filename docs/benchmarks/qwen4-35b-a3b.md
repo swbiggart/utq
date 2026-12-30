@@ -378,7 +378,7 @@ Earlier pre-release vLLM runs on H100 (80 GB), A100 (80 GB), and RTX 3090 (24 GB
 *(Note: `--dataset mix --max-docs 768` below is an abbreviated public quickstart calibration example; the published UTQ 0.1.0 Qwen4 source bank used an internal 1,516-document consensus calibration pack, so re-encoding with `--dataset mix --max-docs 768` will produce a fresh checkpoint rather than reproducing the published bank byte-for-byte.)*
 
 ```bash
-pip install "utq[hf]==0.2.0"
+pip install "utq[hf]==0.3.0"
 
 # 1. Abbreviated quickstart calibration example (768 docs)
 utq calibrate ./Qwen4-35B-A3B --dataset mix --max-docs 768 --scope all \
@@ -402,10 +402,16 @@ done
 
 ### 2. Replay verified slot recipes or build custom budgets via Qwen4-35B-A3B-UTQ-Sources (4-level ladder)
 
-Replaying a published `recipes/*.recipe.json` with `utq mix --recipe` reproduces a blind-OOD-verified public K=2 slot. Custom `--target-gib` / `--domain` mixes run the exact per-expert DP planner (charging total GPU-resident non-PLE bytes when `base_components` is present in `utq_index.json` and failing closed on unknown `--domain` names) and are **unvalidated until scored with `utq eval`**. Mixed layers with colocated dense tensors require `--dense-carrier <local-source-tier-dir>`, followed by `utq finalize --base-dir ... --ple-dir ...` to bundle passthrough weights and Official FP8 PLE.
+Replay a published `recipes/*.recipe.json` with `utq mix --recipe` to reproduce a verified K=2 slot.
+Custom mixes count bytes exactly, including resident non-PLE components when the index supplies `base_components`.
+Small plans use dynamic programming. Large MoE plans use a near-optimal Lagrangian allocation with an integer
+byte cap. Score each custom mix with `utq eval`. Unknown `--domain` names stop planning.
+
+For layers that also contain dense tensors, supply `--dense-carrier <local-source-tier-dir>`.
+Run `utq finalize --base-dir ... --ple-dir ...` to include passthrough weights and FP8 PLE.
 
 ```bash
-# Requires: pip install "utq[hub]==0.2.0" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.3.0" "numpy>=1.24"
 # Replay a verified published K=2 slot recipe
 hf download swbiggart/Qwen4-35B-A3B-UTQ-Sources recipes/Qwen4-35B-A3B-UTQ-3.6bpw-18G.recipe.json --local-dir .
 utq mix --recipe ./recipes/Qwen4-35B-A3B-UTQ-3.6bpw-18G.recipe.json --dense-carrier ./qwen4-utq-3.5bpw \
@@ -443,7 +449,7 @@ utq index stats ./qwen4-utq-3.5bpw --ref-dir ./qwen4-utq-5.0bpw --hessian-dir ./
 ### 3. Verify a downloaded checkpoint and score with `utq eval` / `utq compare`
 
 ```bash
-pip install "utq[hub]==0.2.0"
+pip install "utq[hub]==0.3.0"
 hf download swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --local-dir ./qwen4-utq-4.0bpw-19G
 utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 
@@ -463,7 +469,7 @@ utq eval ./qwen4-utq-4.0bpw-19G \
 ```bash
 # NVIDIA CUDA via vLLM (32 GB Full VLM e.g. RTX 5090, or 24 GB with --language-model-only;
 # on physical 24 GB RTX 4090 Full VLM, use 3.6bpw-18G)
-pip install utq==0.2.0
+pip install utq==0.3.0
 vllm serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code --max-model-len 16384
 
 # 16 GB VRAM GPU (e.g. RTX 5080) with 2.0bpw-12G (text-only, MTP OFF, ~48.4K KV tokens)
@@ -471,12 +477,12 @@ vllm serve swbiggart/Qwen4-35B-A3B-UTQ-2.0bpw-12G --trust-remote-code \
   --language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8
 
 # Apple Silicon via utq omlx serve (recommended server, oMLX 0.8.7/0.8.8 wrapper, fused resident or mmap NF4 PLE)
-python -m pip install --no-deps utq==0.2.0
+python -m pip install --no-deps utq==0.3.0
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # Or standalone MLX / mlx-vlm (macOS 15+, arm64, Python 3.11+; zero oMLX required)
-python -m pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.3.0" tiktoken xgrammar
 utq mlx generate swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code \
   -p "Explain Gated-DeltaNet in 3 bullets." -n 128
 utq mlx serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code --host 127.0.0.1 --port 8080

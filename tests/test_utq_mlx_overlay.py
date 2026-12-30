@@ -161,7 +161,9 @@ class TestUtqMlxModelShardAndOverlay(_ShardFixtures, unittest.TestCase):
 
             rng = np.random.default_rng(202615)
 
-            def _utq_specs(projs: list[tuple[str, int, int, int, int, str | None]]) -> tuple[list[TensorWriteSpec], dict[str, str]]:
+            def _utq_specs(
+                projs: list[tuple[str, int, int, int, int, str | None]],
+            ) -> tuple[list[TensorWriteSpec], dict[str, str]]:
                 specs: list[TensorWriteSpec] = []
                 cb_map, rate_map, su_aliases, orig_shapes, kind_map = {}, {}, {}, {}, {}
                 for pfx, n, k, rx2, cid, alias in projs:
@@ -225,8 +227,12 @@ class TestUtqMlxModelShardAndOverlay(_ShardFixtures, unittest.TestCase):
                     base_tensors[f"{lp}.linear_attn.conv1d.weight"] = (
                         rng.standard_normal((2 * kd + vd, 1, 4)) * 0.05
                     ).astype(np.float32)
-                    base_tensors[f"{lp}.linear_attn.in_proj_a.weight"] = (rng.standard_normal((4, H)) * 0.05).astype(np.float32)
-                    base_tensors[f"{lp}.linear_attn.in_proj_b.weight"] = (rng.standard_normal((4, H)) * 0.05).astype(np.float32)
+                    base_tensors[f"{lp}.linear_attn.in_proj_a.weight"] = (
+                        rng.standard_normal((4, H)) * 0.05
+                    ).astype(np.float32)
+                    base_tensors[f"{lp}.linear_attn.in_proj_b.weight"] = (
+                        rng.standard_normal((4, H)) * 0.05
+                    ).astype(np.float32)
                     base_tensors[f"{lp}.linear_attn.dt_bias"] = np.ones((4,), dtype=np.float32)
                     base_tensors[f"{lp}.linear_attn.A_log"] = np.zeros((4,), dtype=np.float32)
                     base_tensors[f"{lp}.linear_attn.norm.weight"] = np.ones((64,), dtype=np.float32)
@@ -543,7 +549,7 @@ class TestUtqMlxModelShardAndOverlay(_ShardFixtures, unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             utq_dir, _ = self._build_qwen3_moe_tp_ckpt(pathlib.Path(td), complete=True, utq_experts_only=False)
             seen_groups: list[Any] = []
-            orig_load = mp.load
+            orig_load = mp.load_mlx_model
 
             def _spy_load(*args: Any, **kwargs: Any) -> Any:
                 seen_groups.append(kwargs.get("distributed_group"))
@@ -567,7 +573,7 @@ class TestUtqMlxModelShardAndOverlay(_ShardFixtures, unittest.TestCase):
                 with (
                     mock.patch.object(mx.distributed, "init", return_value=grp),
                     mock.patch.object(mx.distributed, "all_sum", side_effect=lambda x, **kw: x),
-                    mock.patch.object(mp, "load", side_effect=_spy_load),
+                    mock.patch.object(mp, "load_mlx_model", side_effect=_spy_load),
                     redirect_stdout(buf),
                 ):
                     rc = ns.func(ns)

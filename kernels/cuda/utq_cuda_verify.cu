@@ -270,12 +270,12 @@ static void run_large_k_splitk_and_partial_m(
     const int8_t* h_li8, const int8_t* d_li8, const uint16_t* d_lbf16,
     uint32_t& rng
 ) {
-    // Exercises K=2048 (n_k16=128) with odd/non-power-of-2 SK in {1, 2, 3, 5, 7}
+    // Exercises K=6656 for 5 bpw and K=2048 (n_k16=128) otherwise with odd/non-power-of-2 SK in {1, 2, 3, 5, 7}
     // (specifically SK=3 -> per_w=11 odd >= 3 for B_MMA=8 PIPE=2 prefetch bounds!),
-    // odd total_n_rt=3 (N=96, orig_n=77 crop), non-4-aligned orig_k=2046,
+    // odd total_n_rt=3 (N=96, orig_n=77 crop), non-4-aligned orig_k,
     // unaligned 2-byte base pointer for utq_prep_dense_bf16_kernel,
     // and partial-M across B_TOK={1,2} & B_MMA={8,16,32} + M=33 2-chunk!
-    const uint32_t N = 96u, orig_n = 77u, K = 2048u, orig_k = 2046u, M_max = 33u, SK_max = 7u;
+    const uint32_t N = 96u, orig_n = 77u, K = R == 10u ? 6656u : 2048u, orig_k = K - 2u, M_max = 33u, SK_max = 7u;
     const uint32_t nwords = 4u * R;
     auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
     auto next_f32 = [&]() { return (float(next_u32() & 0xFFFFu) / 32768.0f) - 1.0f; };
@@ -322,7 +322,7 @@ static void run_large_k_splitk_and_partial_m(
     CK(cudaMalloc(&d_Part, size_t(SK_max) * M_max * N * 4u));
     CK(cudaMalloc(&d_Y, size_t(M_max) * orig_n * 2u));
 
-    // Deliberately pass 2-byte aligned pointer (d_X_raw + 1) with non-4-aligned orig_k=2046!
+    // Deliberately pass 2-byte aligned pointer (d_X_raw + 1) with non-4-aligned orig_k.
     const uint32_t total_warps = M_max * (K >> 7);
     utq_prep_dense_bf16_kernel<<<(total_warps + 3u) >> 2, 128>>>(
         d_X_raw + 1u, d_su, d_Xrot, orig_k, K, M_max);
@@ -394,6 +394,20 @@ static void run_large_k_splitk_and_partial_m(
             if (m_tot == 1) {
                 memcpy(h_Y_b1_ref.data(), h_Y.data(), orig_n * 2u);
                 if (sk == 1) memcpy(h_Y_b1_sk1.data(), h_Y.data(), orig_n * 2u);
+                // Fused prep must preserve the output even when a split cuts a FWHT block.
+                const dim3 grid((desc.total_n_rt + 1u) >> 1, 1u, uint32_t(sk));
+                CK(cudaMemset(d_Y, 0xFF, orig_n * 2u));
+                utq_dense_decode_bf16_kernel<CB_ID, R, 1, true><<<grid, 256, K * sizeof(uint16_t)>>>(
+                    desc, nullptr, d_Part, d_Y, d_li8, 1, sk, d_X_raw + 1u, d_su, orig_k);
+                if (sk > 1) {
+                    utq_dense_splitk_reduce_bf16_kernel<<<(N + 255u) / 256u, 256>>>(
+                        desc, d_Part, d_Y, 1, sk, LUT_UNIT_SCALE);
+                }
+                CK(cudaMemcpy(h_Y.data(), d_Y, orig_n * 2u, cudaMemcpyDeviceToHost));
+                if (memcmp(h_Y.data(), h_Y_b1_ref.data(), orig_n * 2u) != 0) {
+                    fprintf(stderr, "FAIL Part 1b %s SK=%d fused prep mismatch\n", tag, sk);
+                    exit(3);
+                }
             } else if (m_tot == 2) {
                 if (memcmp(h_Y.data(), h_Y_b1_ref.data(), orig_n * 2u) != 0) {
                     fprintf(stderr, "FAIL Part 1b %s SK=%d B_TOK=2 row 0 != B_TOK=1 (0-ULP memcmp)\n", tag, sk);
@@ -506,8 +520,8 @@ static void run_large_k_splitk_and_partial_m(
 
     CK(cudaFree(d_W)); CK(cudaFree(d_sr)); CK(cudaFree(d_su));
     CK(cudaFree(d_X_raw)); CK(cudaFree(d_Xrot)); CK(cudaFree(d_Part)); CK(cudaFree(d_Y));
-    printf("  [PASS] %-18s | K=2048+384(odd) N=96(orig=77) | SK={1,2,3,5,7} x M={1..33} | B2==B1 0-ULP | worst_rel=%.2e\n",
-           tag, worst_rel);
+    printf("  [PASS] %-18s | K=%u+384(odd) N=96(orig=77) | SK={1,2,3,5,7} x M={1..33} | B2==B1 | worst_rel=%.2e\n",
+           tag, K, worst_rel);
 }
 
 template <uint32_t CB_ID, uint32_t R>
@@ -1588,14 +1602,17 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
             size_t off;
         };
         const std::string pfx = "model.layers.0.mlp.experts.";
+        const std::string gu_shape = gu_su.size() == H / 32u
+            ? "[" + std::to_string(H / 32u) + "]"
+            : "[" + std::to_string(E) + "," + std::to_string(H / 32u) + "]";
         std::vector<Entry> entries;
         entries.push_back({pfx + "gate_proj.trellis_flat", "U32", "[" + std::to_string(g_tw.size()) + "]", g_tw.data(), g_tw.size() * 4u, 0u});
         entries.push_back({pfx + "gate_proj.scales",       "F32", "[" + std::to_string(E) + "," + std::to_string(I) + "]", g_sr.data(), g_sr.size() * 4u, 0u});
-        entries.push_back({pfx + "gate_proj.signs",        "U32", "[" + std::to_string(H / 32u) + "]", gu_su.data(), gu_su.size() * 4u, 0u});
+        entries.push_back({pfx + "gate_proj.signs",        "U32", gu_shape, gu_su.data(), gu_su.size() * 4u, 0u});
         entries.push_back({pfx + "up_proj.trellis_flat",   "U32", "[" + std::to_string(u_tw.size()) + "]", u_tw.data(), u_tw.size() * 4u, 0u});
         entries.push_back({pfx + "up_proj.scales",         "F32", "[" + std::to_string(E) + "," + std::to_string(I) + "]", u_sr.data(), u_sr.size() * 4u, 0u});
         if (!alias_up_su) {
-            entries.push_back({pfx + "up_proj.signs",      "U32", "[" + std::to_string(H / 32u) + "]", gu_su.data(), gu_su.size() * 4u, 0u});
+            entries.push_back({pfx + "up_proj.signs",      "U32", gu_shape, gu_su.data(), gu_su.size() * 4u, 0u});
         }
         entries.push_back({pfx + "down_proj.trellis_flat", "U32", "[" + std::to_string(d_tw.size()) + "]", d_tw.data(), d_tw.size() * 4u, 0u});
         entries.push_back({pfx + "down_proj.scales",       "F32", "[" + std::to_string(E) + "," + std::to_string(H) + "]", d_sr.data(), d_sr.size() * 4u, 0u});
@@ -1723,12 +1740,14 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
         std::vector<uint8_t> u_pat_r;
         std::vector<uint8_t> u_pat_cb;
         bool expect_fuse_gu;
+        bool per_expert_signs = false;
     };
     const MixSpec mixes[] = {
         {"3-rate cb0   1.0/1.5/2.0",     {2, 3, 4},    {0, 0, 0},    {2, 3, 4},    {0, 0, 0},    true},
         {"3-rate cross 3.5/4.0/4.5",     {7, 8, 9},    {0, 2, 2},    {7, 8, 9},    {0, 2, 2},    true},
         {"4-rate cb0   1.0/1.5/2.0/2.5", {2, 3, 4, 5}, {0, 0, 0, 0}, {2, 3, 4, 5}, {0, 0, 0, 0}, true},
         {"4-rate unfused gate!=up",      {2, 3, 4, 5}, {0, 0, 0, 0}, {3, 4, 5, 2}, {0, 0, 0, 0}, false},
+        {"4-rate per-expert signs",      {2, 3, 4, 5}, {0, 0, 0, 0}, {2, 3, 4, 5}, {0, 0, 0, 0}, false, true},
     };
 
     for (const auto& mx : mixes) {
@@ -1747,7 +1766,8 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
         }
         std::vector<uint32_t> g_tw(g_tot), u_tw(u_tot), d_tw(d_tot);
         std::vector<float> g_sr(size_t(E) * I), u_sr(size_t(E) * I), d_sr(size_t(E) * H);
-        std::vector<uint32_t> gu_su(H / 32u), dn_su(I / 32u);
+        const uint32_t sign_stride = mx.per_expert_signs ? H / 32u : 0u;
+        std::vector<uint32_t> gu_su((mx.per_expert_signs ? E : 1u) * (H / 32u)), dn_su(I / 32u);
         for (auto& w : g_tw) w = next_u32();
         for (auto& w : u_tw) w = next_u32();
         for (auto& w : d_tw) w = next_u32();
@@ -1805,9 +1825,10 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
             for (uint32_t k = 0u; k < topk; ++k) {
                 const uint32_t e = h_ids[size_t(t) * topk + k];
                 const double w = double(h_wts[size_t(t) * topk + k]);
-                ref_matvec_f64(g_tw.data() + g_off[e], g_sr.data() + size_t(e) * I, gu_su.data(),
+                const uint32_t* signs = gu_su.data() + size_t(e) * sign_stride;
+                ref_matvec_f64(g_tw.data() + g_off[e], g_sr.data() + size_t(e) * I, signs,
                                h_li8[g_cb[e]], g_cb[e], g_r[e], I, H, xt, g_out.data());
-                ref_matvec_f64(u_tw.data() + u_off[e], u_sr.data() + size_t(e) * I, gu_su.data(),
+                ref_matvec_f64(u_tw.data() + u_off[e], u_sr.data() + size_t(e) * I, signs,
                                h_li8[u_cb[e]], u_cb[e], u_r[e], I, H, xt, u_out.data());
                 for (uint32_t j = 0u; j < I; ++j) {
                     act_f32[j] = utq_swiglu_act(float(g_out[j]), float(u_out[j]), act_mode, limit, 0.0f);
@@ -1819,6 +1840,7 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
         }
 
         auto rel_vs_ref = [&](const std::vector<float>& y, uint32_t m_cnt) -> double {
+            if (y.size() != size_t(m_cnt) * H) return 1e9;
             double e2 = 0.0, r2 = 0.0;
             for (size_t i = 0u; i < size_t(m_cnt) * H; ++i) {
                 if (!std::isfinite(y[i])) return 1e9;
@@ -1860,6 +1882,19 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
         CK(cudaMalloc(&d_y, size_t(M_test) * H * 4u));
         std::vector<float> y_eag_d, y_grp_d;
         const size_t dec_nodes      = capture_moe_graph_nodes(rctx, 0u, H, 1u, topk, UTQ_EXEC_DECODE, act_mode, limit, d_x, d_ids, d_wts, d_y, &y_eag_d, &y_grp_d);
+        // Each token has distinct BF16 inputs and four expert slots. Check the gather
+        // against the host reference even when eager and replay share the same indexing.
+        bool gather_ok = true;
+        if (!mx.expect_fuse_gu) {
+            std::vector<float> y_eag4, y_grp4;
+            const size_t nodes4 = capture_moe_graph_nodes(
+                rctx, 0u, H, 4u, topk, UTQ_EXEC_DECODE, act_mode, limit, d_x, d_ids, d_wts, d_y, &y_eag4, &y_grp4);
+            const double r1 = rel_vs_ref(y_eag_d, 1u);
+            const double r4 = rel_vs_ref(y_eag4, 4u);
+            gather_ok = nodes4 != 0u && r1 < 1e-2 && r4 < 1e-2 && y_grp4.size() == 4u * H &&
+                        memcmp(y_eag4.data(), y_grp4.data(), 4u * H * sizeof(float)) == 0;
+            if (!gather_ok) fprintf(stderr, "FAIL [%s] BF16 gather M=1 %.3e M=4 %.3e\n", mx.name, r1, r4);
+        }
         const size_t pre_i8_nodes   = capture_moe_graph_nodes(rctx, 0u, H, M_test, topk, UTQ_CUDA_MOE_PREFILL_INT8, act_mode, limit, d_x, d_ids, d_wts, d_y);
         const size_t pre_bf16_nodes = capture_moe_graph_nodes(rctx, 0u, H, M_test, topk, UTQ_CUDA_MOE_PREFILL_BF16, act_mode, limit, d_x, d_ids, d_wts, d_y);
         restore_cb_env();
@@ -1867,7 +1902,8 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
         utq_cuda_destroy(rctx);
 
         const bool exact_m4_ok = (memcmp(y_dec1.data(), y_dec4.data(), H * sizeof(float)) == 0);
-        const bool graph_eq_ok = (y_eag_d.size() == H && memcmp(y_eag_d.data(), y_grp_d.data(), H * sizeof(float)) == 0);
+        const bool graph_eq_ok = (y_eag_d.size() == H && y_grp_d.size() == H &&
+                                  memcmp(y_eag_d.data(), y_grp_d.data(), H * sizeof(float)) == 0);
         const size_t exp_dec_nodes = mx.expect_fuse_gu ? uni_dec_nodes : uni_unfused_dec_nodes;
         const bool nodes_ok    = (dec_nodes == exp_dec_nodes) &&
                                  (pre_i8_nodes == uni_pre_i8_nodes) && (pre_bf16_nodes == uni_pre_bf16_nodes);
@@ -1877,7 +1913,7 @@ static int verify_multirate_ragged_moe(const int8_t h_li8[3][1024], uint32_t& rn
         const double r_cb   = rel_vs_ref(y_pre_cb, M_test);
         const double r_i8   = rel_vs_ref(y_pre_i8, M_test);
         const double r_fp8  = rel_vs_ref(y_pre_fp8, M_test);
-        const bool ok = exact_m4_ok && graph_eq_ok && nodes_ok &&
+        const bool ok = exact_m4_ok && graph_eq_ok && gather_ok && nodes_ok &&
                         r_dec1 < 1e-2 && r_dec4 < 1e-2 && r_bf16 < 1e-2 &&
                         r_cb < 1.5e-2 && r_i8 < 3.5e-2 && r_fp8 < 1.0e-1;
         printf("  [%s] %-29s | dec=%.1e bf16=%.1e cb=%.1e i8=%.1e fp8=%.1e | nodes=%zu/%zu/%zu (1-launch=%d) m4==m1=%d cg=%d\n",
@@ -1977,6 +2013,7 @@ int main(int argc, char** argv) {
     run_large_k_splitk_and_partial_m<0, 7>("cb0_wrl128  3.5b", h_li8[0], d_li8[0], d_lbf16[0], rng);
     run_large_k_splitk_and_partial_m<1, 8>("cb1_wrl512  4.0b", h_li8[1], d_li8[1], d_lbf16[1], rng);
     run_large_k_splitk_and_partial_m<2, 9>("cb2_wrl1024 4.5b", h_li8[2], d_li8[2], d_lbf16[2], rng);
+    run_large_k_splitk_and_partial_m<2,10>("gauss1024_i8 5 bpw", h_li8[2], d_li8[2], d_lbf16[2], rng);
     run_large_k_splitk_and_partial_m<2,12>("cb2_wrl1024 6.0b", h_li8[2], d_li8[2], d_lbf16[2], rng);
 
     // Part 1c: Native CUDA-Graph Capture-Safe Embedding Lookup (all 3 codebooks, i32/i64, padded, OOB->qNaN, Graph)
@@ -1996,6 +2033,15 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < SN; ++i) {
             h_G[i] = 15.0f * next_f32();
             h_U[i] = 15.0f * next_f32();
+        }
+        // Include both sides of the BF16 clamp boundaries and the uncapped negative gate.
+        const float edges[] = {-12.0f, -10.0625f, -10.0f, -9.9375f, 9.9375f, 10.0f, 10.0625f, 12.0f};
+        uint32_t edge = 0;
+        for (float g : edges) {
+            for (float u : edges) {
+                h_G[edge] = g;
+                h_U[edge++] = u;
+            }
         }
         float *d_G, *d_U, *d_O;
         CK(cudaMalloc(&d_G, SN*4)); CK(cudaMemcpy(d_G, h_G.data(), SN*4, cudaMemcpyHostToDevice));

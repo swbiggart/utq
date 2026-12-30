@@ -38,6 +38,15 @@ def parse_strict_int(raw: Any) -> int:
 MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024  # 128 MiB (matches CUDA & Metal native runtimes)
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key {key}")
+        result[key] = value
+    return result
+
+
 def read_safetensors_header(path: str | pathlib.Path) -> tuple[dict[str, Any], int, int]:
     """Read only the JSON header + data_start + file_size (O(header), zero payload read)."""
     p = pathlib.Path(path)
@@ -47,11 +56,9 @@ def read_safetensors_header(path: str | pathlib.Path) -> tuple[dict[str, Any], i
     with open(p, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES or 8 + hdr_len > fsize:
-            raise ValueError(
-                f"{p}: invalid header length {hdr_len} "
-                f"(file_size={fsize}, max={MAX_SAFETENSORS_HEADER_BYTES})"
-            )
-        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+            details = f"file_size={fsize}, max={MAX_SAFETENSORS_HEADER_BYTES}"
+            raise ValueError(f"{p}: invalid header length {hdr_len} ({details})")
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"), object_pairs_hook=unique_object)
     return hdr, 8 + hdr_len, fsize
 
 

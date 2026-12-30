@@ -236,8 +236,11 @@ class TestDiscoverAndPublish(unittest.TestCase):
                     if kwargs.get("repo_id") == "alice/ModelX-UTQ-1.75bpw":
                         if not self.created:
                             raise RepositoryNotFoundError("not yet created")
-                        return SimpleNamespace(private=True)
+                        return SimpleNamespace(private=True, sha="1" * 40)
                     return SimpleNamespace(private=True, siblings=None)
+
+                def list_repo_files(self, **_kw: Any) -> list[str]:
+                    return []
 
                 def create_repo(self, **kwargs: Any) -> None:
                     self.created = True
@@ -594,7 +597,14 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
 
             class _PrivateApi:
                 def repo_info(self, **_kw: Any) -> Any:
-                    return SimpleNamespace(private=True)
+                    return SimpleNamespace(private=True, sha="1" * 40)
+
+                def list_repo_files(self, **_kw: Any) -> list[str]:
+                    return []
+
+                def create_commit(self, **kw: Any) -> None:
+                    for op in kw["operations"]:
+                        uploads[op.path_in_repo] = op.path_or_fileobj
 
                 def create_repo(self, **_kw: Any) -> None:
                     pass

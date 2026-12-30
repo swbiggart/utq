@@ -21,7 +21,11 @@ Inference engines running speculative decoding benefit from separating decode/ve
 ## 2. Backend Kernel & Memory Architecture
 
 ### NVIDIA CUDA (`kernels/cuda/`)
-- **Target architectures:** `sm_80/86/89/90/120` (with source builds supporting `sm_121`), compiled with zero register spills (`0 bytes spill stores/loads`).
+- **Default Linux wheel targets** compile with zero register spills.
+  - x86_64 ships `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120` and `sm_121` cubins with
+    `compute_80` and `compute_120` PTX.
+  - aarch64 ships `sm_90` and `sm_121` cubins with `compute_80` PTX. The runtime also includes
+    `compute_89` and `compute_90` PTX for FP8 prefill.
 - **Ring unpack:** Load `tw_ring[0..nwords+1]` into shared memory; extract each lane's 64-bit window via `__funnelshift_r` (2-word path for `bpw_x2 ∈ {3, 4, 5, 6, 8}`, 3-word path otherwise).
 - **Isolated scratch pools:** Separate static `dec` scratch (immutable after load so captured CUDA Graphs never invalidate pointers), chunked `pre` scratch (100% GPU-side tile grouping, zero host syncs), and lazy `host_io` scratch.
 - **Zero-copy C ABI:** `utq_cuda_dense_forward_dev_bf16` and `utq_cuda_moe_forward_dev_bf16` accept device pointers and `cudaStream_t` directly for PyTorch/vLLM/C++ runtimes.

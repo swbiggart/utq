@@ -9,6 +9,7 @@ import pathlib
 from typing import Any
 
 from .._cli_util import (
+    add_discovery_approval_args, check_discovery_approval,
     CliUsageError,
     add_debug_flag,
     add_tui_flags,
@@ -49,6 +50,7 @@ def _resolve_model_arg(args: argparse.Namespace) -> str:
 
 def _cmd_eval(args: argparse.Namespace) -> int:
     model_spec = _resolve_model_arg(args)
+    check_discovery_approval(args, args.teacher or model_spec, model_spec)
     label = getattr(args, "label", None)
     out_json = getattr(args, "output_json", None)
     out_md = getattr(args, "output_md", None)
@@ -184,6 +186,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             seed=args.seed,
             min_docs=args.min_docs,
             allow_panel_mismatch=args.allow_panel_mismatch,
+            allow_vision_mismatch=getattr(args, "allow_vision_mismatch", False),
             allow_teacher_mismatch=getattr(args, "allow_teacher_mismatch", False),
         )
         tui.finish_stage("compare", ok=True)
@@ -215,6 +218,8 @@ def register_cli(subparsers: Any) -> tuple[argparse.ArgumentParser, argparse.Arg
         ),
         epilog=(
             "Examples:\n"
+            "  utq eval ./model-utq --teacher ./model --wikitext wiki.test.raw "
+            "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
             "  utq eval ./model-utq --teacher ./model-bf16 --wikitext wiki.test.raw --output-json eval.json\n"
             "  utq eval ./model-utq --teacher-cache ./tcache --panel panel.jsonl --label 2.5bpw --output-json a.json"
         ),
@@ -361,6 +366,7 @@ def register_cli(subparsers: Any) -> tuple[argparse.ArgumentParser, argparse.Arg
         action="store_true",
         help="Allow PyTorch materialized fallback on CUDA if libutq_cuda_runtime.so is unavailable",
     )
+    add_discovery_approval_args(ev_adv)
     ev_adv.add_argument(
         "--trust-remote-code",
         action="store_true",
@@ -381,6 +387,7 @@ def register_cli(subparsers: Any) -> tuple[argparse.ArgumentParser, argparse.Arg
         epilog=(
             "Examples:\n"
             "  utq compare eval_a.json eval_b.json\n"
+            "  utq compare eval_a.json eval_b.json --allow-vision-mismatch\n"
             "  utq compare eval_a.json eval_b.json --metric top1 --output-md compare.md"
         ),
     )
@@ -438,9 +445,13 @@ def register_cli(subparsers: Any) -> tuple[argparse.ArgumentParser, argparse.Arg
         help="Allow comparing reports with missing or differing panel_sha256 digests",
     )
     s_cmp.add_argument(
+        "--allow-vision-mismatch", action="store_true",
+        help="Compare text-only metrics across different vision precisions without relaxing teacher checks",
+    )
+    s_cmp.add_argument(
         "--allow-teacher-mismatch",
         action="store_true",
-        help="Allow comparing reports with differing teacher, teacher_revision, or fp32_lm_head settings",
+        help="Allow comparing reports with differing teacher identity, PLE or vision precision",
     )
     s_cmp.add_argument(
         "--output-json",

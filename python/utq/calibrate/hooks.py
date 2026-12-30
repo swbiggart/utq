@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
+from .._core.env import env_int
 from .discovery import (
     _MoeLayerSpec,
     _apply_moe_activation_torch,
@@ -13,6 +14,9 @@ from .discovery import (
     _iter_layer_non_moe_linear_groups,
 )
 from .hessians import LmHeadHessianAccumulator
+
+
+_MOE_RUNTIME_RESERVE_MIB = 6 * 1024
 
 
 def _resolve_model_input_device(model: Any, fallback_device: Any) -> Any:
@@ -44,7 +48,7 @@ def _select_moe_accum_device(
     mspec: _MoeLayerSpec,
     free_vram_by_dev: dict[int, int],
     *,
-    reserve_bytes: int = 6 * (1024**3),
+    reserve_bytes: int = _MOE_RUNTIME_RESERVE_MIB << 20,
 ) -> Any:
     """Keep FP64 MoE Hessian accumulators on CUDA when VRAM headroom allows; otherwise fall back to CPU."""
     import torch
@@ -88,6 +92,8 @@ def finalize_moe_wave_hessians(
         if getattr(moe_H_dn[lid].device, "type", "cpu") != "cpu":
             moe_H_dn[lid] = moe_H_dn[lid].cpu()
     for lid in list(moe_hits.keys()):
+        if moe_hits[lid].sum().item() <= 0:
+            raise ValueError(f"Layer {lid}: no routed expert hooks fired during calibration")
         if getattr(moe_hits[lid].device, "type", "cpu") != "cpu":
             moe_hits[lid] = moe_hits[lid].cpu()
 
@@ -107,6 +113,9 @@ def register_wave_hessian_hooks(
     lm_head_mod: Any | None = None,
     lm_head_acc: LmHeadHessianAccumulator | None = None,
     capture_hybrid_dense: bool = False,
+    moe_flush_docs: int = 1,
+    moe_flush_max_bytes: int = 0,
+    moe_flush_callbacks: list[Callable[[], None]] | None = None,
 ) -> tuple[
     list[Any],
     dict[tuple[int, str], Any],
@@ -120,7 +129,8 @@ def register_wave_hessian_hooks(
     import torch
 
     H_gpu: dict[tuple[int, str], Any] = {}
-    H_cnt: dict[tuple[int, str], int] = {}
+    from .coverage import CaptureCounts
+    H_cnt = CaptureCounts()
     moe_H_gu: dict[int, Any] = {}
     moe_H_dn: dict[int, Any] = {}
     moe_hits: dict[int, Any] = {}
@@ -165,7 +175,77 @@ def register_wave_hessian_hooks(
         return _hook
 
     def make_moe_stacked_hook(li: int, spec: _MoeLayerSpec):
+        buf: list[tuple[Any, Any, tuple[int | None, int | None]]] = []
+        buffered_bytes = 0
+
+        def versions(x_in: Any, top_idx: Any) -> tuple[int | None, int | None]:
+            return getattr(x_in, "_version", None), getattr(top_idx, "_version", None)
+
+        def accumulate(x_cat: Any, top_idx: Any) -> None:
+            flat_e = top_idx.reshape(-1).to(dtype=torch.int64)
+            valid = (flat_e >= 0) & (flat_e < spec.num_experts)
+            e_clamped = torch.where(valid, flat_e, torch.full_like(flat_e, spec.num_experts))
+            order = torch.argsort(e_clamped, stable=True)
+            tok_sorted = order // int(top_idx.shape[-1])
+            counts_src = e_clamped.cpu() if getattr(e_clamped.device, "type", "") == "mps" else e_clamped
+            counts = torch.bincount(counts_src, minlength=spec.num_experts + 1)[: spec.num_experts].cpu().tolist()
+            if not any(counts):
+                return
+
+            gu_obj = getattr(spec.experts_mod, "gate_up_proj")
+            gu_w = getattr(gu_obj, "weight", gu_obj).detach()
+            acc_dev = moe_H_gu[li].device
+            off = 0
+            for e_i, cnt in enumerate(counts):
+                if cnt <= 0:
+                    continue
+                idx_e = tok_sorted[off : off + cnt]
+                x_e = x_cat.index_select(0, idx_e).float()
+                off += cnt
+                g_gu = torch.matmul(x_e.T, x_e)
+                moe_H_gu[li][e_i].add_(
+                    g_gu.to(dtype=torch.float64)
+                    if g_gu.device == acc_dev
+                    else g_gu.to(device=acc_dev).to(dtype=torch.float64)
+                )
+                moe_hits[li][e_i] += float(cnt)
+                gu_e = gu_w[e_i].to(device=x_e.device, dtype=torch.float32)
+                gu_out = torch.matmul(x_e, gu_e.T)
+                g_e = gu_out[:, : spec.intermediate_dim]
+                u_e = gu_out[:, spec.intermediate_dim :]
+                act_e = _apply_moe_activation_torch(g_e, u_e, moe_act_mode, moe_swiglu_limit, moe_linear_beta)
+                g_dn = torch.matmul(act_e.T, act_e)
+                moe_H_dn[li][e_i].add_(
+                    g_dn.to(dtype=torch.float64)
+                    if g_dn.device == acc_dev
+                    else g_dn.to(device=acc_dev).to(dtype=torch.float64)
+                )
+
+        def flush() -> None:
+            nonlocal buffered_bytes
+            if not buf:
+                return
+            try:
+                for x_in, top_idx, saved in buf:
+                    if versions(x_in, top_idx) != saved:
+                        raise RuntimeError(
+                            f"Stacked MoE hook on {spec.experts_pfx!r} detected in-place input mutation before flush; "
+                            "set UTQ_MOE_HESSIAN_FLUSH_DOCS=1"
+                        )
+                if len(buf) == 1:
+                    accumulate(*buf[0][:2])
+                else:
+                    xs, indices, _ = zip(*buf)
+                    accumulate(torch.cat(xs, dim=0), torch.cat(indices, dim=0))
+            finally:
+                buf.clear()
+                buffered_bytes = 0
+
+        if moe_flush_callbacks is not None:
+            moe_flush_callbacks.append(flush)
+
         def _hook(_mod: Any, inp: Any, kwargs: Any = None, _out: Any = None) -> None:
+            nonlocal buffered_bytes
             kw = kwargs if isinstance(kwargs, dict) else {}
             x_raw = inp[0] if len(inp) >= 1 else kw.get("hidden_states")
             top_raw = (
@@ -200,46 +280,18 @@ def register_wave_hessian_hooks(
                 )
             if int(x_in.shape[0]) == 0:
                 return
-            gu_obj = getattr(spec.experts_mod, "gate_up_proj")
-            gu_w = getattr(gu_obj, "weight", gu_obj).detach()
-
-            flat_e = top_idx.reshape(-1).to(dtype=torch.int64)
-            valid = (flat_e >= 0) & (flat_e < spec.num_experts)
-            e_clamped = torch.where(valid, flat_e, torch.full_like(flat_e, spec.num_experts))
-            order = torch.argsort(e_clamped, stable=True)
-            tok_sorted = order // int(top_idx.shape[-1])
-            counts_src = e_clamped.cpu() if getattr(e_clamped.device, "type", "") == "mps" else e_clamped
-            counts = torch.bincount(counts_src, minlength=spec.num_experts + 1)[: spec.num_experts].cpu().tolist()
-            total_valid = int(sum(counts))
-            if total_valid <= 0:
+            if moe_flush_docs <= 1:
+                accumulate(x_in, top_idx)
                 return
-            x_sorted = x_in.index_select(0, tok_sorted[:total_valid]).float()
-
-            acc_dev = moe_H_gu[li].device
-            off = 0
-            for e_i, cnt in enumerate(counts):
-                if cnt <= 0:
-                    continue
-                x_e = x_sorted[off : off + cnt]
-                off += cnt
-                g_gu = torch.matmul(x_e.T, x_e)
-                moe_H_gu[li][e_i].add_(
-                    g_gu.to(dtype=torch.float64)
-                    if g_gu.device == acc_dev
-                    else g_gu.to(device=acc_dev).to(dtype=torch.float64)
-                )
-                moe_hits[li][e_i] += float(cnt)
-                gu_e = gu_w[e_i].to(device=x_e.device, dtype=torch.float32)
-                gu_out = torch.matmul(x_e, gu_e.T)
-                g_e = gu_out[:, : spec.intermediate_dim]
-                u_e = gu_out[:, spec.intermediate_dim :]
-                act_e = _apply_moe_activation_torch(g_e, u_e, moe_act_mode, moe_swiglu_limit, moe_linear_beta)
-                g_dn = torch.matmul(act_e.T, act_e)
-                moe_H_dn[li][e_i].add_(
-                    g_dn.to(dtype=torch.float64)
-                    if g_dn.device == acc_dev
-                    else g_dn.to(device=acc_dev).to(dtype=torch.float64)
-                )
+            # Inference tensors do not track in-place changes.
+            if torch.is_inference(x_in) or torch.is_inference(top_idx):
+                flush()
+                accumulate(x_in, top_idx)
+                return
+            buf.append((x_in, top_idx, versions(x_in, top_idx)))
+            buffered_bytes += x_in.numel() * x_in.element_size() + top_idx.numel() * top_idx.element_size()
+            if len(buf) >= moe_flush_docs or (moe_flush_max_bytes > 0 and buffered_bytes >= moe_flush_max_bytes):
+                flush()
 
         return _hook
 
@@ -267,15 +319,18 @@ def register_wave_hessian_hooks(
                         mspec.experts_mod.register_forward_hook(lambda m, i, o, _fn=stk_hook: _fn(m, i, None, o))
                     )
             else:
-                g_name, _u_name, d_name = mspec.proj_names
+                g_name, _, d_name = mspec.proj_names
                 for e_i in range(mspec.num_experts):
                     emod = mspec.experts_mod[e_i]
+                    # At least one routed expert must execute each member of the shared group.
+                    for name in mspec.proj_names:
+                        hooks.append(H_cnt.observe(f"{mspec.experts_pfx}.{name}", getattr(emod, name)))
                     hooks.append(getattr(emod, g_name).register_forward_hook(make_moe_expert_hook(lid, e_i, False)))
                     hooks.append(getattr(emod, d_name).register_forward_hook(make_moe_expert_hook(lid, e_i, True)))
         if want_dense:
             l_specs = _iter_layer_linear_groups(
                 layers_mod[lid], f"{layer_pfx}.{lid}",
-                allow_moe=want_moe, allow_empty=want_moe, exclude_proj=exclude_proj,
+                allow_moe=lid in moe_specs, allow_empty=want_moe, exclude_proj=exclude_proj,
             )
             if not l_specs and not want_moe:
                 raise ValueError(f"Layer {lid} ({layer_pfx}.{lid}) yielded zero calibratable linear groups.")
@@ -297,6 +352,15 @@ def register_wave_hessian_hooks(
                     seen_hk_h.add(hkey)
                     hooks.append(mod.register_forward_hook(make_hook(lid, hkey)))
 
+    if moe_flush_docs > 1 and moe_flush_max_bytes > 0 and free_vram_by_dev:
+        # Freeze the limit after reserving all FP64 accumulators. Leave space for concatenation and expert scratch.
+        spare = min(free_vram_by_dev.values()) - (_MOE_RUNTIME_RESERVE_MIB << 20)
+        moe_flush_max_bytes = min(moe_flush_max_bytes, max(1, spare // (4 * len(moe_H_gu))))
+
+    for groups in wave_linears.values():
+        for name, _, _, mod in groups:
+            hooks.append(H_cnt.observe(name, mod))
+
     if lm_head_mod is not None and lm_head_acc is not None:
         def _lm_hook(_mod: Any, inp: Any, out: Any) -> None:
             lm_head_acc.update(inp[0], logits=out)
@@ -311,6 +375,9 @@ def finalize_dense_wave_hessians(
     H_cnt: dict[tuple[int, str], int],
 ) -> dict[tuple[int, str], Any]:
     """Normalize accumulated dense FP64 Gram matrices by token count and stage to CPU."""
+    from .coverage import CaptureCounts
+    if isinstance(H_cnt, CaptureCounts):
+        H_cnt.check()
     H_cpu: dict[tuple[int, str], Any] = {}
     for k in list(H_gpu.keys()):
         cnt = int(H_cnt.pop(k))
@@ -320,6 +387,14 @@ def finalize_dense_wave_hessians(
             )
         H_cpu[k] = (H_gpu.pop(k) / float(cnt)).cpu()
     return H_cpu
+
+
+class _WaveComplete(Exception):
+    """Internal control flow after the final requested decoder hook."""
+
+
+def _stop_forward(*_args: Any) -> None:
+    raise _WaveComplete
 
 
 def capture_wave_hessians(
@@ -334,6 +409,8 @@ def capture_wave_hessians(
     moe_swiglu_limit: float,
     moe_linear_beta: float,
     cal_docs: list[Any],
+    stage_moe_to_cpu: bool = True,
+    early_stop_after_layer: int | None = None,
     device: Any,
     use_dense_on_layer: dict[int, bool] | None = None,
     exclude_proj: tuple[str, ...] = (),
@@ -351,9 +428,25 @@ def capture_wave_hessians(
     """Register hooks on `wave` (and optional `lm_head`), run calibration docs, and stage FP64 Hessians to CPU."""
     import torch
 
+    if early_stop_after_layer is not None:
+        if not wave or early_stop_after_layer < max(wave) or lm_head_acc is not None:
+            raise ValueError("Early stop would skip requested calibration hooks")
     t_w = time.time()
     if progress is not None and wave:
         progress.mark_layers(wave, "active")
+    flush_callbacks: list[Callable[[], None]] = []
+    flush_docs, flush_bytes = 1, 0
+    n_moe = sum(bool(use_moe_on_layer[lid]) for lid in wave)
+    if n_moe and len(cal_docs) > 1:
+        budget = (env_int("UTQ_MOE_HESSIAN_FLUSH_MIB", 512, min_value=0) or 0) << 20
+        docs = env_int("UTQ_MOE_HESSIAN_FLUSH_DOCS", 32, min_value=1) or 1
+        if budget and docs > 1:
+            if getattr(device, "type", "") == "mps" and hasattr(torch.mps, "recommended_max_memory"):
+                spare = torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
+                budget = min(budget, max(0, spare // 4))
+            flush_bytes = budget // n_moe
+            if flush_bytes:
+                flush_docs = docs
     hooks, H_gpu, H_cnt, moe_H_gu, moe_H_dn, moe_hits, wave_linears = register_wave_hessian_hooks(
         layers_mod=layers_mod,
         layer_pfx=layer_pfx,
@@ -368,12 +461,22 @@ def capture_wave_hessians(
         lm_head_mod=lm_head_mod,
         lm_head_acc=lm_head_acc,
         capture_hybrid_dense=capture_hybrid_dense,
+        moe_flush_docs=flush_docs,
+        moe_flush_max_bytes=flush_bytes,
+        moe_flush_callbacks=flush_callbacks,
     )
-    input_device = _resolve_model_input_device(model, device)
     try:
+        input_device = _resolve_model_input_device(model, device)
+        if early_stop_after_layer is not None and hasattr(layers_mod[early_stop_after_layer], "register_forward_hook"):
+            hooks.append(layers_mod[early_stop_after_layer].register_forward_hook(_stop_forward))
         with torch.no_grad():
             for doc in cal_docs:
-                _ = model(input_ids=doc.to(input_device), use_cache=False)
+                try:
+                    model(input_ids=doc.to(input_device), use_cache=False)
+                except _WaveComplete:
+                    pass
+            for flush in flush_callbacks:
+                flush()
     finally:
         for hk in hooks:
             hk.remove()
@@ -401,7 +504,8 @@ def capture_wave_hessians(
     else:
         print(wave_msg, file=sys.stderr, flush=True)
     H_cpu = finalize_dense_wave_hessians(H_gpu, H_cnt)
-    finalize_moe_wave_hessians(moe_H_gu, moe_H_dn, moe_hits)
+    if stage_moe_to_cpu:
+        finalize_moe_wave_hessians(moe_H_gu, moe_H_dn, moe_hits)
     if dev_type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
     elif dev_type == "mps":

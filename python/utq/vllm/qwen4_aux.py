@@ -16,7 +16,7 @@ from typing import Any
 from .._core.env import env_str
 from .._core.paths import assert_safe_output_dir
 from .._ple_policy import linux_host_ram_gib, resolve_vllm_ple_mmap
-from .aux_quant import ensure_aux_ops, matches_int8, nf4_gather
+from .aux_quant import ensure_aux_ops, is_hc_key, matches_int8, nf4_gather
 
 _LOG = logging.getLogger(__name__)
 
@@ -304,7 +304,10 @@ def _load_ple(module, weights, original):
 
 
 def _prepare_ple(config_cls):
-    from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpNGramEmbedding, Qwen4ExpPLEEmbeddingMethod
+    try:
+        from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpNGramEmbedding, Qwen4ExpPLEEmbeddingMethod
+    except ImportError as exc:
+        raise RuntimeError("Qwen4 nf4_ple_gs64 requires a vLLM build with vllm.models.qwen4_exp support.") from exc
 
     factory = Qwen4ExpPLEEmbeddingMethod.from_quant_config
     if getattr(factory, "_utq_nf4", False):
@@ -337,10 +340,16 @@ def _prepare_ple(config_cls):
 
 
 def _prepare_hc(config_cls):
+    try:
+        from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+    except ImportError as exc:
+        raise RuntimeError(
+            "Qwen4 hyper_connection INT8 requires a vLLM build with vllm.models.qwen4_exp support."
+        ) from exc
+
     import torch
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear, ReplicatedLinear
-    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
 
     from . import UTQInt8LinearMethod
 
@@ -426,6 +435,6 @@ def prepare_qwen4_hooks(config):
     patches = []
     if config.ple_embedding_dtype == "nf4_gs64":
         patches.extend(_prepare_ple(type(config)))
-    if getattr(config, "use_int8_hc", False) and any("hyper_connection" in key for key in config.int8_gs64_tensors):
+    if getattr(config, "use_int8_hc", False) and any(map(is_hc_key, config.int8_gs64_tensors)):
         patches.extend(_prepare_hc(type(config)))
     return patches

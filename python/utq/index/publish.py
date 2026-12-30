@@ -22,52 +22,10 @@ from ._helpers import (
     _verify_shard_tensor_layer_binding, _verify_source_provenance_symmetric,
     _verify_whole_layer_shard, _write_config_and_index,
 )
+from ._publish_guards import _assert_repo_visibility_safe, _license_files
 from ._sanitize import _sanitize_component_entry, _sanitize_recipe_for_hf  # noqa: F401
 from .mix import _mix_combined_shard
 from .range_io import _open_source_shard
-
-
-def _is_repo_not_found_error(exc: Exception) -> bool:
-    if type(exc).__name__ != "RepositoryNotFoundError":
-        return False
-    resp = getattr(exc, "response", None)
-    status = getattr(resp, "status_code", None)
-    return status is not None and int(status) == 404
-
-
-def _assert_repo_visibility_safe(
-    api: Any,
-    repo_id: str,
-    *,
-    want_private: bool,
-    must_exist: bool = False,
-) -> None:
-    """Fail closed if `want_private=True` and visibility cannot be confirmed strictly private."""
-    if not want_private:
-        return
-    if not hasattr(api, "repo_info"):
-        raise RuntimeError(
-            f"Refusing to publish private UTQ recipe to {repo_id!r}: API client lacks repo_info() visibility check"
-        )
-    try:
-        info = api.repo_info(repo_id=repo_id, repo_type="model")
-    except Exception as exc:
-        if not must_exist and _is_repo_not_found_error(exc):
-            return
-        raise RuntimeError(
-            f"Refusing to publish private UTQ recipe to {repo_id!r}: failed to verify repo visibility ({exc})"
-        ) from exc
-    priv = getattr(info, "private", None) if info is not None else None
-    if priv is False:
-        raise ValueError(
-            f"Refusing to publish private UTQ recipe to existing PUBLIC repo {repo_id!r}; "
-            "pass --public explicitly or target a new/private repo."
-        )
-    if priv is not True:
-        raise ValueError(
-            f"Refusing to publish private UTQ recipe to {repo_id!r}: could not confirm private visibility "
-            f"(got private={priv!r})."
-        )
 
 
 def _build_overlay_manifest_from_remote_headers(
@@ -250,6 +208,10 @@ def _preflight_streaming_headers(
                     )
                 pinned_local_shas[(lkey, dk)] = actual_sha
             hdr, dstart = src.header()
+            if src.local_path is not None:
+                from ..cli.cmd_publish import _scan
+
+                _scan(hdr.get("__metadata__", {}), fn, header=hdr)
             verify_utq_safetensors_header(
                 hdr, dstart, int(sinfo["size_bytes"]), name=f"{dk}:{fn}", strict_utq=True, strict_align=False
             )
@@ -320,12 +282,17 @@ def _preflight_streaming_headers(
     return pinned_local_shas
 
 
-def _render_published_overlay_card(repo_id: str, clean_recipe: dict[str, Any]) -> bytes:
+def _render_published_overlay_card(
+    repo_id: str, clean_recipe: dict[str, Any], base_dir: pathlib.Path | None = None,
+) -> bytes:
     """Render minimal HF discovery card with canonical UTQ YAML frontmatter tags."""
+    from ..card.license import _detect_license_spdx
+
+    license_id = _detect_license_spdx(base_dir) if base_dir else "other"
     bm = str(clean_recipe.get("base_model") or "").strip()
     compat_fp = str(clean_recipe.get("compat_fingerprint") or "").strip()
     avg_bpw = clean_recipe.get("avg_quant_bpw")
-    lines = ["---", "pipeline_tag: text-generation"]
+    lines = ["---", f"license: {license_id}", "pipeline_tag: text-generation"]
     if bm and bm != "local-redacted" and is_valid_hf_repo_id(bm):
         lines.extend([f"base_model: {bm}", "base_model_relation: quantized"])
     tags = ["utq", "quantization", "utq_source"]
@@ -416,17 +383,25 @@ def publish_recipe_to_hf(
         try:
             from huggingface_hub import CommitOperationAdd, CommitOperationCopy
         except ImportError:
-            CommitOperationAdd = None  # type: ignore[assignment]
+            from types import SimpleNamespace
+
+            CommitOperationAdd = SimpleNamespace  # Injected API with no Hub installation
             CommitOperationCopy = None  # type: ignore[assignment]
 
     clean_recipe = _sanitize_recipe_for_hf(recipe, base_manifest_sha=eff_base_msha)
     pub_recipe_sha = str(clean_recipe["recipe_sha256"])
     recipe_bytes = (json.dumps(clean_recipe, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    card_bytes = _render_published_overlay_card(repo_id, clean_recipe)
+    from ..cli.cmd_publish import _checked_destination_head
+
+    licenses = _license_files(eff_base_dir)
+    card_bytes = _render_published_overlay_card(repo_id, clean_recipe, eff_base_dir)
+    files = {"README.md", "utq_recipe.json", "utq_config.json", "model.safetensors.index.json",
+             *licenses, *dest_by_layer.values()}
+    license_ops = [CommitOperationAdd(path_in_repo=n, path_or_fileobj=data) for n, data in licenses.items()]
 
     _assert_repo_visibility_safe(api, repo_id, want_private=bool(private), must_exist=False)
 
-    if all_whole_hf and CommitOperationCopy is not None and CommitOperationAdd is not None:
+    if all_whole_hf and CommitOperationCopy is not None:
         sig = inspect.signature(CommitOperationCopy.__init__)
         if "src_repo_id" not in sig.parameters and not any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -447,7 +422,9 @@ def publish_recipe_to_hf(
         )
         api.create_repo(repo_id=repo_id, repo_type="model", private=bool(private), exist_ok=True)
         _assert_repo_visibility_safe(api, repo_id, want_private=bool(private), must_exist=True)
+        head = _checked_destination_head(api, repo_id, files, private=private)
         ops: list[Any] = [
+            *license_ops,
             CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card_bytes),
             CommitOperationAdd(path_in_repo="utq_recipe.json", path_or_fileobj=recipe_bytes),
             CommitOperationAdd(path_in_repo="utq_config.json", path_or_fileobj=cfg_b),
@@ -469,7 +446,7 @@ def publish_recipe_to_hf(
         api.create_commit(
             repo_id=repo_id,
             repo_type="model",
-            operations=ops,
+            operations=ops, parent_commit=head,
             commit_message=f"Mix UTQ recipe ({clean_recipe.get('avg_quant_bpw', '?')} bpw, zero-upload server copy)",
         )
         return _with_comp_meta({
@@ -484,6 +461,7 @@ def publish_recipe_to_hf(
     api.create_repo(repo_id=repo_id, repo_type="model", private=bool(private), exist_ok=True)
     _assert_repo_visibility_safe(api, repo_id, want_private=bool(private), must_exist=True)
 
+    head = _checked_destination_head(api, repo_id, files, private=private)
     uploaded = 0
     tensors_cfg: dict[str, Any] = {}
     weight_map: dict[str, str] = {}
@@ -560,7 +538,10 @@ def publish_recipe_to_hf(
             tensors_cfg.update(sh_tensors)
             weight_map.update(sh_wmap)
 
-            api.upload_file(path_or_fileobj=str(dst_p), path_in_repo=fn, repo_id=repo_id, repo_type="model")
+            commit = api.upload_file(
+                path_or_fileobj=str(dst_p), path_in_repo=fn, repo_id=repo_id, repo_type="model", parent_commit=head,
+            )
+            head = getattr(commit, "oid", None) or _checked_destination_head(api, repo_id, files, private=private)
             dst_p.unlink()
             uploaded += 1
 
@@ -571,24 +552,17 @@ def publish_recipe_to_hf(
             any_ragged=any_ragged, has_rate_1p0=has_rate_1p0, tensors_cfg=tensors_cfg, weight_map=weight_map,
             shard_sha_map=shard_sha_map, total_bytes=total_bytes,
         )
-        rfile = tmp_dir / "utq_recipe.json"
-        rfile.write_bytes(recipe_bytes)
-        cfile = tmp_dir / "README.md"
-        cfile.write_bytes(card_bytes)
-        if CommitOperationAdd is not None and hasattr(api, "create_commit"):
-            api.create_commit(
-                repo_id=repo_id, repo_type="model",
-                operations=[
-                    CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card_bytes),
-                    CommitOperationAdd(path_in_repo=cfg_p.name, path_or_fileobj=cfg_p.read_bytes()),
-                    CommitOperationAdd(path_in_repo=idx_p.name, path_or_fileobj=idx_p.read_bytes()),
-                    CommitOperationAdd(path_in_repo=rfile.name, path_or_fileobj=recipe_bytes),
-                ],
-                commit_message=f"Finalize UTQ recipe metadata ({clean_recipe.get('avg_quant_bpw', '?')} bpw)",
-            )
-        else:
-            for up_p in (cfile, cfg_p, idx_p, rfile):
-                api.upload_file(path_or_fileobj=str(up_p), path_in_repo=up_p.name, repo_id=repo_id, repo_type="model")
+        api.create_commit(
+            repo_id=repo_id, repo_type="model", parent_commit=head,
+            operations=[
+                *license_ops,
+                CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card_bytes),
+                CommitOperationAdd(path_in_repo=cfg_p.name, path_or_fileobj=cfg_p.read_bytes()),
+                CommitOperationAdd(path_in_repo=idx_p.name, path_or_fileobj=idx_p.read_bytes()),
+                CommitOperationAdd(path_in_repo="utq_recipe.json", path_or_fileobj=recipe_bytes),
+            ],
+            commit_message=f"Finalize UTQ recipe metadata ({clean_recipe.get('avg_quant_bpw', '?')} bpw)",
+        )
 
     return _with_comp_meta({
         "ok": True, "repo_id": repo_id, "private": bool(private),

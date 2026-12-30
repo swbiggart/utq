@@ -282,6 +282,10 @@ def shard_utq_mlx_model(model: Any, group: Any = None) -> Any:
                 all_reduce=(sharding == "sharded-to-all"),
                 inplace=False,
             )
+        if any(cls.__name__ == "UTQMLXFusedLinear" for cls in type(module).__mro__) and hasattr(module, "parts"):
+            raise NotImplementedError(
+                "Tensor-parallel sharding is not yet supported for fused UTQMLXFusedLinear projections"
+            )
         return orig_shard_linear(module, sharding, segments=segments, group=group)
 
     def _utq_shard_inplace(

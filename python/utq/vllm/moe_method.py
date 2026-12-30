@@ -64,6 +64,8 @@ def _make_vllm_moe_method_class(vllm_moe_base: type, *, has_vllm_moe_base: bool)
 
         @property
         def mk_can_overlap_shared_experts(self) -> bool:
+            # Let vLLM schedule shared experts (MULTI_STREAM_OVERLAPPED when enabled).
+            # MK_INTERNAL_OVERLAPPED would require apply() to run them itself.
             return False
 
         @property
@@ -141,6 +143,7 @@ def _make_vllm_moe_method_class(vllm_moe_base: type, *, has_vllm_moe_base: bool)
             layer.register_buffer("_utq_device_anchor", torch.empty(0, dtype=params_dtype), persistent=False)
 
         def process_weights_after_loading(self, layer: Any) -> None:
+            layer._utq_moe_loaded = False
             _enforce_ep1(layer, context=f"UTQMoEMethod.process_weights_after_loading({self.vllm_prefix})")
             pkg = _pkg()
             tp_rank = int(getattr(layer, "_utq_tp_rank", 0))
@@ -187,6 +190,8 @@ def _make_vllm_moe_method_class(vllm_moe_base: type, *, has_vllm_moe_base: bool)
                 else:
                     pad_e, pad_h, pad_i = rt.load_moe_shard(self.layer_idx, shard_p, rate_x2=0, cb_id=0xFFFFFFFF)
                 state.loaded_moe_layers_by_key[cache_key] = (pad_e, pad_h, pad_i)
+            if int(layer._utq_prefill_mode) == 4 and getattr(rt, "has_warm_decode_scratch_api", False):
+                rt.warm_decode_scratch(1, 8, int(pad_h), int(pad_i))
 
             orig_e, orig_h, orig_i_local = int(pad_e), int(pad_h), int(pad_i)
             g_osh, u_osh, d_osh = g_info.get("orig_shape"), u_info.get("orig_shape"), d_info.get("orig_shape")
@@ -237,8 +242,8 @@ def _make_vllm_moe_method_class(vllm_moe_base: type, *, has_vllm_moe_base: bool)
             layer._utq_padded_hidden = int(pad_h)
             layer._utq_padded_inter = int(pad_i)
             layer._utq_moe_op = pkg.ensure_utq_moe_custom_op()
-            layer._utq_moe_loaded = True
             self.quant_config._record_utq_layer_loaded(list(self.triplet_specs))
+            layer._utq_moe_loaded = True
 
         def apply(
             self,
@@ -333,9 +338,11 @@ def _make_vllm_moe_method_class(vllm_moe_base: type, *, has_vllm_moe_base: bool)
                 raise ValueError(
                     f"UTQMoEMethod({self.vllm_prefix!r}) expected last dim {expected_hidden}, got {in_dim}"
                 )
-            x2d = x.reshape(-1, in_dim)
-            idx2d = topk_ids.reshape(-1, int(topk_ids.shape[-1]))
-            wt2d = topk_weights.reshape(-1, int(topk_weights.shape[-1]))
+            # vLLM supplies flat, pre-routed batches on the graph path. Pass them
+            # straight through to the BF16 I/O op without materializing views.
+            x2d = x if x.ndim == 2 else x.reshape(-1, in_dim)
+            idx2d = topk_ids if topk_ids.ndim == 2 else topk_ids.reshape(-1, int(topk_ids.shape[-1]))
+            wt2d = topk_weights if topk_weights.ndim == 2 else topk_weights.reshape(-1, int(topk_weights.shape[-1]))
             moe_op = getattr(layer, "_utq_moe_op", None) or _pkg().ensure_utq_moe_custom_op()
             out = moe_op(
                 x2d, idx2d, wt2d,
@@ -344,6 +351,6 @@ def _make_vllm_moe_method_class(vllm_moe_base: type, *, has_vllm_moe_base: bool)
                 eff_act_mode, eff_swiglu_limit, float(layer._utq_linear_beta),
                 int(layer._utq_prefill_threshold), int(layer._utq_prefill_mode),
             )
-            return out.reshape(*lead_shape, expected_hidden)
+            return out if x.ndim == 2 else out.reshape(*lead_shape, expected_hidden)
 
     return UTQMoEMethod

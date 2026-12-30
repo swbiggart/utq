@@ -265,23 +265,27 @@ def cuda_encoder_source_tag(
     pkg_dir: pathlib.Path,
     utq_root: pathlib.Path,
     *,
+    wheel_lib: pathlib.Path | None = None,
     extra_entries: Iterable[str] = (),
 ) -> str:
     """Return deterministic provenance tag for the CUDA encoder (`<12hex>` or `ext_<12hex>`)."""
     py_deps = collect_encoder_provenance_files(pkg_dir, backend="cuda", extra_entries=extra_entries)
     h = hashlib.sha256()
-    if env_lib := env_cuda_enc_lib():
-        p = pathlib.Path(env_lib)
-        if p.is_file():
-            h.update(b"ext:")
-            hash_file(h, p)
-            _hash_py_deps(h, pkg_dir, py_deps)
-            return "ext_" + h.hexdigest()[:12]
-    src, utq_inc_dir = locate_cuda_encoder_sources(pkg_dir, utq_root)
-    hash_file(h, src)
-    hash_file(h, utq_inc_dir / "utq_v1.h")
+    # Release assembly hashes both Linux architectures without loading foreign binaries.
+    artifact = (
+        _native.NativeArtifact(wheel_lib, "wheel") if wheel_lib is not None
+        else _native.resolve_cuda_encoder(pkg_dir, device_id=None)
+    )
+    external = artifact is not None and artifact.source == "env"
+    if artifact is not None:
+        h.update(b"ext:" if external else b"lib_wheel:")
+        hash_file(h, artifact.path)
+    else:
+        src, utq_inc_dir = locate_cuda_encoder_sources(pkg_dir, utq_root)
+        hash_file(h, src)
+        hash_file(h, utq_inc_dir / "utq_v1.h")
     _hash_py_deps(h, pkg_dir, py_deps)
-    return h.hexdigest()[:12]
+    return ("ext_" if external else "") + h.hexdigest()[:12]
 
 
 def metal_encoder_source_tag(
@@ -358,12 +362,9 @@ def ensure_libutq_enc(
     arch_detector: Callable[[int], str] | None = None,
     base_env: dict[str, str] | None = None,
 ) -> pathlib.Path:
-    """Return path to compiled `libutq_enc.so`, auto-building once into `UTQ_CACHE_DIR` if needed."""
-    if env_lib := env_cuda_enc_lib():
-        p = pathlib.Path(env_lib)
-        if not p.is_file():
-            raise FileNotFoundError(f"UTQ_CUDA_ENCODER_LIB={env_lib} does not exist")
-        return p
+    """Use an explicit or wheel encoder before checking the source build cache and compiler."""
+    if artifact := _native.resolve_cuda_encoder(pkg_dir, device_id=device_id, arch=arch):
+        return artifact.path
 
     _reject_native_windows("UTQ CUDA encoder compilation")
     src, utq_inc_dir = locate_cuda_encoder_sources(pkg_dir, utq_root)

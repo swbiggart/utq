@@ -18,6 +18,25 @@ from .layout import _get_lm_kernels, _resolve_trellis_layout, _valid_mlx_bpw_cod
 from .nax_moe import _can_use_nax_switch_glu_prefill, _run_nax_switch_glu_prefill
 
 
+def _default_prefill_slots(experts: int) -> int:
+    """Amortize sorting and 16-row tiles without delaying the 1,024-slot NAX path."""
+    baseline = int(DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT * experts)
+    return max(baseline, min(4 * experts, 1024)) if experts >= 64 else baseline
+
+
+def _default_prefill_rows(experts: int, top_k: int) -> int:
+    return max(DEFAULT_PREFILL_THRESHOLD, (_default_prefill_slots(experts) + top_k - 1) // top_k)
+
+
+def _use_grouped_prefill(
+    rows: int, slots: int, experts: int, threshold: int | None, min_slots: float,
+) -> bool:
+    if threshold is None and min_slots == DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT:
+        return rows >= DEFAULT_PREFILL_THRESHOLD and slots >= _default_prefill_slots(experts)
+    minimum = DEFAULT_PREFILL_THRESHOLD if threshold is None else max(2, int(threshold))
+    return rows >= minimum and slots >= max(1.0, float(min_slots)) * experts
+
+
 def _validate_moe_proj(
     label: str,
     trellis: Any,
@@ -246,15 +265,9 @@ def utq_mlx_switch_glu(
     acc_half = 0 if (eff_exact or out_dtype == mx.float32) else 1
     mid_dtype = mx.float32 if (eff_exact or out_dtype == mx.float32) else out_dtype
 
-    eff_prefill_thr = (
-        max(2, int(prefill_threshold)) if prefill_threshold is not None else DEFAULT_PREFILL_THRESHOLD
-    )
     use_prefill = (
-        (not eff_exact)
-        and (not exact_rows)
-        and (out_dtype != mx.float32)
-        and (m_tot >= eff_prefill_thr)
-        and (slots >= max(1.0, float(min_slots_per_expert)) * num_experts)
+        not eff_exact and not exact_rows and out_dtype != mx.float32
+        and _use_grouped_prefill(m_tot, slots, num_experts, prefill_threshold, min_slots_per_expert)
     )
 
     can_fuse_gu = (

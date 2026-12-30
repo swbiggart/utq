@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fused Qwen4 shared-expert lane-major Metal 3.2/4.0 decode & verify kernels (M=1..8).
+// Fused shared-expert lane-major Metal 3.2/4.0 decode & verify kernels (M=1..8).
 // Kernel 1 fuses gate_proj + up_proj + SwiGLU with single x read/rotation.
-// Kernel 2 fuses down_proj + scalar sigmoid gate + routed top-8 weighted combine.
+// Kernel 2 fuses down_proj + scalar sigmoid gate + routed top-k weighted combine.
 // Every row m in [0, M) executes identically (0-ULP M=1 == M=2..8 parity).
 // === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_SHARED_GU_SRC ===
     const uint m = threadgroup_position_in_grid.y;
@@ -15,10 +15,10 @@
     utq_load_lut_tg<LUT_SZ, threads>(lut_f16, lut, thread_index_in_threadgroup);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float g = 0.0f, u = 0.0f;
-    const auto in = x + ulong(m) * 2048u;
-    const ulong tile = ulong(rt) * 1024ul;
+    const auto in = x + ulong(m) * uint(H);
+    const ulong tile = ulong(rt) * (ulong(H) / 2ul);
     UtqMoeGuLmLoop<CB_ID, RATE_X2, SK, true>::run(
-        in, signs, wg + tile * RATE_X2, wu + tile * RATE_X2, lut, 2048u, 2048u, sg, lane, g, u);
+        in, signs, wg + tile * RATE_X2, wu + tile * RATE_X2, lut, uint(H), uint(H), sg, lane, g, u);
     red[sg * 64u + lane] = g;
     red[sg * 64u + lane + 32u] = u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -30,7 +30,7 @@
             b += red[i * 64u + lane + 32u];
         }
         const uint row = rt * 32u + lane;
-        out[ulong(m) * 512u + row] = bfloat(utq_apply_act(a * srg[row], b * sru[row], 0u, 0.0f, 0.0f));
+        out[ulong(m) * uint(I) + row] = bfloat(utq_apply_act(a * srg[row], b * sru[row], 0u, 0.0f, 0.0f));
     }
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_SHARED_GU_SRC ===
 
@@ -46,9 +46,9 @@
     threadgroup float red[threads];
     threadgroup float red_g[SK];
     utq_load_lut_tg<LUT_SZ, threads>(lut_f16, lut, tid);
-    const device bfloat* xm = x_orig + ulong(m) * 2048u;
+    const device bfloat* xm = x_orig + ulong(m) * uint(H);
     float gp = 0.0f;
-    for (uint i = tid; i < 2048u; i += threads) {
+    for (uint i = tid; i < uint(H); i += threads) {
         gp = fma(float(xm[i]), float(gate_w[i]), gp);
     }
     gp = simd_sum(gp);
@@ -57,7 +57,7 @@
 
     float acc[1];
     UtqC1LmLoop<CB_ID, RATE_X2, SK, 1u, true>::run(
-        h + ulong(m) * 512u, signs, wd, lut, rt, 64u, 512u, 512u, sg, lane, acc);
+        h + ulong(m) * uint(I), signs, wd, lut, rt, uint(H) / 32u, uint(I), uint(I), sg, lane, acc);
     red[sg * 32u + lane] = acc[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
@@ -70,13 +70,13 @@
         const uint col = rt * 32u + lane;
         const float sh_bf = float(bfloat(sd * srd[col]));
         const float g_sig = 1.0f / (1.0f + exp(-float(bfloat(gt))));
-        const device bfloat* rm = routed + ulong(m) * 8ul * 2048u + col;
-        const device bfloat* sm = scores + ulong(m) * 8ul;
+        const auto rm = routed + ulong(m) * ulong(TOPK) * uint(H) + col;
+        const auto sm = scores + ulong(m) * ulong(TOPK);
         float tot = sh_bf * g_sig;
         #pragma unroll
-        for (uint k = 0; k < 8u; ++k) {
-            tot = fma(float(sm[k]), float(rm[ulong(k) * 2048u]), tot);
+        for (uint k = 0; k < uint(TOPK); ++k) {
+            tot = fma(float(sm[k]), float(rm[ulong(k) * uint(H)]), tot);
         }
-        out[ulong(m) * 2048u + col] = bfloat(tot);
+        out[ulong(m) * uint(H) + col] = bfloat(tot);
     }
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_SHARED_DN_COMBINE_SRC ===

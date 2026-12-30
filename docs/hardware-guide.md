@@ -1,8 +1,73 @@
-# Choosing a Qwen4-35B-A3B checkpoint
+# Size a checkpoint for your hardware
 
-Encoding your own model instead? Use `utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16` as the default one-command path — see [Encode a model](../README.md#encode-a-model).
+Start with the model you want to run. Check the source before encoding and inspect the result before launch.
 
-Verified on UTQ 0.1.0 / 0.1.1 wheels across **RTX 5090**, **RTX PRO 6000 Max-Q**, **RTX 4090**, **RTX 5080**, **H100 PCIe**, **A100 SXM4**, **RTX 3090**, **M5 Ultra**, **M5 Max**, and **M4 Pro** (all five NVIDIA architectures sm_80, sm_86, sm_89, sm_90, sm_120 plus Apple Silicon). Run `utq doctor` locally for a zero-download hardware check and exact serve command. Wheel digests and full receipts are in [verification.md](verification.md).
+```bash
+utq doctor ./model-bf16 --json
+utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16 --dry-run
+utq doctor ./model-utq --vram-gib 24 --ram-gib 32
+utq doctor ./model-utq --mac-ram-gib 48
+utq serve ./model-utq --dry-run --json
+```
+
+Local inspection reads tensor offsets from safetensors headers. A Hub repo ID uses JSON and file sizes only.
+Mixed remote shards can leave component sizes unknown. For a precise breakdown, inspect a local copy.
+
+| Platform | Estimated space for KV cache |
+|---|---|
+| NVIDIA CUDA | VRAM minus active weights and 1.3 GiB for the runtime |
+| Apple Silicon | 75% of unified memory minus active weights |
+
+Active weights include vision unless the launch skips it. Check host RAM or SSD placement separately for
+PLE and Engram tables. A negative estimate means the weights exceed the budget. Context length and
+concurrency also affect memory use. Confirm the launch with a short `utq bench` run.
+
+For split or fused dense projections and three-matrix experts, use stable vLLM with the UTQ plugin,
+mlx-lm, or `utq.hf` where the runtime supports the architecture.
+
+Full two-matrix NemoChonk checkpoints require TensorFold. `utq.hf.load` rejects quantized two-matrix `w1`/`w2`
+experts. For `--scope dense` output, pass a local checkpoint to `utq serve` and choose a runtime
+that supports the remaining source-format experts. See [`utq serve`](cli.md#utq-serve).
+
+## NVIDIA CUDA requirements
+
+UTQ CUDA kernels require compute capability 8.0 or higher (Ampere or newer). The NVIDIA T4
+(`sm_75`), including a T4 assigned by Colab, cannot run CUDA conversion or inference. Check
+`nvidia-smi --query-gpu=name,compute_cap --format=csv` and select an Ampere or newer GPU.
+CPU-only commands such as `utq inspect` and `utq verify` work without CUDA.
+
+The Linux x86_64 and aarch64 wheels bundle the CUDA runtime and encoder. Conversion on a supported
+GPU needs a compatible NVIDIA driver and CUDA-enabled PyTorch. The bundled encoder needs no local
+`nvcc`. Source builds can require the CUDA Toolkit.
+
+On NVIDIA GB10 (`sm_121`), `nvidia-smi` can report `[N/A]` for memory. In this case
+`utq doctor --json` marks `hardware.unified_memory` as true and reports CUDA device capacity or
+Linux host memory in `hardware.vram_gib`. CPU and GPU allocations draw from the same pool.
+Allow for host processes and check `hardware.host_ram_avail_gib` before choosing a context length.
+
+### Windows with WSL2
+
+Install the NVIDIA driver on Windows and use an Ubuntu distribution running under WSL2.
+Run these commands in Ubuntu with Python and its `venv` module installed. Replace
+`./model-bf16` with a local source checkpoint.
+
+```bash
+nvidia-smi
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install --only-binary=utq "utq[quant,hf]"
+python -c 'import torch; print(torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))'
+utq doctor ./model-bf16 --json
+utq convert ./model-bf16 -o ./model-utq --dry-run
+```
+
+If the GPU check fails, check GPU access from WSL2 and the PyTorch CUDA installation.
+Review the memory estimate and remove `--dry-run` to convert.
+
+## Published Qwen4-35B-A3B checkpoints
+
+Verified on UTQ 0.1.0 / 0.1.1 wheels across RTX 5090, RTX PRO 6000 Max-Q, RTX 4090, RTX 5080, H100 PCIe, A100 SXM4, RTX 3090, M5 Ultra, M5 Max, and M4 Pro (five NVIDIA architectures — sm_80, sm_86, sm_89, sm_90, sm_120 — plus Apple Silicon). Run `utq doctor` locally for a zero-download hardware check and exact serve command. Wheel digests and full receipts are in [verification.md](verification.md).
 
 ## Quick picks
 
@@ -32,18 +97,18 @@ utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 docker run --gpus all --rm -it --ipc=host -p 127.0.0.1:8000:8000 \
   -v "$PWD/qwen4-utq-4.0bpw-19G:/model:ro" \
   --entrypoint bash vllm/vllm-openai:nightly-x86_64 -c '
-    pip install -q utq==0.2.0 && \
+    pip install -q utq==0.3.0 && \
     vllm serve /model --trust-remote-code --max-model-len 16384
   '
 
 # 3. Apple Silicon: oMLX 0.8.7/0.8.8 wrapper (point --model-dir at the parent directory
 #    containing your checkpoint; review checkpoint code before setting UTQ_OMLX_TRUST_DIR)
-python -m pip install --no-deps utq==0.2.0
+python -m pip install --no-deps utq==0.3.0
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # 4. Standalone MLX for Qwen4 needs tiktoken and xgrammar
-python -m pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.3.0" tiktoken xgrammar
 ```
 
 - **16 GB GPUs:** serve 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off.

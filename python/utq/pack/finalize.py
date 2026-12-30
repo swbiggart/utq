@@ -23,7 +23,7 @@ from .constants import (
 from .verify_per_expert import build_v2_manifest_entry
 from .finalize_checks import (
     _cleanup_stale_ple_artifacts, _enforce_shard_metadata_consistency,
-    _infer_embedding_tied_weights, _scan_existing_notices, _scan_finalize_shards,
+    _infer_embedding_tied_weights, _is_valid_mix_finalize, _scan_existing_notices, _scan_finalize_shards,
     _valid_hex64, _validate_base_identity, _validate_completeness_and_plan,
 )
 from .lut import verify_lut_hashes
@@ -60,6 +60,7 @@ def finalize_utq_dir(
     aux_transform_fn: Callable[..., Any] | None = None,
     aux_recorded_out: dict[str, list[str]] | None = None,
     aux_ple_stage_fn: Callable[..., dict[str, Any]] | None = None,
+    expected_prefixes: dict[int, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Build complete spec-§5 `utq_config.json`, `model.safetensors.index.json`, and `utq_quant_summary.json`.
 
@@ -144,6 +145,8 @@ def finalize_utq_dir(
         for tname, tinfo in hdr.items():
             if tname == "__metadata__":
                 continue
+            if tname in weight_map and (base_src_dir or expected_prefixes or plan):
+                raise ValueError(f"Duplicate emitted tensor {tname} in {sp.name} and {weight_map[tname]}")
             weight_map[tname] = sp.name
             if tname.endswith(".trellis"):
                 pfx = tname.removesuffix(".trellis")
@@ -237,17 +240,15 @@ def finalize_utq_dir(
         utq_shard_records.append((sp.name, meta, lid))
         shard_tensor_keys[sp.name] = tuple(k for k in hdr if k != "__metadata__")
 
-    inferred_meta = _enforce_shard_metadata_consistency(utq_shard_records)
-
+    is_mix = _is_valid_mix_finalize(odir, extra_config)
+    inferred_meta = _enforce_shard_metadata_consistency(utq_shard_records, is_mix=is_mix)
     _validate_completeness_and_plan(
-        odir=odir,
-        base_src_dir=base_src_dir,
-        plan=plan,
-        expected_layers=expected_layers,
-        allow_partial=allow_partial,
-        found_layer_ids=found_layer_ids,
-        inferred_meta=inferred_meta,
-        layer_manifest=layer_manifest,
+        odir=odir, base_src_dir=base_src_dir, plan=plan, expected_layers=expected_layers,
+        allow_partial=allow_partial, found_layer_ids=found_layer_ids, inferred_meta=inferred_meta,
+        layer_manifest=layer_manifest, expected_prefixes=expected_prefixes,
+        emitted=tensors_manifest, mode=(extra_config or {}).get("mode"),
+        shard_layers={name: lid for name, _, lid in utq_shard_records},
+        is_mix=is_mix, shard_records=utq_shard_records,
     )
 
     # Validate base header identity AND recorded shard weight_content_fp BEFORE writing any notices/metadata.

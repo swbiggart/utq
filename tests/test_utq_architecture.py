@@ -24,6 +24,7 @@ DUP_AST_WINDOW_STMTS = 12
 
 _PLUGINS = frozenset({"hf", "vllm", "mlx"})
 _UPPER_UTQ_ROOTS = frozenset({
+    "vision",
     "allocate",
     "hf",
     "vllm",
@@ -47,6 +48,7 @@ _ALLOWED_PLUGIN_CROSS_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 _CORE_LAZY_THIRD_PARTY: dict[str, frozenset[str]] = {
     "_core/cuda_binders.py": frozenset({"torch"}),
     "_core/cuda_dequant.py": frozenset({"torch"}),
+    "_core/cuda_fp8.py": frozenset({"torch"}),
     "_core/cuda_ops.py": frozenset({"torch"}),
     "_core/shard.py": frozenset({"torch", "numpy", "safetensors"}),
     "_core/hub.py": frozenset({"huggingface_hub"}),
@@ -336,17 +338,17 @@ class TestUtqArchitecture(unittest.TestCase):
                                 f"{rel}:{lno} [_core lazy 3P] disallowed import {mod!r} in {rel}"
                             )
 
-            # 2. utq/pack/* rules: stdlib + utq._core.* + utq.pack.* only
-            elif comp == "pack":
+            # 2. Packing and discovery each depend only on stdlib, core and themselves.
+            elif comp in ("pack", "discover"):
                 for node in top_imports + nested_imports:
                     for mod, lno in _resolve_import_target(rel, node):
                         root = mod.split(".", 1)[0]
                         if root == "utq":
                             sub = mod.split(".")[1] if "." in mod else ""
-                            if sub not in ("_core", "pack"):
-                                violations.append(f"{rel}:{lno} [pack DAG] forbidden import {mod!r}")
+                            if sub not in ("_core", comp):
+                                violations.append(f"{rel}:{lno} [{comp} DAG] forbidden import {mod!r}")
                         elif root not in _STDLIB_ROOTS:
-                            violations.append(f"{rel}:{lno} [pack stdlib] disallowed import {mod!r}")
+                            violations.append(f"{rel}:{lno} [{comp} stdlib] disallowed import {mod!r}")
 
             # 3. utq/allocate/* rules: stdlib + utq._core.* + utq.pack + utq.allocate.* only
             elif comp == "allocate":

@@ -211,12 +211,45 @@ def _get_shared_memmap_ple_class() -> type:
             self.num_embeddings = int(offset)
             self.embedding_dim = int(emb_dim or 0)
             self._cum_ends_cpu = torch.tensor(self._cum_ends, dtype=torch.long, device="cpu")
+            self._cache_ids_cpu: Any | None = None
+            self._cache_rows_cpu: Any | None = None
             self.register_buffer("weight", torch.empty((1,), dtype=torch.bfloat16, device="cpu"), persistent=False)
 
         def _apply(self, fn: Any, recurse: bool = True) -> Any:
             return self
 
+        def _gather_rows_memmap(self, uniq_ids: Any) -> Any:
+            shard_ids = torch.searchsorted(self._cum_ends_cpu, uniq_ids, right=True)
+            uniq_out = torch.empty((int(uniq_ids.numel()), self.embedding_dim), dtype=torch.bfloat16, device="cpu")
+            uniq_shards, shard_counts = torch.unique_consecutive(shard_ids, return_counts=True)
+            pos = 0
+            for si, cnt in zip(uniq_shards.tolist(), shard_counts.tolist()):
+                local_idx = (uniq_ids[pos : pos + cnt] - self._cum_starts[si]).numpy()
+                mm, torch_dt = self._memmaps[si]
+                rows = torch.from_numpy(np.ascontiguousarray(mm[local_idx]))
+                rows = rows.view(torch.bfloat16) if torch_dt == torch.bfloat16 else rows.to(dtype=torch.bfloat16)
+                uniq_out[pos : pos + cnt].copy_(rows)
+                pos += cnt
+            return uniq_out
+
+        def warm_id_cache(self, id_tensors: Any, *, max_rows: int = 524288) -> int:
+            with torch.no_grad():
+                flats = [t.detach().to(device="cpu", dtype=torch.long).reshape(-1) for t in id_tensors if t is not None and t.numel() > 0]
+                if not flats:
+                    return 0
+                uniq_ids = torch.unique(torch.cat(flats, dim=0), sorted=True)
+                n_u = int(uniq_ids.numel())
+                if n_u == 0 or n_u > int(max_rows):
+                    return 0
+                if int(uniq_ids[0].item()) < 0 or int(uniq_ids[-1].item()) >= self.num_embeddings:
+                    raise IndexError(f"SharedMemmapBF16PLE token id out of range [0, {self.num_embeddings})")
+                self._cache_ids_cpu = uniq_ids.contiguous()
+                self._cache_rows_cpu = self._gather_rows_memmap(self._cache_ids_cpu).contiguous()
+                return n_u
+
         def close(self) -> None:
+            self._cache_ids_cpu = None
+            self._cache_rows_cpu = None
             for mm, _tdt in self._memmaps:
                 if (m := getattr(mm, "_mmap", None)) is not None:
                     try:
@@ -236,17 +269,15 @@ def _get_shared_memmap_ple_class() -> type:
                 uniq_np = uniq_ids.numpy()
                 if int(uniq_np[0]) < 0 or int(uniq_np[-1]) >= self.num_embeddings:
                     raise IndexError(f"SharedMemmapBF16PLE token id out of range [0, {self.num_embeddings})")
-                shard_ids = torch.searchsorted(self._cum_ends_cpu, uniq_ids, right=True)
-                uniq_out = torch.empty((int(uniq_ids.numel()), self.embedding_dim), dtype=torch.bfloat16, device="cpu")
-                uniq_shards, shard_counts = torch.unique_consecutive(shard_ids, return_counts=True)
-                pos = 0
-                for si, cnt in zip(uniq_shards.tolist(), shard_counts.tolist()):
-                    local_idx = (uniq_ids[pos : pos + cnt] - self._cum_starts[si]).numpy()
-                    mm, torch_dt = self._memmaps[si]
-                    rows = torch.from_numpy(np.ascontiguousarray(mm[local_idx]))
-                    rows = rows.view(torch.bfloat16) if torch_dt == torch.bfloat16 else rows.to(dtype=torch.bfloat16)
-                    uniq_out[pos : pos + cnt].copy_(rows)
-                    pos += cnt
+                c_ids, c_rows = self._cache_ids_cpu, self._cache_rows_cpu
+                uniq_out = None
+                if c_ids is not None and c_rows is not None and int(c_ids.numel()) > 0:
+                    n_c = int(c_ids.numel())
+                    pos = torch.searchsorted(c_ids, uniq_ids)
+                    if bool(((pos < n_c) & (c_ids[pos.clamp_max(n_c - 1)] == uniq_ids)).all()):
+                        uniq_out = c_rows.index_select(0, pos)
+                if uniq_out is None:
+                    uniq_out = self._gather_rows_memmap(uniq_ids)
                 out = uniq_out.index_select(0, inv).reshape(*orig_shape, self.embedding_dim)
                 return out.to(device=out_dev, dtype=torch.bfloat16)
 

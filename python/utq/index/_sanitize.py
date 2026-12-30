@@ -106,7 +106,7 @@ def _sanitize_source_entry(dk: str, d: dict[str, Any]) -> tuple[dict[str, Any], 
     if set(shards.keys()) != set(raw_shards.keys()):
         raise ValueError(f"sources[{dk}]: shard key mismatch after sanitization")
 
-    if kind == "local" or "local_dir" in d:
+    if kind in ("local", "local_redacted") or "local_dir" in d:
         return (
             {
                 "source_kind": "local_redacted",

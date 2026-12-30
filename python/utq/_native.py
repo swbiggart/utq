@@ -22,7 +22,7 @@ import sys
 
 from ._core.env import env_copy, env_str as _env_nonempty
 
-_BUNDLED_CUDA_SMS: frozenset[int] = frozenset({80, 86, 89, 90, 100, 103, 120})
+_BUNDLED_CUDA_SMS: frozenset[int] = frozenset({80, 86, 89, 90, 100, 103, 120, 121})
 _SM_RX = re.compile(r"^(?:sm|compute)_(\d+)[a-z]?$", re.IGNORECASE)
 _NVCC_VER_RX = re.compile(r"(?:V(\d+\.\d+\.\d+)|release\s+(\d+\.\d+))")
 _NVCC_VER_CACHE: dict[tuple[str, int, int], str] = {}
@@ -31,16 +31,7 @@ _CUDA_JIT_TIMEOUT_SEC = 600
 
 @dataclass(frozen=True)
 class NativeArtifact:
-    """Resolved native binary path plus provenance source tag.
-
-    `source` is one of:
-      - `"arg"`   — explicit `runtime_lib` path passed by caller
-      - `"env"`   — `UTQ_CUDA_RUNTIME_LIB` / `UTQ_METAL_METALLIB` / `UTQ_METAL_RUNTIME_LIB`
-      - `"wheel"` — prebuilt binary bundled in `utq/_libs/`
-      - `"local"` — local source-checkout binary under `kernels/{cuda,metal}/`
-      - `"cache"` — content-hashed cached binary in `UTQ_CACHE_DIR` / `~/.cache/utq`
-      - `"built"` — freshly compiled on-demand into the user cache via `nvcc -cudart static`
-    """
+    """Native binary path and origin (arg, env, wheel, local, cache, or built)."""
 
     path: pathlib.Path
     source: str
@@ -90,22 +81,20 @@ def _supported_sm_list_str() -> str:
 def _check_min_cuda_sm(sm_num: int | None, label: str) -> None:
     if sm_num is not None and sm_num < 80:
         raise RuntimeError(
-            f"UTQ CUDA runtime requires compute capability >= 8.0 (Ampere+); got {label}. "
+            f"UTQ CUDA requires compute capability >= 8.0 (Ampere+); got {label}. "
             f"Supported bundled SMs: {_supported_sm_list_str()}."
         )
 
 
 def _probe_loaded_torch_cuda_sm(device_id: int) -> tuple[int, int] | None:
     cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
-    if cuda_mod is None:
-        return None
     try:
-        if not cuda_mod.is_available():
-            return None
-        cap = cuda_mod.get_device_capability(int(device_id))
-        return int(cap[0]), int(cap[1])
+        if cuda_mod is not None and cuda_mod.is_available():
+            major, minor = cuda_mod.get_device_capability(int(device_id))
+            return int(major), int(minor)
     except Exception:
-        return None
+        pass
+    return None
 
 
 def _bundled_elf_machine_matches(path: pathlib.Path) -> bool:
@@ -123,6 +112,33 @@ def _bundled_elf_machine_matches(path: pathlib.Path) -> bool:
     if e_machine == 183:  # EM_AARCH64
         return mach in ("aarch64", "arm64")
     return True
+
+
+def _checked_cuda_sm(device_id: int, arch: str) -> int | None:
+    if not arch and (cap := _probe_loaded_torch_cuda_sm(device_id)):
+        arch = _format_sm(*cap)
+    sm = _parse_sm_number(arch)
+    _check_min_cuda_sm(sm, arch)
+    return sm
+
+
+def resolve_cuda_encoder(
+    pkg_dir: pathlib.Path | None = None, *, device_id: int | None = 0, arch: str | None = None,
+) -> NativeArtifact | None:
+    """Resolve an encoder override or host-compatible wheel binary before source discovery."""
+    if override := _env_nonempty("UTQ_CUDA_ENCODER_LIB"):
+        path = pathlib.Path(override)
+        if not path.is_file():
+            raise FileNotFoundError(f"UTQ_CUDA_ENCODER_LIB={override} does not exist")
+        return NativeArtifact(path, "env")
+    libs = pkg_dir / "_libs" if pkg_dir is not None else _libs_dir()
+    for name in ("libutq_trellis_enc.so", "libutq_enc.so"):
+        path = libs / name
+        if path.is_file() and _bundled_elf_machine_matches(path):
+            if device_id is not None:  # Provenance hashing is independent of the current GPU.
+                _checked_cuda_sm(device_id, (arch or "").strip() or _env_nonempty("UTQ_CUDA_ARCH") or "")
+            return NativeArtifact(path, "wheel")
+    return None
 
 
 def _visible_cuda_physical_id(device_id: int) -> str:
@@ -235,9 +251,8 @@ def find_nvcc() -> tuple[str, list[str], list[str]]:
 
 
 def _format_sm(major: int, minor: int) -> str:
-    if (major, minor) in ((12, 0), (12, 1), (10, 0), (9, 0)):
-        return f"sm_{major}{minor}a"
-    return f"sm_{major}{minor}"
+    suffix = "a" if (major, minor) in ((12, 0), (12, 1), (10, 0), (9, 0)) else ""
+    return f"sm_{major}{minor}{suffix}"
 
 
 def detect_cuda_arch(device_id: int = 0) -> str:
@@ -310,16 +325,7 @@ def resolve_cuda_runtime(
     arch: str | None = None,
     runtime_lib: str | pathlib.Path | None = None,
 ) -> NativeArtifact:
-    """Resolve `libutq_cuda_runtime.so` and return `NativeArtifact(path, source)`.
-
-    Lookup precedence:
-      1. Explicit `runtime_lib` path (`source="arg"`)
-      2. `UTQ_CUDA_RUNTIME_LIB` environment variable (`source="env"`)
-      3. Bundled wheel shared object `utq/_libs/libutq_cuda_runtime.so` (`source="wheel"`)
-      4. Local source checkout `kernels/cuda/libutq_cuda_runtime.so` (`source="local"`)
-      5. Content-hashed user cache `UTQ_CACHE_DIR` / `~/.cache/utq` (`source="cache"`)
-      6. On-demand `nvcc -cudart static` build without `-Werror` (`source="built"`, when `auto_build=True`)
-    """
+    """Resolve runtime in order of explicit path, environment, wheel, checkout, cache, then optional build."""
     if runtime_lib is not None:
         p = pathlib.Path(runtime_lib)
         if not p.is_file():
@@ -333,14 +339,7 @@ def resolve_cuda_runtime(
         return _record_cuda_runtime(NativeArtifact(path=p, source="env"))
 
     explicit_sm = (arch or "").strip() or (_env_nonempty("UTQ_CUDA_ARCH") or "")
-    probed_sm_num: int | None = None
-    if explicit_sm:
-        probed_sm_num = _parse_sm_number(explicit_sm)
-        _check_min_cuda_sm(probed_sm_num, explicit_sm)
-    elif loaded_cap := _probe_loaded_torch_cuda_sm(int(device_id)):
-        probed_sm_num = loaded_cap[0] * 10 + loaded_cap[1]
-        _check_min_cuda_sm(probed_sm_num, f"sm_{loaded_cap[0]}{loaded_cap[1]}")
-
+    probed_sm_num = _checked_cuda_sm(device_id, explicit_sm)
     bundled = _libs_dir() / "libutq_cuda_runtime.so"
     bundled_skip_reason: str | None = None
     if bundled.is_file():
@@ -596,5 +595,5 @@ __all__ = [
     "get_last_cuda_runtime_provenance", "locate_cuda_runtime", "locate_cuda_runtime_sources",
     "locate_metal_metallib", "locate_metal_runtime", "locate_runtime_headers",
     "locate_vllm_aux_library", "macos_version_tuple", "nvcc_version_tag",
-    "resolve_cuda_runtime", "resolve_metal_metallib", "resolve_metal_runtime",
+    "resolve_cuda_encoder", "resolve_cuda_runtime", "resolve_metal_metallib", "resolve_metal_runtime",
 ]

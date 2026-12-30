@@ -157,10 +157,12 @@ class TestHybridCore(unittest.TestCase):
         for sc in ("auto", "experts"):
             self.assertEqual([t.kind for t in discover_targets(hdrs, scope=sc, config=cfg)[1][0]], ["moe"] * 3)
         mh = {
-            "layers.0.self_attn.q_proj.weight": ("BF16", [256, 256]), "layers.0.mlp.gate_proj.weight": ("BF16", [512, 256]),
-            "layers.1.self_attn.q_proj.weight": ("BF16", [256, 256]), "layers.1.mlp.experts.0.gate_proj.weight": ("BF16", [256, 256]),
+            "layers.0.self_attn.o_proj.weight": ("BF16", [256, 256]),
+            "layers.0.mlp.gate_up_proj.weight": ("BF16", [512, 256]),
+            "layers.1.self_attn.o_proj.weight": ("BF16", [256, 256]),
+            "layers.1.mlp.experts.0.gate_proj.weight": ("BF16", [256, 256]),
             "layers.1.mlp.experts.0.up_proj.weight": ("BF16", [256, 256]), "layers.1.mlp.experts.0.down_proj.weight": ("BF16", [256, 256]),
-            "layers.1.mlp.shared_expert.gate_proj.weight": ("BF16", [256, 256]),
+            "layers.1.mlp.shared_expert.down_proj.weight": ("BF16", [256, 256]),
         }
         m0 = discover_layer_targets(0, "layers", set(mh), lambda k: mh[k], scope="all")
         m1 = discover_layer_targets(1, "layers", set(mh), lambda k: mh[k], scope="all")
@@ -226,9 +228,11 @@ class TestHybridCore(unittest.TestCase):
             self.assertEqual(emb_plan.embed_rate_x2, 8)
 
             md, summ = generate_model_card(out, repo_id="org/Q4", strict_align=True, check_sha256=True)
-            notes = [ln for ln in md.splitlines() if ln.startswith("> Note:")]
-            self.assertTrue(len(notes) == 1 and "`TP=1`" in notes[0] and "`TP>=1`" not in notes[0])
-            self.assertIn("`TP>=1`", [ln for ln in render_model_card(dict(summ, kind_counts={"moe": 6}), repo_id="org/M").splitlines() if ln.startswith("> Note:")][0])
+            self.assertIn("MoE intermediate widths divisible by 128 per rank", md)
+            self.assertIn("32-row output or 128-column input boundaries", md)
+            moe_md = render_model_card(dict(summ, kind_counts={"moe": 6}), repo_id="org/M")
+            self.assertIn("MoE intermediate widths divisible by 128 per rank", moe_md)
+            self.assertNotIn("32-row output", moe_md)
             plan = plan_allocation(base, target_bpw=3.0, scope="all")
             self.assertEqual((plan["scope"], sorted(int(k) for k in plan["layers"])), ("all", [0, 1]))
 

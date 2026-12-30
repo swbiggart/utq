@@ -28,7 +28,9 @@ from ..encode.cuda import UtqCudaEncoder, ensure_libutq_enc, get_encoder_source_
 from ..encode.math_ops import make_rademacher_su, pad_up, quantize_weight_utq  # noqa: F401 — test patch seam
 from ..encode.metal import UtqMetalEncoder, ensure_libutq_metal_enc, get_metal_encoder_source_tag
 from ..sequential.progress import deterministic_execution
+from ._inline_hstats import attach_measurement, emit_inline_stats
 from .sequential_runner import build_layer_provenance_hfp, encode_pipeline_target, summarize_refit_metrics
+from ..pack.constants import compatible_pool_tags
 from ..pack import (
     UTQ_BIT_ORDER,
     UTQ_FORMAT_VERSION,
@@ -108,7 +110,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
                 "Pass --hessian-dir <dir> or explicitly pass --allow-rtn-fallback for RTN ablation."
             )
 
-    plan_obj, effective_scope = _prepare_plan_and_scope(cfg)
+    plan_obj, effective_scope, selected = _prepare_plan_and_scope(cfg)
     dense_rx2, dense_cid = _resolve_dense_rate_cb(cfg, plan_obj)
     plan_embed_bpw, plan_lm_head_bpw = extract_plan_aux_bpw(plan_obj) if plan_obj is not None else (None, None)
     eff_embed_rate = cfg.embed_rate if cfg.embed_rate is not None else plan_embed_bpw
@@ -152,8 +154,9 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
         bundle_upstream_notices(cfg.model_dir, cfg.out_dir)
     copied_meta = copy_model_metadata_files(cfg.model_dir, cfg.out_dir)
 
-    adapter = get_adapter(cfg.adapter, cfg.model_dir, scope=effective_scope, exclude_proj=cfg.exclude_proj)
-    init_layers = cfg.layers if cfg.layers is not None else adapter.layer_indices()
+    excluded = (*cfg.exclude_proj, "linear_attn.out_proj") if cfg.mode == "sequential" else cfg.exclude_proj
+    adapter = get_adapter(cfg.adapter, cfg.model_dir, scope=effective_scope, exclude_proj=excluded)
+    init_layers = selected if selected is not None else (cfg.layers or adapter.layer_indices())
     if not init_layers:
         raise RuntimeError(f"No quantizable layers discovered in {cfg.model_dir}")
 
@@ -181,12 +184,15 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
     def _layer_prov(lid: int, hfp: str, layer_used_h: bool, weight_fp: str) -> ShardProvenance:
         rx2 = rate_map[lid]
         cid = _layer_cb(lid, rx2)
+        shapes = {}
         exp_pr, exp_pc = _build_pipeline_layer_proj_maps(
             lid=lid, effective_scope=effective_scope, adapter=adapter, layer_rx2=rx2, layer_cid=cid,
-            dense_rx2=dense_rx2, dense_cid=dense_cid, proj_overrides=proj_overrides, cb_id=cfg.codebook_id,
+            dense_rx2=dense_rx2, dense_cid=dense_cid, proj_overrides=proj_overrides,
+            cb_id=cfg.codebook_id, shapes=shapes,
         )
         return ShardProvenance(
             expected_rx2=rx2, expected_cid=cid, expected_proj_rates=exp_pr, expected_proj_cbs=exp_pc,
+            expected_shapes=shapes or None, exclude_proj=excluded, quant_mode=cfg.mode,
             block_ldl=cfg.block_ldl, used_hessian=layer_used_h, hessian_fingerprint=hfp, seed=cfg.seed,
             damp=cfg.damp, warm_steps=cfg.warm_steps, model_dir_name=model_name, model_fingerprint=model_fp,
             scope=effective_scope, adapter=adapter_name, encoder_tag=enc_tag, shrink_alpha=cfg.shrink_alpha,
@@ -226,6 +232,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
 
         reused = try_resume_or_pool_shard(
             shard_path,
+            pool_tags=compatible_pool_tags(enc_tag),
             prov=prov,
             layer_idx=lid,
             resume=cfg.resume,
@@ -311,6 +318,13 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
                             return
                         try:
                             t0 = time.time()
+                            eff_seed = (
+                                (int(cfg.seed) ^ ((int(lid) + 1) * 0x9E3779B1)) & 0xFFFFFFFF
+                                if cfg.deterministic
+                                else int(cfg.seed)
+                            )
+                            if cfg.deterministic and backend == "cuda" and torch.cuda.is_available():
+                                torch.cuda.manual_seed(eff_seed)
                             tui.layer_start(lid, worker=dev_label, stage_key="encode")
                             prov = layer_prov_map[lid]
                             rx2, cid = prov.expected_rx2, prov.expected_cid
@@ -406,7 +420,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
                                 qres, m_refit = encode_pipeline_target(
                                     enc=enc, tgt=tgt, H=H, h_dict=h_dict, su_f32=su_f32, t_rx2=t_rx2, t_cid=t_cid,
                                     shared_H=shared_H, cfg=cfg, row_swt=row_swt_map.get(tgt.prefix),
-                                    quantize_fn=quantize_weight_utq,
+                                    quantize_fn=quantize_weight_utq, seed=eff_seed,
                                 )
                                 t_viterbi_s += max(0.0, time.monotonic() - t_v0)
                                 if m_refit is not None:
@@ -415,6 +429,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
                                     tgt.prefix, qres, rate_x2=t_rx2, cb_id=t_cid, su_group=tgt.sign_group,
                                     used_hessian=H is not None, hessian_mode=tgt_hmode, tensor_spec_cls=TensorWriteSpec,
                                 )
+                                attach_measurement(acc.target_stats[-1], qres, h_dict.get("hits"))
                                 del tgt, qres
 
                             if exp_pr is not None:
@@ -493,16 +508,18 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
                         finally:
                             work_q.task_done()
 
-            run_gpus = gpus[:1] if cfg.deterministic else gpus
+            run_gpus = gpus
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(run_gpus)) as pool:
                 for fut in [pool.submit(worker, g) for g in run_gpus]:
                     fut.result()
+            results = {lid: results[lid] for lid in sorted(results)}
 
         tui.finish_stage(
             "encode",
             detail=f"{len(results)} enc, {len(skipped_layers)} res, {len(reused_pool_layers)} pool",
         )
 
+        emit_inline_stats(cfg.out_dir, model_name, model_fp, layer_ids, partial=cfg.layers is not None)
         if cfg.finalize or cfg.layers is None or not cfg.resume:
             from ..embed_head import prune_stale_aux_shards
 
@@ -518,8 +535,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
 
             tui.start_stage("embed_head")
             aux_results = quantize_embed_and_lm_head(
-                model_dir=cfg.model_dir,
-                out_dir=cfg.out_dir,
+                model_dir=cfg.model_dir, out_dir=cfg.out_dir,
                 embed_rate=eff_embed_rate,
                 lm_head_rate=eff_lm_head_rate,
                 lm_head_hessian=cfg.lm_head_hessian,
@@ -528,9 +544,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
                 hessian_dir=cfg.hessian_dir,
                 cb_id=cfg.codebook_id,
                 device_id=gpus[0],
-                damp=cfg.damp,
-                block_ldl=cfg.block_ldl,
-                warm_steps=cfg.warm_steps,
+                damp=cfg.damp, block_ldl=cfg.block_ldl, warm_steps=cfg.warm_steps,
                 seed=cfg.seed,
                 resume=cfg.resume,
                 allow_no_hessian=cfg.allow_no_hessian,
@@ -575,6 +589,7 @@ def _quantize_model_builtin_impl(cfg: QuantizeConfig) -> dict[str, Any]:
             extra_config=extra_cfg,
             plan=plan_obj,
             expected_layers=layer_ids,
+            expected_prefixes={i: list(p.expected_proj_rates or {}) for i, p in layer_prov_map.items()},
             layer_results_override=results,
             elapsed_s=elapsed_tot,
             require_license=cfg.require_license,

@@ -94,7 +94,7 @@
 
   <!-- Reader 2 -->
   <rect x="654" y="151" width="302" height="52" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
-  <text x="668" y="173" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">vLLM plugin (dense TP=1, MoE TP&gt;=1)</text>
+  <text x="668" y="173" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">vLLM plugin (aligned dense and MoE TP)</text>
   <text x="668" y="193" class="sans" font-size="12.5" fill="#475569">RTX PRO 6000 (TP=1/2) · sm_80–sm_120</text>
 
   <!-- Reader 3 -->

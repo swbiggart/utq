@@ -82,7 +82,7 @@ class TestUtqConvert(unittest.TestCase):
                 ["convert", str(mdir), "-o", "/", "-b", "4.0"],
                 ["convert", str(mdir), "-o", str(odir), "-b", "4.0", "--progress-jsonl", str(odir / "p.jsonl")],
                 ["convert", str(mdir), "-o", str(odir), "-b", "4.0", "--pv-tune", "--pv-corpus", str(pv_corp),
-                 "--progress-jsonl", str(root / "out-pv" / "p.jsonl")],
+                 "--progress-jsonl", str(root / ".utq-pv-cand.out" / "p.jsonl")],
                 ["convert", str(mdir), "-o", str(odir), "-b", "4.0", "--mix-corpus", str(pv_corp)],
                 ["convert", str(mdir), "-o", str(odir), "-b", "4.0", "--capture-lm-head-fisher",
                  "--no-lm-head-fisher"],
@@ -101,13 +101,10 @@ class TestUtqConvert(unittest.TestCase):
             odir = root / "out_seq_bad"
             cases = (
                 ["--save-hessians-dir", str(root / "save_h")],
-                ["--embed-bpw", "3.5"],
-                ["--lm-head-bpw", "3.5"],
                 ["--shard-pool", str(root / "pool")],
-                ["--capture-lm-head-fisher"],
             )
             for extra in cases:
-                rc, _, err = _run_cli(["convert", str(mdir), "-o", str(odir), "-b", "3.5", "--preset", "quality", *extra])
+                rc, _, err = _run_cli(["convert", str(mdir), "-o", str(odir), "-b", "3.5", "--preset", "quality", "--mode", "sequential", *extra])
                 self.assertEqual(rc, 2, f"expected exit 2 for {extra}")
                 self.assertIn("--mode standard", err, f"expected --mode standard hint for {extra}: {err}")
 
@@ -134,7 +131,7 @@ class TestUtqConvert(unittest.TestCase):
                     mock.patch("utq.cli.cmd_convert.verify_utq_dir", return_value={"ok": True}),
                 ):
                     rc, out, err = _run_cli([
-                        "convert", str(mdir), "-o", str(odir), "-b", "3.5", "--preset", "quality",
+                        "convert", str(mdir), "-o", str(odir), "-b", "3.5", "--preset", "quality", "--mode", "sequential",
                         dev_flag, dev_val, "--json",
                     ])
                 self.assertEqual(rc, 0, err)
@@ -184,6 +181,7 @@ class TestUtqConvert(unittest.TestCase):
             with (
                 mock.patch("utq.cli.cmd_convert.importlib.util.find_spec", return_value=object()),
                 mock.patch("utq.cli.cmd_convert.plan_allocation", return_value=fake_plan),
+                mock.patch("utq.cli.convert_preflight.shutil.disk_usage", return_value=mock.Mock(free=32 << 30)),
                 mock.patch.dict(sys.modules, {"utq.pipeline": fake_pipe}),
                 mock.patch("utq.cli.cmd_convert.finalize_utq_dir", return_value={"total_bytes": 4096}),
                 mock.patch("utq.cli.cmd_convert.verify_utq_dir", return_value={"ok": True}),
@@ -297,7 +295,7 @@ class TestUtqConvert(unittest.TestCase):
                 mock.patch("utq.cli.cmd_convert.verify_utq_dir", return_value={"ok": True}),
             ):
                 rc, out, err = _run_cli([
-                    "convert", str(mdir), "-o", str(odir), "-b", "3.5", "--preset", "quality",
+                    "convert", str(mdir), "-o", str(odir), "-b", "3.5", "--preset", "quality", "--mode", "sequential",
                     "--device", "cuda:0", "--json",
                 ])
             self.assertEqual(rc, 0, err)
@@ -332,7 +330,7 @@ class TestUtqConvert(unittest.TestCase):
 
         # 8192x8192 BF16 projection = 128 MiB; target_gib=0.0625 (64 MiB) fits only if not excluded.
         hdrs = {
-            "model.layers.0.self_attn.q_proj.weight": ("BF16", [128, 128], 128 * 128 * 2),
+            "model.layers.0.self_attn.o_proj.weight": ("BF16", [128, 128], 128 * 128 * 2),
             "model.layers.0.linear_attn.out_proj.weight": ("BF16", [8192, 8192], 8192 * 8192 * 2),
         }
         p_incl = plan_allocation_from_headers(hdrs, "toy", target_gib=0.0625, min_bpw=2.0, max_bpw=6.0)
@@ -349,8 +347,8 @@ class TestUtqConvert(unittest.TestCase):
             write_aligned_safetensors_streaming(
                 mdir / "model.safetensors",
                 [
-                    TensorWriteSpec("model.layers.0.self_attn.q_proj.weight", "BF16", [128, 128], b"\x00" * 32768),
-                    TensorWriteSpec("model.layers.1.self_attn.q_proj.weight", "BF16", [128, 128], b"\x00" * 32768),
+                    TensorWriteSpec("model.layers.0.self_attn.o_proj.weight", "BF16", [128, 128], b"\x00" * 32768),
+                    TensorWriteSpec("model.layers.1.self_attn.o_proj.weight", "BF16", [128, 128], b"\x00" * 32768),
                 ],
             )
             odir = root / "out_plan_real"
@@ -437,11 +435,15 @@ class TestUtqConvert(unittest.TestCase):
             root = pathlib.Path(td)
             mdir = self._make_model_dir(root)
             odir = root / "out_twostep_det"
+            from utq.allocate import plan_allocation
+            from utq.pack import TensorWriteSpec, write_aligned_safetensors_streaming
+
+            write_aligned_safetensors_streaming(mdir / "model.safetensors", [
+                TensorWriteSpec(f"model.layers.{i}.self_attn.o_proj.weight", "BF16", [128, 128], bytes(32768))
+                for i in range(2)
+            ])
             plan_p = root / "plan_all.json"
-            plan_p.write_text(json.dumps({
-                "schema_version": "utq.plan.v1", "model_dir_name": mdir.name, "scope": "all",
-                "layers": {"0": {"bpw_x2": 6, "cb_id": 0}, "1": {"bpw_x2": 8, "cb_id": 1}},
-            }), encoding="utf-8")
+            plan_p.write_text(json.dumps(plan_allocation(mdir, target_bpw=4, scope="all")), encoding="utf-8")
             rc_bad, _, _ = _run_cli([
                 "convert", str(mdir), "-o", str(odir), "--plan", str(plan_p), "--scope", "dense", "--dry-run",
             ])

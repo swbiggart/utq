@@ -13,6 +13,13 @@ from .._core.overlay import OVERLAY_BUNDLED_SUBDIR
 from .._core.paths import assert_contained_file
 
 
+def is_vllm_visual(name: str) -> bool:
+    """Include vLLM vision adapters and bare module roots in the core visual classification."""
+    return is_visual_key(name + ".") or name.removeprefix("model.").partition(".")[0] in (
+        "vision_encoder", "vision_adapter", "vision_projection", "perception_emb_norm",
+    )
+
+
 def _vllm_config_has_ple_layers(hf_config: Any, cfg_dir: pathlib.Path | None) -> bool:
     """Return True when `config.json` or a vLLM `hf_config` declares PLE N-gram layers."""
     if cfg_dir is not None:
@@ -67,10 +74,14 @@ def _record_utq_layer_loaded_impl(qcfg: Any, sub_specs: list[tuple[str, dict[str
     if newly_loaded:
         state.loaded_utq_layers += 1
     if state.loaded_utq_layers >= state.expected_utq_layers and not state.completeness_verified:
+        has_visual_modules = any(
+            is_vllm_visual(p)
+            for p in (state.unquantized_linear_prefixes | state.loaded_utq_prefixes | state.claimed_utq_prefixes)
+        )
         expected_utq = {
             pfx
             for pfx, info in qcfg.tensors.items()
-            if str(info.get("kind")) in ("dense", "moe") and not is_visual_key(pfx)
+            if str(info.get("kind")) in ("dense", "moe") and (has_visual_modules or not is_vllm_visual(pfx))
         } | state.native_embeddings
         missing_utq = sorted(expected_utq - state.loaded_utq_prefixes)
         if missing_utq:
@@ -194,6 +205,9 @@ def _get_tp_rank_and_size(layer: Any = None) -> tuple[int, int]:
             r_l = getattr(layer, "tp_rank", None)
             if isinstance(r_l, int) and r_l >= 0:
                 rank = r_l
+    if world == 1 and rank is None:
+        # A layer with TP disabled can live on a nonzero global rank.
+        rank = 0
     if world is None or rank is None:
         try:
             from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -227,7 +241,7 @@ def _get_tp_rank_and_size(layer: Any = None) -> tuple[int, int]:
 
 def _has_non_moe_utq_tensors(tensors: dict[str, dict[str, Any]]) -> bool:
     return any(
-        isinstance(info, dict) and str(info.get("kind")) in ("dense", "embedding") and not is_visual_key(pfx)
+        isinstance(info, dict) and str(info.get("kind")) in ("dense", "embedding") and not is_vllm_visual(pfx)
         for pfx, info in tensors.items()
     )
 
@@ -434,7 +448,9 @@ class _UTQLoadState:
     seen_passthrough_keys: set[str] = field(default_factory=set)
     materialized_embeddings: set[str] = field(default_factory=set)
     native_embeddings: set[str] = field(default_factory=set)
-    loaded_handles_by_key: dict[tuple[int, str, str], tuple[int, int, int, int, int]] = field(default_factory=dict)
+    loaded_handles_by_key: dict[
+        tuple[int, str, str, int, int, int, int, int, int], tuple[int, int, int, int, int]
+    ] = field(default_factory=dict)
     loaded_moe_layers_by_key: dict[tuple[int, str, int, int, int], tuple[int, int, int]] = field(default_factory=dict)
     base_streamed_in_loader: bool = False
     active_overlay_stream_depth: int = 0

@@ -34,7 +34,27 @@
       "metal_8e70bdced0e9",
       "metal_e4d86893c880",
       "metal_d53208c42628",
-      "metal_d471c8442241"
+      "metal_d471c8442241",
+      "520f0f836785",
+      "metal_ed8e13288bd9",
+      "a0aa7f9dfa69",
+      "metal_6b79057c1f5a",
+      "237a5d4de1e0",
+      "metal_ce31ca634f6a"
+    ],
+    [
+      "06690f57d415",
+      "3b6aa7e69e72",
+      "ed55de902003",
+      "7ee658cfb9d0",
+      "185d710a87e2"
+    ],
+    [
+      "metal_9c4152df5267",
+      "metal_70f617b78418",
+      "metal_8aac8fe2d36d",
+      "metal_e7fff7fd1eb8",
+      "metal_5f0a3ee9b97a"
     ]
   ],
   "ranks": {
@@ -71,6 +91,22 @@
     "e638ad2e2aa5": 14,
     "metal_d53208c42628": 14,
     "5c606fa222bd": 15,
-    "metal_d471c8442241": 15
+    "metal_d471c8442241": 15,
+    "520f0f836785": 16,
+    "metal_ed8e13288bd9": 16,
+    "a0aa7f9dfa69": 17,
+    "metal_6b79057c1f5a": 17,
+    "237a5d4de1e0": 18,
+    "metal_ce31ca634f6a": 18,
+    "06690f57d415": 0,
+    "3b6aa7e69e72": 1,
+    "metal_9c4152df5267": 0,
+    "metal_70f617b78418": 1,
+    "ed55de902003": 2,
+    "metal_8aac8fe2d36d": 2,
+    "7ee658cfb9d0": 3,
+    "metal_e7fff7fd1eb8": 3,
+    "185d710a87e2": 4,
+    "metal_5f0a3ee9b97a": 4
   }
 }

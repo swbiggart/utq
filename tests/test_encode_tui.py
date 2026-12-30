@@ -406,7 +406,7 @@ class TestEncodeProgressTUI(unittest.TestCase):
         cur_width = [96]
         with temporary_env(_clean_tty_env()), mock.patch(
             "utq._core.encode_tui.terminal_width",
-            side_effect=lambda fallback=96: cur_width[0],
+            side_effect=lambda fallback=96, *, stream=None: cur_width[0],
         ):
             tui = EncodeProgressTUI(
                 title="ResizeTestModel-422B",

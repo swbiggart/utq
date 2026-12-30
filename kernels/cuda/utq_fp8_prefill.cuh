@@ -175,14 +175,8 @@ void utq_prefill_fp8_bm64_kernel(
     __shared__ float s_xsc[64];
 
     if constexpr (RATE_X2 == 0u) {
-        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
-            : ((EFF_MASK == 2u) ? 512u
-            : ((EFF_MASK == 4u) ? 1024u
-            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
-        const uint8_t* lut_src = (EFF_MASK == 1u) ? g_lut_e4m3
-            : ((EFF_MASK == 2u) ? g_lut_e4m3_1
-            : ((EFF_MASK == 4u) ? g_lut_e4m3_2
-            : ((active_cb == 0u) ? g_lut_e4m3 : ((active_cb == 1u) ? g_lut_e4m3_1 : g_lut_e4m3_2))));
+        const uint32_t lut_sz = utq::utq_select_lut<EFF_MASK>(active_cb, 128u, 512u, 1024u);
+        const uint8_t* lut_src = utq::utq_select_lut<EFF_MASK>(active_cb, g_lut_e4m3, g_lut_e4m3_1, g_lut_e4m3_2);
         for (uint32_t i = static_cast<uint32_t>(tid); i < lut_sz; i += 128u) {
             s_lut[i] = static_cast<uint32_t>(lut_src[i]);
         }
@@ -193,10 +187,7 @@ void utq_prefill_fp8_bm64_kernel(
     }
     if (tid < 64) s_xsc[tid] = (tid < mlen) ? x_scale[m0 + tid] : 0.0f;
 
-    const uint32_t shift = (EFF_MASK == 1u) ? 25u
-        : ((EFF_MASK == 2u) ? 23u
-        : ((EFF_MASK == 4u) ? 22u
-        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
+    const uint32_t shift = utq::utq_select_lut<EFF_MASK>(active_cb, 25u, 23u, 22u);
 
     const size_t n_grp     = static_cast<size_t>(K >> 6);
     const size_t stride_rt = n_grp * (32ull * static_cast<size_t>(RATE_X2 ? RATE_X2 : active_r));

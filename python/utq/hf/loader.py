@@ -8,7 +8,7 @@ import pathlib
 import warnings
 from typing import Any
 
-from .._core.cuda_binders import bind_tied_lm_head, require_cuda_compute_capability, swap_hf_moe_modules
+from .._core.cuda_binders import swap_hf_moe_modules
 from .._core.cuda_ops import UtqCudaRuntime
 from .._core.env import env_bool
 from .._core.model_specs import (
@@ -27,7 +27,10 @@ from ..pack import (
     is_ple_ngram_tensor_key,
     verify_utq_dir,
 )
+from ._multi_gpu import Placement, bind_head, is_optional_mtp_key, open_runtime, select_devices
 from .aux_quant import _dequantize_int8_gs64_tensor, _dequantize_nf4_gs64_tensor
+from .conversions import CheckpointConversions
+from .model_paths import _check_attention_projection, _has_visual_submodule, _mapped_name
 from .skeleton import (
     _SHARDED_WEIGHT_RX,
     _build_empty_skeleton,
@@ -86,13 +89,19 @@ def _load_passthrough_weights(
     int8_gs64_keys: set[str] | frozenset[str] = frozenset(),
     nf4_mtp_gs64_keys: set[str] | frozenset[str] = frozenset(),
     has_nf4_ple: bool = False,
+    placement: Placement | None = None,
+    hf_cfg: Any = None,
 ) -> None:
     import torch
     from safetensors import safe_open
 
+    if hf_cfg is None:
+        hf_cfg = getattr(model, "config", None)
     no_placement_suffixes = tuple(getattr(model, "_no_placement_params", ()) or ())
 
     def _target_dev(mapped_name: str) -> Any:
+        if placement is not None:
+            return placement.device_for(mapped_name)
         if dev.type == "cuda" and any(mapped_name.endswith(suf) for suf in no_placement_suffixes):
             return torch.device("cpu")
         return dev
@@ -103,6 +112,8 @@ def _load_passthrough_weights(
     consumed_scales: set[str] = set()
     by_pt_shard: dict[pathlib.Path, list[str]] = {}
     for k, ps_path in passthrough_key_to_shard.items():
+        if is_optional_mtp_key(k, hf_cfg) and _get_submodule(model, map_name(k)) is None:
+            continue
         by_pt_shard.setdefault(ps_path, []).append(k)
 
     def _load_scale(weight_key: str, cur_file: Any, cur_path: pathlib.Path, *, canonical_only: bool = False) -> Any | None:
@@ -135,6 +146,24 @@ def _load_passthrough_weights(
             return cur_file.get_tensor(sc_key)
         with safe_open(str(sc_path), framework="pt", device="cpu") as sf:
             return sf.get_tensor(sc_key)
+
+    conversions: CheckpointConversions | None = None
+
+    def _assign(key: str, mapped: str, tensor: Any, dtype: Any) -> bool:
+        nonlocal conversions
+        if _set_param_or_buffer(model, mapped, tensor.to(device=_target_dev(mapped), dtype=dtype)):
+            return True
+        if is_text_only_model and is_visual_key(key):
+            return True
+        if conversions is None:
+            conversions = CheckpointConversions(model)
+        renamed, pattern = conversions.rename(mapped)
+        if pattern is not None:
+            conversions.collect(renamed, mapped, pattern, tensor.to(dtype=dtype))
+            return True
+        return renamed != mapped and _set_param_or_buffer(
+            model, renamed, tensor.to(device=_target_dev(renamed), dtype=dtype)
+        )
 
     scale_only_keys: list[tuple[str, pathlib.Path]] = []
     for ps_path, keys in by_pt_shard.items():
@@ -177,9 +206,7 @@ def _load_passthrough_weights(
                     target_dt = out_dtype
                 else:
                     target_dt = out_dtype if tensor.is_floating_point() and tensor.dtype != torch.float32 else tensor.dtype
-                if not _set_param_or_buffer(model, mapped, tensor.to(device=_target_dev(mapped), dtype=target_dt)):
-                    if (is_text_only_model and is_visual_key(k)) or k.startswith("mtp."):
-                        continue
+                if not _assign(k, mapped, tensor, target_dt):
                     raise KeyError(
                         f"Unresolved passthrough tensor {k!r} (mapped to {mapped!r}) not found in model skeleton"
                     )
@@ -197,7 +224,7 @@ def _load_passthrough_weights(
         parent = _get_submodule(model, ".".join(parts[:-1])) if len(parts) > 1 else model
         old_param = getattr(parent, "_parameters", {}).get(parts[-1]) if parent is not None else None
         if old_param is None:
-            if (is_text_only_model and is_visual_key(stem)) or stem.startswith("mtp."):
+            if (is_text_only_model and is_visual_key(stem)) or is_optional_mtp_key(stem, hf_cfg):
                 continue
             raise KeyError(
                 f"Unresolved sharded passthrough tensor {stem!r} (mapped to {mapped_full!r}) not found in model skeleton"
@@ -266,10 +293,14 @@ def _load_passthrough_weights(
         with safe_open(str(ps_path), framework="pt", device="cpu") as f:
             tensor = f.get_tensor(k)
         target_dt = out_dtype if tensor.is_floating_point() and tensor.dtype != torch.float32 else tensor.dtype
-        if not _set_param_or_buffer(model, mapped, tensor.to(device=_target_dev(mapped), dtype=target_dt)):
-            if (is_text_only_model and is_visual_key(k)) or k.startswith("mtp.") or has_overlay:
-                continue
+        if not _assign(k, mapped, tensor, target_dt) and not has_overlay:
             raise KeyError(f"Unresolved passthrough tensor {k!r} (mapped to {mapped!r}) not found in model skeleton")
+
+    if conversions is not None:
+        for key, tensor in conversions.converted():
+            dtype = out_dtype if tensor.is_floating_point() and tensor.dtype != torch.float32 else tensor.dtype
+            if not _set_param_or_buffer(model, key, tensor.to(device=_target_dev(key), dtype=dtype)):
+                raise KeyError(f"Converted passthrough tensor {key!r} not found in model skeleton")
 
 
 def load(
@@ -282,6 +313,7 @@ def load(
     cache_dir: str | pathlib.Path | None = None,
     token: str | bool | None = None,
     device: str | Any = "cuda",
+    gpus: tuple[int, ...] | list[int] | None = None,
     dtype: Any = None,
     materialize: bool = False,
     materialize_embedding: bool = False,
@@ -304,7 +336,9 @@ def load(
             'Install with: pip install "utq[hf]"'
         ) from exc
 
-    from .embedding import UTQEmbedding
+    dev, devices = select_devices(device, gpus, materialize)
+
+    from .embedding import UTQEmbedding, attach_embedding_post_transform
     from .linear import UTQLinear
     from .moe import UTQMoE
 
@@ -331,7 +365,6 @@ def load(
     elif pkg_mode != "complete":
         raise ValueError(f"{mdir} has unsupported packaging_mode={pkg_mode!r}; expected 'complete' or 'overlay'.")
 
-    dev = torch.device(device)
     tensors_cfg: dict[str, dict[str, Any]] = utq_cfg["tensors"]
     moe_groups, non_moe_entries = _group_moe_triplets(tensors_cfg)
     has_moe = bool(moe_groups)
@@ -383,10 +416,9 @@ def load(
         prefer_causal_lm=prefer_causal_lm,
         trust_remote_code=trust_remote_code,
         local_files_only=eff_local_only,
+        text_only=text_only,
     )
-    is_text_only_model = prefer_causal_lm or (
-        not has_visual_weights and _get_submodule(model, "visual") is None and _get_submodule(model, "model.visual") is None
-    )
+    is_text_only_model = not _has_visual_submodule(model) and (prefer_causal_lm or not has_visual_weights)
     strip_lm_prefix = (
         (
             any(k.startswith("model.language_model.") for k in tensors_cfg)
@@ -398,24 +430,12 @@ def load(
     )
 
     def _map_name(name: str) -> str:
-        if strip_lm_prefix and name.startswith("model.language_model."):
-            return "model." + name[len("model.language_model.") :]
-        return name
+        return _mapped_name(model, name, strip_lm_prefix)
 
-    cuda_rt: UtqCudaRuntime | None = None
-    if dev.type == "cuda" and not materialize:
-        dev_id = dev.index if dev.index is not None else torch.cuda.current_device()
-        require_cuda_compute_capability(torch, int(dev_id), context="utq.hf.load")
-        try:
-            cuda_rt = UtqCudaRuntime(device_id=dev_id, so_path=runtime_lib, auto_build=auto_build_cuda)
-        except Exception as exc:
-            if has_moe:
-                raise RuntimeError(
-                    f"UTQMoE requires native CUDA runtime (`libutq_cuda_runtime.so`), which failed to load: {exc}"
-                ) from exc
-            warnings.warn(f"Falling back to materialized PyTorch UTQ path (CUDA runtime unavailable: {exc})", stacklevel=2)
-            cuda_rt = None
-            materialize = True
+    placement, cuda_rt, materialize = open_runtime(
+        model, tensors_cfg, dev, devices, materialize=materialize, has_moe=has_moe,
+        runtime_lib=runtime_lib, auto_build_cuda=auto_build_cuda, runtime_cls=UtqCudaRuntime,
+    )
 
     passthrough_shard_paths: list[pathlib.Path] = []
     if overlay_base_dir is not None:
@@ -447,30 +467,33 @@ def load(
                 else:
                     passthrough_key_to_shard[k] = ps_path
 
-    # 1a. Swap quantized dense & embedding modules
     tied_embed_entry: tuple[str, dict[str, Any]] | None = None
     for pfx, tinfo in non_moe_entries:
-        mod_path = _map_name(pfx)
-        target_mod = _get_submodule(model, mod_path)
-        if target_mod is None:
+        resolved = _resolve_skeleton_submodule(model, pfx, strip_lm_prefix, is_moe=False)
+        if resolved is None:
             if is_text_only_model and is_visual_key(pfx):
                 continue
-            raise KeyError(f"UTQ tensor {pfx!r} (mapped to {mod_path!r}) not found in model skeleton")
+            raise KeyError(f"UTQ tensor {pfx!r} (mapped to {_map_name(pfx)!r}) not found in model skeleton")
+        mod_path, target_mod = resolved
+        _check_attention_projection(model, mod_path, target_mod)
         shard_p = require_safe_rel_path(mdir, str(tinfo["shard"]), "utq.hf.load shard")
         kind, cid, rx2 = str(tinfo["kind"]), int(tinfo["codebook_id"]), int(tinfo["bpw_x2"])
         orig_sh, su_alias = tinfo.get("orig_shape"), tinfo.get("signs_alias")
 
+        target = placement.device_for(mod_path) if placement else dev
+        runtime = placement.runtimes[target.index] if placement else cuda_rt
         if kind == "embedding":
             pad_idx = getattr(target_mod, "padding_idx", None)
-            if cuda_rt is not None and not (materialize or eff_mat_emb) and cuda_rt.has_embed_lookup_api:
+            if runtime is not None and not (materialize or eff_mat_emb) and runtime.has_embed_lookup_api:
                 emb_mod = UTQEmbedding.from_cuda_shard(
-                    cuda_rt, shard_p, pfx, rate_x2=rx2, cb_id=cid, orig_shape=orig_sh,
+                    runtime, shard_p, pfx, rate_x2=rx2, cb_id=cid, orig_shape=orig_sh,
                     padding_idx=pad_idx, dtype=out_dtype, capture_safe=capture_safe_embeddings,
                 )
             else:
                 emb_mod = UTQEmbedding.from_shard(
                     shard_p, pfx, cb_id=cid, orig_shape=orig_sh, su_alias=su_alias, padding_idx=pad_idx,
-                    device=dev, dtype=out_dtype, materialize=materialize or eff_mat_emb, capture_safe=capture_safe_embeddings,
+                    device=target, dtype=out_dtype, materialize=materialize or eff_mat_emb,
+                    capture_safe=capture_safe_embeddings,
                 )
             if hasattr(target_mod, "num_embeddings") and hasattr(target_mod, "embedding_dim") and (
                 int(target_mod.num_embeddings) != emb_mod.num_embeddings or int(target_mod.embedding_dim) != emb_mod.embedding_dim
@@ -479,22 +502,25 @@ def load(
                     f"UTQ embedding {pfx!r} shape {(emb_mod.num_embeddings, emb_mod.embedding_dim)} != "
                     f"model {(int(target_mod.num_embeddings), int(target_mod.embedding_dim))}"
                 )
+            attach_embedding_post_transform(emb_mod, target_mod)
             _set_submodule(model, mod_path, emb_mod)
-            if tinfo.get("tied_weights") is True:
+            if tinfo.get("tied_weights") is True or (placement and placement.tied and mod_path == placement.embed):
                 tied_embed_entry = (pfx, tinfo)
         elif kind == "dense":
+            if isinstance(target_mod, torch.nn.Embedding):
+                raise ValueError(f"UTQ dense tensor {pfx!r} cannot replace an nn.Embedding module")
             bias_t = dense_biases.pop(f"{pfx}.bias", None)
             if bias_t is not None:
-                bias_t = bias_t.to(device=dev, dtype=out_dtype)
-            if cuda_rt is not None:
+                bias_t = bias_t.to(device=target, dtype=out_dtype)
+            if runtime is not None:
                 lin_mod = UTQLinear.from_cuda_shard(
-                    cuda_rt, shard_p, pfx, rate_x2=rx2, cb_id=cid, orig_shape=orig_sh,
+                    runtime, shard_p, pfx, rate_x2=rx2, cb_id=cid, orig_shape=orig_sh,
                     bias=bias_t, prefill_threshold=prefill_threshold,
                 )
             else:
                 lin_mod = UTQLinear.from_shard(
                     shard_p, pfx, cb_id=cid, orig_shape=orig_sh, su_alias=su_alias,
-                    bias=bias_t, device=dev, dtype=out_dtype,
+                    bias=bias_t, device=target, dtype=out_dtype,
                 )
             if hasattr(target_mod, "in_features") and hasattr(target_mod, "out_features") and (
                 int(target_mod.in_features) != lin_mod.in_features or int(target_mod.out_features) != lin_mod.out_features
@@ -507,12 +533,12 @@ def load(
         else:
             raise ValueError(f"UTQ tensor {pfx!r} has unsupported kind={kind!r} (expected 'dense', 'moe', or 'embedding').")
 
-    # 1b. Swap quantized MoE experts modules via shared core
     if moe_groups:
         assert cuda_rt is not None
         moe_layer_indices = _parse_unique_moe_layer_indices(moe_groups)
         moe_act = detect_moe_activation(hf_cfg, cfg_dir, utq_cfg)
-        swap_hf_moe_modules(
+        swap = placement.swap_moe if placement else swap_hf_moe_modules
+        swap(
             model, mdir, cuda_rt, moe_groups, moe_layer_indices,
             map_name=_map_name, get_submodule=_get_submodule, set_submodule=_set_submodule,
             moe_cls=UTQMoE, resolve_activation_fn=lambda _p, _g: moe_act,
@@ -520,13 +546,12 @@ def load(
             patch_modulelist_fn=_patch_modulelist_moe_parent, hf_cfg=hf_cfg, prefill_threshold=prefill_threshold,
         )
 
-    if tied_embed_entry is not None and "lm_head" not in tensors_cfg and "lm_head.weight" not in passthrough_key_to_shard:
-        bind_tied_lm_head(
-            model, mdir, tied_embed_entry, cuda_rt=cuda_rt, map_name=_map_name,
-            get_submodule=_get_submodule, set_submodule=_set_submodule,
-            linear_cls=UTQLinear, embed_cls=UTQEmbedding, prefill_threshold=prefill_threshold,
-            device=dev, out_dtype=out_dtype,
-        )
+    bind_head(
+        placement, model, mdir, tied_embed_entry, tensors_cfg, passthrough_key_to_shard,
+        cuda_rt=cuda_rt, map_name=_map_name, get_submodule=_get_submodule, set_submodule=_set_submodule,
+        linear_cls=UTQLinear, embed_cls=UTQEmbedding, prefill_threshold=prefill_threshold,
+        device=dev, out_dtype=out_dtype,
+    )
 
     req_feats = set(utq_cfg.get("required_features") or ())
     int8_keys = frozenset(str(k) for k in (utq_cfg.get("int8_gs64_tensors") or ())) if UTQ_FEATURE_INT8_GS64 in req_feats else frozenset()
@@ -536,10 +561,12 @@ def load(
         dev=dev, out_dtype=out_dtype, map_name=_map_name,
         is_text_only_model=is_text_only_model, has_overlay=(overlay_base_dir is not None),
         int8_gs64_keys=int8_keys, nf4_mtp_gs64_keys=nf4_mtp_keys,
-        has_nf4_ple=(UTQ_FEATURE_NF4_PLE_GS64 in req_feats),
+        has_nf4_ple=(UTQ_FEATURE_NF4_PLE_GS64 in req_feats), placement=placement, hf_cfg=hf_cfg,
     )
 
     _materialize_meta_buffers(model, dev)
+    if placement:
+        placement.finish(model)
     remaining_meta = [n for n, p in model.named_parameters() if p.device.type == "meta"] + [
         n for n, b in model.named_buffers() if b.device.type == "meta"
     ]

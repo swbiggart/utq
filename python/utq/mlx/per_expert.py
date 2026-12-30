@@ -255,11 +255,9 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
 
             eff_layout = _get_default_mlx_layout() if layout is None else layout
             shared_gu_su = up_spec["s_u"] is gate_spec["s_u"]
-            from .dual_rate import _SUPPORTED_GEOMS
             from .multi_rate import build_per_expert_storage, multi_rate_enabled
 
-            geom_ok = (num_e, gn["orig_k"], gn["orig_n"]) in _SUPPORTED_GEOMS
-            want_dual_storage = _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True) and geom_ok
+            want_dual_storage = _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True)
             has_any_bias = (gate_bias is not None) or (up_bias is not None) or (down_bias is not None)
             dual_banks, multi_banks, bucket_items = build_per_expert_storage(
                 mx, gn, un, dn,
@@ -306,10 +304,9 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
             self._bucket_experts = bucket_experts
 
             self._dual_rate = None
-            geom_ok = (num_e, self.input_dims, self.hidden_dims) in _SUPPORTED_GEOMS
             self._try_dual_rate = (
                 _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True)
-                and geom_ok and (getattr(self, "_dual_banks", None) is not None or len(buckets) == 2)
+                and (getattr(self, "_dual_banks", None) is not None or len(buckets) == 2)
                 and not self.strict_bounds and eff_layout == "lane_major"
             )
             self._multi_rate = None
@@ -397,12 +394,13 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
             exact_rows: bool = False,
         ) -> Any:
             eff_exact = bool(exact_rows or getattr(self, "_exact_rows", False))
-            if self._try_dual_rate and x.dtype == mx.bfloat16 and indices.dtype in (mx.uint32, mx.int32):
+            if (self._try_dual_rate and x.dtype == mx.bfloat16 and indices.dtype in (mx.uint32, mx.int32)
+                    and x.ndim == indices.ndim == 3 and x.shape[:-1] == indices.shape[:-1]):
                 if self._dual_rate is None:
                     from .dual_rate import DualRate
 
                     try:
-                        plan = DualRate(self)
+                        plan = DualRate(self, top_k=int(indices.shape[-1]))
                         plan.verify_once(self)
                         self._dual_rate = plan
                     except (ValueError, RuntimeError):

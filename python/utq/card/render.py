@@ -13,15 +13,20 @@ from typing import Any
 
 from .._core.compat import is_valid_hex64
 from .._core.shard_prov import write_text_atomic
+from ..vision.detect import tensor_count, vision_label
 from .capabilities import (
     MIN_TRANSFORMERS_QUANTIZER_VERSION,
     RUNTIME_CAPABILITIES,
     VERIFIED_VLLM_VERSION,
 )
+from .measurements import _render_eval_results_lines, tier_lines
 from .summary import (
     DEFAULT_OTHER_LICENSE_NAME,
     DEFAULT_SPEC_REPO_URL,
     DEFAULT_X_HANDLE,
+    _card_encoder_metadata,
+    _card_list,
+    _card_text,
     _fmt_bpw,
     _fmt_bytes,
     _fmt_gib,
@@ -88,7 +93,7 @@ def _read_bounded_family_table(path: str | pathlib.Path) -> str:
 
 def _yaml_quote(value: str) -> str:
     """Emit a safe single-line YAML scalar (stdlib-only)."""
-    clean = value.replace("\r", " ").replace("\n", " ").strip()
+    clean = _card_text(value)
     if (
         clean
         and all(ch.isalnum() or ch in "._/-" for ch in clean)
@@ -98,83 +103,6 @@ def _yaml_quote(value: str) -> str:
         return clean
     escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
-
-
-def _render_eval_results_lines(
-    eval_report: dict[str, Any],
-    *,
-    expected_utq_config_sha256: str | None = None,
-) -> list[str]:
-    """Validate and render a `utq.eval_report.v1` JSON report as a Markdown results table."""
-    schema = eval_report.get("schema_version") or eval_report.get("schema")
-    if schema != "utq.eval_report.v1":
-        raise ValueError(f"Expected eval report schema 'utq.eval_report.v1', got {schema!r}")
-
-    if expected_utq_config_sha256:
-        meta = eval_report.get("metadata")
-        report_sha = str(meta.get("utq_config_sha256") or "").strip().lower() if isinstance(meta, dict) else ""
-        if not report_sha:
-            raise ValueError(
-                "Eval report is missing metadata.utq_config_sha256 and cannot be verified against this checkpoint."
-            )
-        if report_sha != expected_utq_config_sha256.strip().lower():
-            raise ValueError(
-                f"Eval report metadata.utq_config_sha256={report_sha!r} does not match checkpoint "
-                f"utq_config.json SHA-256={expected_utq_config_sha256!r}."
-            )
-
-    tracks: dict[str, dict[str, Any]] = {}
-    if isinstance(eval_report.get("tracks"), dict) and eval_report["tracks"]:
-        tracks = {str(k): v for k, v in eval_report["tracks"].items() if isinstance(v, dict)}
-    elif isinstance(eval_report.get("summary"), dict):
-        tname = str(eval_report.get("track") or "default")
-        tracks = {tname: eval_report}
-    if not tracks:
-        raise ValueError("Eval report JSON contains no tracks or summary metrics.")
-
-    arm = str(eval_report.get("arm_name") or "utq")
-    engine_kind = str(eval_report.get("engine_kind") or "utq")
-    kl_prec = str(eval_report.get("kl_precision") or "fp64_unclamped")
-    lines: list[str] = [
-        "",
-        "## Evaluation results",
-        "",
-        (
-            f"- **Schema:** `utq.eval_report.v1` · **Label:** `{arm}` · "
-            f"**Engine:** `{engine_kind}` · **Precision:** `{kl_prec}`"
-        ),
-        "",
-        (
-            "| Track | Docs | Scored Tokens | Mean Forward KL (95% CI) | "
-            "Median Doc KL | Top-1 | Conf-Flip | ΔPPL | Neg KL |"
-        ),
-        "|---|---:|---:|---|---:|---:|---:|---:|---:|",
-    ]
-    for tname, tdata in tracks.items():
-        s = tdata.get("summary") or {}
-        ci = s.get("kl_ci95")
-        ci_str = f"[{float(ci[0]):.5f}, {float(ci[1]):.5f}]" if isinstance(ci, list) and len(ci) == 2 else "n/a"
-        mean_kl = f"{float(s['mean_kl']):.5f} {ci_str}" if s.get("mean_kl") is not None else "n/a"
-        med_kl = f"{float(s['median_doc_kl']):.5f}" if s.get("median_doc_kl") is not None else "n/a"
-        top1 = f"{float(s['top1_pct']):.2f}%" if s.get("top1_pct") is not None else "n/a"
-        cflip = f"{float(s['confident_flip_pct']):.3f}%" if s.get("confident_flip_pct") is not None else "n/a"
-        dppl = f"{float(s['delta_ppl']):+.4f}" if s.get("delta_ppl") is not None else "n/a"
-        neg_kl = str(s.get("neg_kl_token_count", "n/a"))
-        n_docs = int(s.get("n_docs", 0))
-        n_tok = int(s.get("scored_tokens", 0))
-        lines.append(
-            f"| `{tname}` | {n_docs} | {n_tok:,} | {mean_kl} | {med_kl} | {top1} | {cflip} | {dppl} | {neg_kl} |"
-        )
-    fp = eval_report.get("footprint") or {}
-    if fp.get("device_vram_post_load_gib") is not None or fp.get("peak_vram_gib") is not None:
-        vparts: list[str] = []
-        if fp.get("device_vram_post_load_gib") is not None:
-            vparts.append(f"post-load VRAM `{float(fp['device_vram_post_load_gib']):.3f} GiB`")
-        if fp.get("peak_vram_gib") is not None:
-            vparts.append(f"eval peak VRAM `{float(fp['peak_vram_gib']):.3f} GiB`")
-        lines.append("")
-        lines.append(f"- **Measured evaluation memory:** {', '.join(vparts)}")
-    return lines
 
 
 def render_model_card(
@@ -192,9 +120,19 @@ def render_model_card(
     family_table_markdown: str | None = None,
     eval_report: dict[str, Any] | None = None,
     measured_vram_gib: float | None = None,
+    gpu: str | None = None,
+    tok_s: float | None = None,
+    kv_context: int | None = None,
 ) -> str:
     """Render a factual, engine-neutral Hugging Face `README.md` from a verified UTQ summary."""
-    clean_repo = repo_id.strip()
+    summary = dict(summary)
+    vision = summary.get("vision_quantization")
+    visual = bool(vision and vision.get("vision_quantized"))
+    for key in ("architectures", "required_features", "copied_notices"):
+        summary[key] = _card_list(summary.get(key))
+    for key in ("model_type", "base_revision", "base_manifest_sha256", "primary_license_file", "detected_license"):
+        summary[key] = _card_text(summary.get(key))
+    clean_repo = _card_text(repo_id)
     if not clean_repo:
         raise ValueError("repo_id must be a non-empty Hugging Face repository identifier (e.g. 'org/Model-UTQ')")
 
@@ -264,8 +202,8 @@ def render_model_card(
         if resolved_lic_link:
             lines.append(f"license_link: {_yaml_quote(resolved_lic_link)}")
 
-    lines.append("pipeline_tag: text-generation")
-    if base_model and base_model.strip():
+    lines.extend(["pipeline_tag: text-generation", "library_name: utq"])
+    if _card_text(base_model):
         lines.append(f"base_model: {_yaml_quote(base_model.strip())}")
         lines.append("base_model_relation: quantized")
     tag_lines: list[str] = [
@@ -303,10 +241,10 @@ def render_model_card(
         "",
         f"This repository contains a verified **`utq.v1`** (Unified Trellis Quantization) checkpoint "
         f"(`packaging_mode: {pkg_mode}`, **{rate_desc}**, **{_fmt_gib(total_bytes)}** weights{ple_banner}). "
-        "The same `.safetensors` shards execute directly across NVIDIA CUDA and Apple Silicon Metal/MLX "
-        "without re-encoding.",
+        "Runtime support depends on the model architecture and checkpoint features.",
+        *tier_lines(summary, clean_repo, gpu, tok_s, kv_context, eval_report),
         "",
-        "## Checkpoint Summary",
+        "## Checkpoint summary",
         "",
         "| Field | Value |",
         "|---|---|",
@@ -319,7 +257,7 @@ def render_model_card(
         ),
         (
             f"| Passthrough Shards (`passthrough_gib`) | {summary['n_passthrough_shards']} shard(s), "
-            f"{_fmt_gib(pt_bytes)} ({_fmt_bytes(pt_bytes)}), {summary['n_passthrough_tensors']} tensor(s) |"
+            f"{_fmt_gib(pt_bytes)} ({_fmt_bytes(pt_bytes)}), {tensor_count(summary['n_passthrough_tensors'])} |"
         ),
         *(
             [
@@ -333,7 +271,10 @@ def render_model_card(
             f"| Checkpoint Directory (`checkpoint_gib`) | **{_fmt_gib(all_bytes)}** "
             f"(weights + {_fmt_gib(aux_bytes)} metadata/tokenizer) |"
         ),
-        f"| Quantized Tensors | {summary['n_quantized_tensors']} ({kind_desc}) |",
+        *([f"| Text backbone | {tensor_count(summary['n_text_quantized_tensors'], quantized=True)} ({kind_desc}) |",
+           f"| Vision Quantization | {vision_label(vision)} |"] if visual else [
+            f"| Quantized Tensors | {summary['n_quantized_tensors']} ({kind_desc}) |"
+        ]),
         f"| Nominal Quantized Precision (`avg_quant_bpw`) | {rate_desc} |",
         (
             f"| Effective Weight Precision (`effective_weight_bpw`) | {eff_bpw:.2f} bpw |"
@@ -366,15 +307,18 @@ def render_model_card(
         notice_str = ", ".join(f"`{n}`" for n in summary["copied_notices"])
         lines.append(f"| Bundled Upstream Notices | {notice_str} |")
 
-    enc_meta = summary.get("encoder_metadata") or {}
+    enc_meta = _card_encoder_metadata(summary.get("encoder_metadata"))
     if enc_meta:
         enc_parts = [f"`{k}={enc_meta[k]}`" for k in sorted(enc_meta)]
         lines.append(f"| Quantizer Provenance | {', '.join(enc_parts)} |")
 
+    if visual:
+        lines.extend(["", "> **Text-only KL/PPL does not evaluate vision encoder quality.** "
+                      "The nominal precision, codebooks and breakdown describe the text backbone."])
     if len(summary.get("rates") or []) > 1:
         lines.extend([
             "",
-            "### Precision Breakdown",
+            "### Precision breakdown",
             "",
             "| Bits per Weight (bpw) | `bpw_x2` | Quantized Tensors |",
             "|---:|---:|---:|",
@@ -397,6 +341,12 @@ def render_model_card(
             "No evaluation report supplied.",
         ])
 
+    if summary.get("is_2matrix_moe"):
+        lines.extend(["", "Full two-matrix checkpoints require TensorFold. Dense-only conversion requires "
+                      "a loader for the remaining source-format experts.", "",
+                      f"[Format specification]({spec_url})", ""])
+        return "\n".join(lines)
+
     w_str = _fmt_gib(total_bytes)
     utq_str = _fmt_gib(utq_bytes)
     pt_str = _fmt_gib(pt_bytes)
@@ -404,7 +354,7 @@ def render_model_card(
 
     lines.extend([
         "",
-        "## Runtime Support & Quickstart",
+        "## Runtime support and quickstart",
         "",
         "| Runtime | Target Hardware | Packaging | All-In Weights (`utq` + `passthrough`) | Capabilities |",
         "|---|---|---|---:|---|",
@@ -423,17 +373,16 @@ def render_model_card(
         f"vllm serve {clean_repo} --quantization utq",
         "```",
     ])
-    if has_moe and not has_non_moe:
+    if has_moe or has_non_moe:
+        requirements = []
+        if has_moe:
+            requirements.append("MoE intermediate widths divisible by 128 per rank")
+        if has_non_moe:
+            requirements.append("32-row output or 128-column input boundaries for dense projections")
         lines.extend([
             "",
-            "> Note: Aligned MoE-only checkpoints support `TP>=1` in vLLM (`complete` or verified `overlay`); "
-            "hybrid, dense, and embedding checkpoints run at `TP=1`.",
-        ])
-    elif has_moe and has_non_moe:
-        lines.extend([
-            "",
-            "> Note: This hybrid checkpoint quantizes both MoE and dense/auxiliary projections and runs at `TP=1` in vLLM "
-            "(`TP>1` is supported for MoE-only UTQ checkpoints).",
+            "> Tensor parallelism requires " + " and ".join(requirements) + ". "
+            "Live multi-GPU serving is experimental.",
         ])
 
     lines.extend([
@@ -475,7 +424,7 @@ def render_model_card(
 
     lines.extend([
         "",
-        "### 4. Local Verification",
+        "### 4. Local verification",
         "",
         "```bash",
         "pip install utq",
@@ -486,14 +435,14 @@ def render_model_card(
     if family_table_markdown and family_table_markdown.strip():
         lines.extend([
             "",
-            "## All UTQ Sizes for This Model",
+            "## All UTQ sizes for this model",
             "",
             family_table_markdown.strip(),
         ])
 
     lines.extend([
         "",
-        "## Specification, Integration & Credits",
+        "## Specification, integration and credits",
         "",
         f"- **Binary Contract (`utq.v1` Frozen Spec):** [`SPEC.md`]({spec_url})",
         (
@@ -506,7 +455,7 @@ def render_model_card(
             "**QTIP** (Tseng et al., NeurIPS 2024), **QuIP#** (Tseng et al., ICML 2024), "
             "**EXL3** (`turboderp-org/exllamav3`), **TFQ5 / TensorFold** (`ashhart/TensorFold`), "
             "Apple Silicon Metal 4 NAX kernel patterns from **TurboNAX** (`davidtai/turbonax`), "
-            "and clean-room hardware-budgeting / workflow insights from **FITQ 2.0** (`Morrowmake/fitq`) and "
+            "and hardware-budgeting / workflow inspiration from **FITQ 2.0** (`Morrowmake/fitq`) and "
             "**CuteAFD** (`tpurtell/cuteafd`)."
         ),
         "- **Upstream Model License:** Quantized weights are derivative works of the upstream base model; "
@@ -542,6 +491,9 @@ def generate_model_card(
     family_table_path: str | pathlib.Path | None = None,
     eval_report_path: str | pathlib.Path | None = None,
     measured_vram_gib: float | None = None,
+    gpu: str | None = None,
+    tok_s: float | None = None,
+    kv_context: int | None = None,
     strict_align: bool = False,
     check_sha256: bool = False,
     allow_empty_passthrough: bool = False,
@@ -585,7 +537,7 @@ def generate_model_card(
         collection_url=collection_url,
         family_table_markdown=family_table_md,
         eval_report=eval_report,
-        measured_vram_gib=measured_vram_gib,
+        measured_vram_gib=measured_vram_gib, gpu=gpu, tok_s=tok_s, kv_context=kv_context,
     )
     if out_path is not None:
         write_text_atomic(pathlib.Path(out_path), markdown)

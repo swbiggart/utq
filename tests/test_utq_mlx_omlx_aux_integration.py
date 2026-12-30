@@ -87,7 +87,10 @@ class TestUtqMlxOmlxAuxIntegration(unittest.TestCase):
 
         import utq.mlx.dual_rate as dr
 
-        sw = SimpleNamespace(_bucket_experts=[[0, 1, 2, 3], [4, 5, 6, 7]])
+        sw = SimpleNamespace(
+            _bucket_experts=[list(range(128)), list(range(128, 256))],
+            buckets=[SimpleNamespace(num_experts=128), SimpleNamespace(num_experts=128)],
+        )
 
         def _ref(_x, ids):
             zeros = mx.zeros((*ids.shape, 2048), dtype=mx.bfloat16)
@@ -103,6 +106,8 @@ class TestUtqMlxOmlxAuxIntegration(unittest.TestCase):
         sw._call_buckets = _ref
         plan = dr.DualRate.__new__(dr.DualRate)
         plan.mx = mx
+        plan.num_e, plan.h, plan.top_k = 256, 2048, 8
+        plan.minimum, plan.wide_min = 32, 256
         plan.run = _bad_sentinel
         with patch.object(dr, "_nax_moe_enabled", return_value=True):
             with self.assertRaisesRegex(ValueError, "sentinel"):

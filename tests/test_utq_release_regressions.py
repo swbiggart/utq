@@ -333,6 +333,15 @@ class TestPartialStatsHonesty(unittest.TestCase):
             "stats_metric_source": "weight_error",
         }
 
+    def test_analytic_loss_quarters_per_extra_bit(self) -> None:
+        from utq.allocate import mix_planner
+        for granularity in ("layer", "projection"):
+            solver = mix_planner._greedy_upgrade_knapsack
+            with mock.patch.object(mix_planner, "_greedy_upgrade_knapsack", wraps=solver) as solve:
+                plan_source_mix(self._base_index(), target_gib=1.0, granularity=granularity)
+                for unit in solve.call_args.args[0]:
+                    self.assertEqual(unit["loss"][0], 4 * unit["loss"][1])
+
     def test_empty_or_missing_layer_source_stats_rejected_by_schema(self) -> None:
         doc_empty = self._base_index()
         doc_empty["source_stats"] = {"r4_cb0": {}, "r6_cb0": {}}

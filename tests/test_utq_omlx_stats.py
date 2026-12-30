@@ -51,7 +51,7 @@ class TestUtqPr0Foundation(unittest.TestCase):
                 self.assertFalse(wrapped._utq_fused_enabled)
 
             omlx._set_install_stats(fused_enabled=True, layers=40, dual_layers=40, shared_fused=True)
-            with mock.patch.object(omlx, "_check", return_value=None):
+            with mock.patch.object(omlx, "_matches", return_value=True):
                 wrapped_en = omlx._adapter("0.8.7", _fake_loader)
             with tempfile.TemporaryDirectory() as td:
                 (pathlib.Path(td) / "utq_config.json").write_text("{}", encoding="utf-8")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import pathlib
 import random
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -23,6 +24,20 @@ def deterministic_execution(enabled: bool, *, seed: int = 0x55545131) -> Iterato
         yield
         return
 
+    prev_workspace = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    try:
+        with _strict_torch(seed):
+            yield
+    finally:
+        if prev_workspace is None:
+            os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+        else:
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = prev_workspace
+
+
+@contextlib.contextmanager
+def _strict_torch(seed: int) -> Iterator[None]:
     import torch
 
     seed_u32 = int(seed) & 0xFFFFFFFF
@@ -50,7 +65,7 @@ def deterministic_execution(enabled: bool, *, seed: int = 0x55545131) -> Iterato
     except ImportError:
         pass
 
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.use_deterministic_algorithms(True, warn_only=False)
     if cudnn is not None:
         cudnn.deterministic = True
         cudnn.benchmark = False
@@ -238,9 +253,88 @@ class SequentialProgressReporter:
         self._emit_cb({"event": "layer_failed", "layer_idx": lid, "error": f"{type(exc).__name__}: {exc}"})
 
 
+def _refit_metrics(metrics_list: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    if not metrics_list:
+        return {}
+    n = float(len(metrics_list))
+    return {
+        "scale_beta_clip_rate": sum(float(m.get("scale_beta_clip_rate", 0.0)) for m in metrics_list) / n,
+        "scale_beta_reject_rate": sum(float(m.get("scale_beta_reject_rate", 0.0)) for m in metrics_list) / n,
+        "scale_beta_min": min(float(m.get("scale_beta_min", 1.0)) for m in metrics_list),
+        "scale_beta_max": max(float(m.get("scale_beta_max", 1.0)) for m in metrics_list),
+    }
+
+
+def summarize_refit_metrics(metrics_list: Sequence[Mapping[str, Any]]) -> str:
+    """Show the same per-layer refit statistics in the TUI and trajectory manifest."""
+    return format_scale_refit_summary(_refit_metrics(metrics_list))
+
+
+def build_layer_diagnostics(
+    *,
+    layer_idx: int,
+    is_moe: bool,
+    refit_list: Sequence[Mapping[str, Any]],
+    m_acc: Any | None,
+    elapsed_s: float,
+    stream_bytes_cpu: int,
+    peak_rss_gib: float,
+) -> Any:
+    """Populate `LayerDiagnostics` from per-projection QEP/refit metrics and MoE accumulator stats."""
+    from .config import LayerDiagnostics
+
+    n = float(len(refit_list))
+    if refit_list:
+        step_mean = sum(float(m.get("qep_step_rel_norm", 0.0)) for m in refit_list) / n
+        step_max = max(float(m.get("qep_step_rel_max", m.get("qep_step_rel_norm", 0.0))) for m in refit_list)
+        c_over_h = max(float(m.get("c_over_h_norm", 0.0)) for m in refit_list)
+    else:
+        step_mean, step_max, c_over_h = 0.0, 0.0, 0.0
+    kw: dict[str, Any] = {
+        "layer_idx": int(layer_idx),
+        "layer_type": "moe" if is_moe else "dense",
+        "c_over_h_norm": c_over_h,
+        "qep_step_rel_norm": step_mean,
+        "qep_step_rel_max": step_max,
+        **_refit_metrics(refit_list),
+        "elapsed_s": float(elapsed_s),
+        "stream_bytes_cpu": int(stream_bytes_cpu),
+        "peak_rss_gib": float(peak_rss_gib),
+    }
+    if m_acc is not None:
+        hits = getattr(m_acc, "hits", None)
+        if hits is not None and int(hits.numel()) > 0:
+            kw["min_expert_hits"] = float(hits.min().item())
+            kw["mean_expert_hits"] = float(hits.mean().item())
+            kw["zero_hit_experts"] = int((hits <= 0.0).sum().item())
+        kw["accum_device"] = str(getattr(m_acc, "accum_device", "cpu"))
+        rsum_fn = getattr(m_acc, "routing_summary", None)
+        if callable(rsum_fn):
+            kw.update(rsum_fn())
+    return LayerDiagnostics(**kw)
+
+
+def maybe_warn_low_expert_hits(hits: Any, k_dim: int, tui: Any, *, already_warned: bool) -> bool:
+    """Emit a one-time warning when median expert hits fall below `4 * K`."""
+    if already_warned or hits is None or int(hits.numel()) == 0:
+        return already_warned
+    med = float(hits.median().item())
+    if med < 4.0 * float(k_dim):
+        msg = (
+            f"utq: warning: sequential median expert hits ({med:.0f}) < 4*K ({4 * int(k_dim)}); "
+            "QEP updates will be heavily damped by the K-scaled hit gate — consider --mode standard + --pv-tune."
+        )
+        if tui is not None and callable(getattr(tui, "log", None)):
+            tui.log(msg)
+        return True
+    return False
+
+
 __all__ = [
     "SequentialProgressReporter",
+    "build_layer_diagnostics",
     "create_sequential_tui",
     "deterministic_execution",
     "format_scale_refit_summary",
+    "maybe_warn_low_expert_hits",
 ]

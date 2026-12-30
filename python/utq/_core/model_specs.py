@@ -21,12 +21,7 @@ LAYER_PREFIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Canonical 9-pattern visual key prefixes/substrings and compact 7-pattern subset
 VISUAL_START_PATTERNS_9: tuple[str, ...] = (
-    "visual.",
-    "model.visual.",
-    "vision.",
-    "aligner.",
-    "vision_tower.",
-    "vision_model.",
+    "visual.", "model.visual.", "vision.", "aligner.", "vision_tower.", "vision_model.",
 )
 VISUAL_SUBSTR_PATTERNS_9: tuple[str, ...] = (".visual.", ".vision_tower.", ".vision_model.")
 VISUAL_START_PATTERNS_7: tuple[str, ...] = ("visual.", "model.visual.", "vision_tower.", "vision_model.")
@@ -141,16 +136,26 @@ DENSE_TARGET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("self_attn.q_proj", "self_attn.qkv", "qkv"),
     ("self_attn.k_proj", "self_attn.qkv", "qkv"),
     ("self_attn.v_proj", "self_attn.qkv", "qkv"),
+    ("self_attn.qkv_proj", "self_attn.qkv", "qkv"),
+    ("self_attn.gate_proj", "self_attn.qkv", "qkv"),
+    ("self_attn.q_a_proj", "self_attn.qkv", "qkv"),
+    ("self_attn.kv_a_proj_with_mqa", "self_attn.qkv", "qkv"),
+    ("self_attn.q_b_proj", "self_attn.q_b_proj", "qb"),
+    ("self_attn.kv_b_proj", "self_attn.kv_b_proj", "kvb"),
     ("self_attn.o_proj", "self_attn.o_proj", "o"),
     ("linear_attn.in_proj_qkv", "linear_attn.in_proj", "lin_in"),
     ("linear_attn.in_proj_z", "linear_attn.in_proj", "lin_in"),
     ("linear_attn.out_proj", "linear_attn.out_proj", "lin_out"),
     ("mlp.gate_proj", "mlp.gate_up", "gu"),
     ("mlp.up_proj", "mlp.gate_up", "gu"),
+    ("mlp.gate_up_proj", "mlp.gate_up", "gu"),
     ("mlp.down_proj", "mlp.down", "dn"),
     ("mlp.shared_expert.gate_proj", "mlp.shared_expert.gate_up", "sh_gu"),
     ("mlp.shared_expert.up_proj", "mlp.shared_expert.gate_up", "sh_gu"),
     ("mlp.shared_expert.down_proj", "mlp.shared_expert.down", "sh_dn"),
+    ("mlp.shared_experts.gate_proj", "mlp.shared_experts.gate_up", "sh_gu"),
+    ("mlp.shared_experts.up_proj", "mlp.shared_experts.gate_up", "sh_gu"),
+    ("mlp.shared_experts.down_proj", "mlp.shared_experts.down", "sh_dn"),
 )
 
 

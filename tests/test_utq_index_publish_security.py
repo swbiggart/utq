@@ -156,8 +156,11 @@ class _CaptureApi:
                     response = SimpleNamespace(status_code=404)
 
                 raise RepositoryNotFoundError("404")
-            return SimpleNamespace(private=True)
+            return SimpleNamespace(private=True, sha="1" * 40)
         return SimpleNamespace(private=True, siblings=None)
+
+    def list_repo_files(self, **_kw: Any) -> list[str]:
+        return []
 
     def create_repo(self, **_kw: Any) -> None:
         self.created = True

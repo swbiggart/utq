@@ -28,7 +28,10 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         ),
         epilog=(
             "Examples:\n"
-            "  utq plan ./model --target-gib 16 -o plan.json\n"
+            "  utq plan org/Model --target-gib 16\n"
+            "  utq plan --config utq.toml\n"
+            "  utq plan ./model --target-gib 16 -o plan.toml\n"
+            "  utq plan ./model --scope all --target-bpw 3 --plan-profile balanced\n"
             "  utq plan ./model --device-memory-gib 24 --max-model-len 16384 -tp 1 -o plan-24g.json\n"
             "  utq plan ./model --targets 16,24,32 --kv-gib 2.0"
         ),
@@ -38,7 +41,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         nargs="?",
         default=None,
         metavar="MODEL",
-        help="Source Hugging Face checkpoint directory",
+        help="Source checkpoint directory or Hub repo ID",
     )
     s_pl.add_argument(
         "-m",
@@ -48,7 +51,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         metavar="DIR",
         help="Source checkpoint directory (alternative to positional MODEL)",
     )
-    budget_grp = s_pl.add_mutually_exclusive_group(required=True)
+    budget_grp = s_pl.add_mutually_exclusive_group(required=False)
     budget_grp.add_argument(
         "--target-gib",
         type=float,
@@ -101,10 +104,17 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         help="Quantization scope (default: auto)",
     )
     s_pl.add_argument(
+        "--plan-profile",
+        choices=["quality", "balanced", "speed"],
+        default=None,
+        help="[experimental] Prioritize sensitive projections, balance quality and active bytes, "
+             "or minimize active bytes at the precision floor (checkpoint headers only)",
+    )
+    s_pl.add_argument(
         "--granularity",
-        default="layer",
+        default=None,
         choices=["layer", "projection", "expert"],
-        help="Bits per weight (bpw) allocation granularity (default: layer; 'expert' requires --index)",
+        help="Allocation granularity (default: layer, projection with --plan-profile; expert requires --index)",
     )
     s_pl.add_argument(
         "--min-bpw",
@@ -126,7 +136,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         dest="output",
         default=None,
         metavar="FILE",
-        help="Write utq_plan.json (or utq_recipe.json) to FILE",
+        help="Write a JSON or TOML plan (or JSON source recipe) to FILE",
     )
     s_pl.add_argument("-v", "--verbose", action="store_true", help="Show per-layer allocation details")
     s_pl.add_argument("--json", action="store_true", help="Output plan as JSON")
@@ -218,6 +228,19 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         default=None,
         choices=[0, 1, 2],
         help="Override codebook ID (0=gauss128_i8, 1=gauss512_i8, 2=gauss1024_i8; default: auto)",
+    )
+    pl_adv.add_argument(
+        "--mode",
+        choices=["standard", "sequential"],
+        default="standard",
+        help="Quantization mode for projection selection (default: standard; sequential excludes linear_attn.out_proj)",
+    )
+    pl_adv.add_argument(
+        "--exclude-proj",
+        dest="exclude_proj",
+        default=None,
+        metavar="NAMES",
+        help="Comma-separated dense projection short names kept lossless BF16 (e.g. linear_attn.out_proj)",
     )
     add_debug_flag(s_pl)
     s_pl.set_defaults(func=_cmd_plan)
@@ -312,7 +335,7 @@ def register_finalize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         "--plan",
         default=None,
         metavar="FILE",
-        help="Validate shards against utq_plan.json and embed it in utq_config.json",
+        help="Validate shards against a JSON or TOML plan and embed it in utq_config.json",
     )
     s_fin.add_argument(
         "--expected-layers",
@@ -334,6 +357,28 @@ def register_finalize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    s_fin.add_argument(
+        "--repackage-ple",
+        dest="repackage_ple",
+        action="store_true",
+        default=False,
+        help="Repackage only PLE N-gram shards of an existing complete checkpoint into -o/--output",
+    )
+    s_fin.add_argument(
+        "-o",
+        "--output",
+        dest="output",
+        default=None,
+        metavar="DIR",
+        help="Destination directory for --repackage-ple",
+    )
+    s_fin.add_argument(
+        "--check-sha256",
+        dest="check_sha256",
+        action="store_true",
+        default=False,
+        help="Verify SHA-256 digests after --repackage-ple",
+    )
     s_fin.add_argument("--json", action="store_true", help="Output finalization summary as JSON")
     add_debug_flag(s_fin)
     s_fin.set_defaults(func=_cmd_finalize)
@@ -346,14 +391,15 @@ def register_inspect_verify_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         "inspect",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Inspect a utq.v1 .safetensors shard header, bits per weight (bpw), and 16 KiB alignment.",
+        description="Inspect a utq.v1 shard header, bpw and alignment, or model active bytes for a UTQ directory.",
         epilog=(
             "Examples:\n"
+            "  utq inspect ./model-utq --json\n"
             "  utq inspect ./model-utq/model-utq-L000.safetensors\n"
             "  utq inspect ./model-utq/model-utq-L000.safetensors --sha256 --json"
         ),
     )
-    s_ins.add_argument("path", metavar="FILE", help="Path to a utq.v1 .safetensors shard")
+    s_ins.add_argument("path", metavar="PATH", help="Path to a utq.v1 .safetensors shard or checkpoint directory")
     s_ins.add_argument(
         "--sha256",
         action="store_true",
@@ -370,11 +416,12 @@ def register_inspect_verify_parsers(sub: argparse._SubParsersAction[Any]) -> Non
         description="Verify a utq.v1 .safetensors shard or complete/overlay checkpoint directory.",
         epilog=(
             "Examples:\n"
+            "  utq verify org/Model-UTQ --check-sha256\n"
             "  utq verify ./model-utq --check-sha256\n"
             "  utq verify ./model-utq/model-utq-L000.safetensors --strict-align"
         ),
     )
-    s_ver.add_argument("path", metavar="PATH", help="Shard file or UTQ checkpoint directory")
+    s_ver.add_argument("path", metavar="PATH", help="Shard file, checkpoint directory or Hub repo ID")
     s_ver.add_argument(
         "--strict-align",
         action="store_true",
@@ -413,7 +460,7 @@ def register_dev_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         "build-encoder",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Build and cache libutq_enc.so for the local NVIDIA CUDA GPU.",
+        description="Locate the CUDA encoder or build and cache it from source with nvcc.",
         epilog=(
             "Examples:\n"
             "  utq build-encoder --device cuda:0\n"

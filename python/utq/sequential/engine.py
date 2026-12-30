@@ -113,6 +113,7 @@ def encode_weight_qep(
             )
             return qres, {
                 "qep_step_rel_norm": 0.0,
+                "qep_step_rel_max": 0.0,
                 "c_over_h_norm": 0.0,
                 "scale_beta_clip_rate": 0.0,
                 "scale_beta_reject_rate": 0.0,
@@ -134,7 +135,7 @@ def encode_weight_qep(
         else:
             qep_solve_dev = None
 
-        w_target, step_rel, c_over_h = compute_qep_target(
+        w_target, step_rel, c_over_h, dstats = compute_qep_target(
             w_in,
             h_qep_eff,
             c_eff,
@@ -143,8 +144,12 @@ def encode_weight_qep(
             hits=hits,
             n0=hp.n0,
             chunk_experts=chunk_experts,
+            return_damping_stats=True,
             solve_device=qep_solve_dev,
+            max_step_rel=hp.max_step_rel,
+            scale_n0_with_k=True,
         )
+        step_rel_max = float(dstats.get("qep_step_rel_max", step_rel))
         if (not hp.post_act_up_refit) and hp.scale_refit_mode == "target_h":
             qres = math_ops.quantize_weight_utq(
                 enc=enc,
@@ -166,6 +171,7 @@ def encode_weight_qep(
             )
             return qres, {
                 "qep_step_rel_norm": step_rel,
+                "qep_step_rel_max": step_rel_max,
                 "c_over_h_norm": c_over_h,
                 "scale_beta_clip_rate": 0.0,
                 "scale_beta_reject_rate": 0.0,
@@ -232,6 +238,7 @@ def encode_weight_qep(
                 clip_max=hp.scale_clip_max,
                 chunk_experts=chunk_experts,
                 solve_device=qep_solve_dev,
+                max_mse_ratio=1.5,
                 return_reject_rate=True,
             )
         apply_scale_beta_to_result(qres, beta)
@@ -240,6 +247,7 @@ def encode_weight_qep(
 
         return qres, {
             "qep_step_rel_norm": step_rel,
+            "qep_step_rel_max": step_rel_max,
             "c_over_h_norm": c_over_h,
             "scale_beta_clip_rate": clip_rate,
             "scale_beta_reject_rate": reject_rate,

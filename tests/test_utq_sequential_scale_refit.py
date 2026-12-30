@@ -109,7 +109,10 @@ class TestUtqSequentialScaleRefit(unittest.TestCase):
         self.assertEqual(float(q_rh.s_row_eff_f32[20:].abs().max().item()), 0.0)
 
         hp_th = QepHyperparams(alpha=0.5, scale_refit_mode="target_h")
-        w_tgt, _, _ = compute_qep_target(w_dense, h_d, c_d, alpha=0.5, lambda_rel=hp_th.lambda_rel, n0=hp_th.n0)
+        w_tgt, _, _ = compute_qep_target(
+            w_dense, h_d, c_d, alpha=0.5, lambda_rel=hp_th.lambda_rel, n0=hp_th.n0,
+            max_step_rel=hp_th.max_step_rel, scale_n0_with_k=True,
+        )
         q_th_ref = quantize_weight_utq(enc, w_tgt, h_d, su, rate_x2=8, cb_id=2, return_wq=True, scale_refit=True)
         q_th, m_th = encode_weight_qep(enc, w_dense, h_d, c_d, su, rate_x2=8, cb_id=2, hyperparams=hp_th)
         self.assertTrue(torch.equal(q_th.trellis_i32, q_th_ref.trellis_i32))

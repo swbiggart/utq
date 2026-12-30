@@ -10,11 +10,13 @@ import time
 from typing import Any
 
 from .._cli_util import (
+    add_discovery_approval_args, check_discovery_approval,
     CliUsageError,
     add_debug_flag,
     resolve_single_value,
     validate_explicit_local_path,
 )
+from .._core.overlay import POLICY_MLX
 from ._state import _pkg
 from .server import _cmd_mlx_serve
 
@@ -26,6 +28,7 @@ def _resolve_cli_model(args: argparse.Namespace, cmd: str) -> str:
         required=True,
         missing_message="model path or HF repo ID is required (pass MODEL or -m/--model)",
     )
+    check_discovery_approval(args, resolved, overlay_policy=POLICY_MLX)
     return str(resolved)
 
 
@@ -214,6 +217,8 @@ def register_cli(subparsers: Any) -> None:
         epilog=(
             "Examples:\n"
             '  utq mlx generate ./model-utq -p "Explain trellis quantization in two sentences."\n'
+            "  utq mlx generate ./model-utq -p Hello "
+            "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
             '  utq mlx generate org/Model-UTQ -p "Hello" -n 128 --temperature 0.7 --no-thinking'
         ),
     )
@@ -297,6 +302,7 @@ def register_cli(subparsers: Any) -> None:
         action="store_true",
         help="Materialize dense embedding table in memory instead of on-the-fly native Metal lookup",
     )
+    add_discovery_approval_args(s_gen)
     s_gen.add_argument(
         "--trust-remote-code",
         action="store_true",
@@ -324,6 +330,8 @@ def register_cli(subparsers: Any) -> None:
         epilog=(
             "Examples:\n"
             "  utq mlx serve ./model-utq --port 8080\n"
+            "  utq mlx serve ./model-utq --port 8080 "
+            "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
             "  utq mlx serve org/Model-UTQ --host 127.0.0.1 --allowed-origins http://localhost:3000"
         ),
     )
@@ -435,6 +443,7 @@ def register_cli(subparsers: Any) -> None:
         default="auto",
         help="MLX serving backend: auto (default), mlx_lm, or mlx_vlm",
     )
+    add_discovery_approval_args(srv_adv)
     srv_adv.add_argument(
         "--trust-remote-code",
         action="store_true",

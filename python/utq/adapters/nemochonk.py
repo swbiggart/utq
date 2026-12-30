@@ -21,26 +21,17 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Collection, Iterator, Mapping
 
-from .._core.paths import assert_contained_file, read_safetensors_header, require_safe_rel_path
+from .._core.nemochonk import (
+    _KNOWN_NEMOCHONK_DENSE_NAMES,
+    _NEMOCHONK_DENSE_SPECS,
+    is_nemochonk_model_dir,
+    nemochonk_prefixes,
+)
+from .._core.paths import assert_contained_file
 from .base import QuantTarget, SafetensorsIndex, StreamingExpertWeight, dequantize_mxfp4_e2m1_e8m0
 
 _BACKBONE_LAYER_RX = re.compile(r"^layers\.(\d+)\.")
 _EXPERT_W1_RX = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.w1\.(weight|weight_packed)$")
-
-# Canonical dense projection specs: (short_name, hessian_key, sign_group_suffix)
-_NEMOCHONK_DENSE_SPECS: tuple[tuple[str, str, str], ...] = (
-    ("attention.wq", "attention.in", "attn_in"),
-    ("attention.wk", "attention.in", "attn_in"),
-    ("attention.wv", "attention.in", "attn_in"),
-    ("attention.wo_gate", "attention.in", "attn_in"),
-    ("attention.wo", "attention.wo", "attn_out"),
-    ("ffn.ffn.w1", "ffn.w1", "ffn_w1"),
-    ("ffn.ffn.w2", "ffn.w2", "ffn_w2"),
-    ("shared_experts.w1", "shared_experts.w1", "sh_w1"),
-    ("shared_experts.w2", "shared_experts.w2", "sh_w2"),
-)
-_KNOWN_NEMOCHONK_DENSE_NAMES: frozenset[str] = frozenset(s[0] for s in _NEMOCHONK_DENSE_SPECS)
-
 
 @dataclass(frozen=True)
 class NemoChonkBlockSpec:
@@ -297,46 +288,6 @@ def load_nemochonk_params(model_dir: str | pathlib.Path) -> NemoChonkConfig:
     return parse_nemochonk_params(json.loads(p.read_text(encoding="utf-8")))
 
 
-def is_nemochonk_model_dir(model_dir: str | pathlib.Path) -> bool:
-    """Return True iff `model_dir` is a Mistral 5 / NemoChonk checkpoint with MXFP4 w1/w2 experts."""
-    mdir = pathlib.Path(model_dir)
-    if not mdir.is_dir():
-        return False
-    p = assert_contained_file(mdir, "params.json", "NemoChonkAdapter")
-    if p is None:
-        return False
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    if not (
-        isinstance(raw, dict)
-        and isinstance(raw.get("hybrid_layer_pattern"), str)
-        and isinstance(raw.get("gdp"), dict)
-        and isinstance(raw.get("moe"), dict)
-    ):
-        return False
-    has_idx = (
-        assert_contained_file(mdir, "consolidated.safetensors.index.json", "NemoChonkAdapter") is not None
-        or assert_contained_file(mdir, "model.safetensors.index.json", "NemoChonkAdapter") is not None
-        or any(mdir.glob("*.safetensors"))
-    )
-    if not has_idx:
-        return False
-    moe_cfg = raw["moe"]
-    conv_cfg = raw.get("converted") if isinstance(raw.get("converted"), dict) else {}
-    if str(moe_cfg.get("experts_fake_quant", "")).lower() == "mxfp4" or bool(conv_cfg.get("PackMxfp4RoutedExperts")):
-        return True
-    idx_p = assert_contained_file(mdir, "consolidated.safetensors.index.json", "NemoChonkAdapter")
-    if idx_p is not None:
-        try:
-            wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map") or {}
-            return any(k.endswith(".w1.weight_scale") and ".experts." in k for k in wm)
-        except Exception:
-            return False
-    return True
-
-
 class ConsolidatedSafetensorsIndex(SafetensorsIndex):
     """Streaming safetensors reader supporting `consolidated.safetensors.index.json` + MXFP4."""
 
@@ -346,38 +297,8 @@ class ConsolidatedSafetensorsIndex(SafetensorsIndex):
         self._hdr_lock = threading.Lock()
         self._shard_headers: dict[str, dict[str, Any]] = {}
 
-        idx_path = assert_contained_file(
-            self.model_dir, "consolidated.safetensors.index.json", "ConsolidatedSafetensorsIndex"
-        ) or assert_contained_file(self.model_dir, "model.safetensors.index.json", "ConsolidatedSafetensorsIndex")
-        if idx_path is not None:
-            raw_map = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map")
-            if not isinstance(raw_map, dict):
-                raise ValueError(f"Invalid weight_map in {idx_path}")
-            for shard_rel in sorted({str(v) for v in raw_map.values()}):
-                require_safe_rel_path(self.model_dir, shard_rel, "ConsolidatedSafetensorsIndex")
-            self.weight_map: dict[str, str] = {str(k): str(v) for k, v in raw_map.items()}
-            return
-
-        single = assert_contained_file(
-            self.model_dir, "consolidated.safetensors", "ConsolidatedSafetensorsIndex"
-        ) or assert_contained_file(self.model_dir, "model.safetensors", "ConsolidatedSafetensorsIndex")
-        shards = (
-            [single]
-            if single is not None
-            else [
-                require_safe_rel_path(self.model_dir, sp.name, "ConsolidatedSafetensorsIndex")
-                for sp in sorted(self.model_dir.glob("*.safetensors"))
-            ]
-        )
-        if not shards:
-            raise FileNotFoundError(f"No .safetensors files found under {self.model_dir}")
-        self.weight_map = {}
-        for sh in shards:
-            hdr, _, _ = read_safetensors_header(sh)
-            self._shard_headers[sh.name] = hdr
-            for k in hdr:
-                if k != "__metadata__":
-                    self.weight_map[k] = sh.name
+        from .._core.target_coverage import read_source_index
+        self.weight_map, self._shard_headers = read_source_index(self.model_dir, consolidated=True)
 
     def _dequant_tensor_f32(
         self,
@@ -455,6 +376,18 @@ class NemoChonkAdapter:
         )
         self._moe_layer_set = {lid for lid in self._layer_ids if self._has_moe_layer(lid)}
 
+    def validate_coverage(self, layers=None) -> list[int]:
+        from .._core.target_coverage import require_exact
+
+        ids = self._layer_ids if layers is None else layers
+        if len(ids) != len(set(ids)) or set(ids).difference(self._layer_ids):
+            raise ValueError(f"Invalid or missing selected NemoChonk layers {ids}")
+        expected = nemochonk_prefixes(self._keys, self.index.tensor_meta, self.scope, self.exclude_proj, set(ids))
+        selected = self.layer_indices() if layers is None else layers
+        for lid in set(selected).union(expected):
+            require_exact(expected.get(lid, ()), list(self.target_shapes(lid)), f"NemoChonk layer {lid}")
+        return [i for i in selected if i in expected]
+
     def _has_moe_layer(self, layer_idx: int) -> bool:
         pfx = f"layers.{layer_idx}.experts."
         return any(k.startswith(pfx) and (k.endswith(".w1.weight") or k.endswith(".w1.weight_packed")) for k in self._keys)
@@ -511,6 +444,26 @@ class NemoChonkAdapter:
         if sh2 != (cfg.expert_latent_dim, cfg.expert_hidden_dim):
             raise ValueError(f"Layer {layer_idx} w2 shape {sh2} != params.json {(cfg.expert_latent_dim, cfg.expert_hidden_dim)}")
         return w1_keys, w2_keys
+
+    def target_shapes(self, layer_idx: int) -> dict[str, tuple[int, ...]]:
+        """Resolve the two-matrix expert layout and dense weights without loading payloads."""
+        shapes = {}
+        base = f"layers.{layer_idx}"
+        moe = self._has_moe_layer(layer_idx)
+        if moe and self.scope != "dense":
+            for name, keys in zip(("w1", "w2"), self._collect_expert_keys(layer_idx)):
+                shapes[f"{base}.experts.{name}"] = (len(keys), *self.index.dequant_shape(keys[0]))
+        if self.scope in ("dense", "all") or (self.scope == "auto" and not moe):
+            for name, _, _ in _NEMOCHONK_DENSE_SPECS:
+                if name in self.exclude_proj:
+                    continue
+                prefix = f"{base}.{name}"
+                for suffix in ("weight", "weight_packed"):
+                    key = f"{prefix}.{suffix}"
+                    if key in self._keys:
+                        shapes[prefix] = self.index.dequant_shape(key)
+                        break
+        return shapes
 
     def _iter_moe_targets(self, layer_idx: int) -> Iterator[QuantTarget]:
         w1_keys, w2_keys = self._collect_expert_keys(layer_idx)

@@ -174,6 +174,7 @@ class TestLocalCheckpointPlanningAndCLI(unittest.TestCase):
                 for max_k in (1, 2, 3):
                     rec_base = plan_exact_per_expert_mix(
                         idx_doc, target_bytes=target_b, tie_mode=tie_mode, max_k=max_k,
+                        protect_early_layers=0, role_weights=dict.fromkeys(ROLES, 1.0),
                         local_checkpoint_dir=eco["local_dir"], minimize_diff=False,
                         expert_hashes_path=eco["sidecar_path"],
                     )
@@ -181,6 +182,7 @@ class TestLocalCheckpointPlanningAndCLI(unittest.TestCase):
 
                     rec_md = plan_exact_per_expert_mix(
                         idx_doc, target_bytes=target_b, tie_mode=tie_mode, max_k=max_k,
+                        protect_early_layers=0, role_weights=dict.fromkeys(ROLES, 1.0),
                         local_checkpoint_dir=eco["local_dir"], minimize_diff=True,
                         expert_hashes_path=eco["sidecar_path"],
                     )

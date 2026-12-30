@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Process-local wrapper, pin and routing tests. No MLX, network or device required."""
+"""Process-local wrapper, contract and routing tests. No MLX, network or device required."""
 from __future__ import annotations
 
-import hashlib
-import inspect
 from pathlib import Path
 import sys
 import tempfile
@@ -19,20 +17,15 @@ def _loader(model_name: str, *, is_vlm: bool):
     return ("original", model_name, is_vlm)
 
 
-def _digest(fn):
-    return hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()
-
-
 class TestOmlx(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / "utq_config.json").write_text("{}")
-        self.model = object()
+        self.model = types.SimpleNamespace(config=types.SimpleNamespace(model_type="qwen4_moe"))
         self.load = self.patch("utq.mlx.load", return_value=(self.model, None))
         self.install = self.patch("utq.mlx.omlx._install")
-        self.patch("utq.mlx.omlx._LOADER", _digest(_loader))
         self.trust = self.patch("utq.mlx.omlx.env_str", return_value=None)
         self.toggle = self.patch("utq.mlx.omlx.env_bool", return_value=True)
 
@@ -66,7 +59,7 @@ class TestOmlx(unittest.TestCase):
         self.assertNotIn("_feed_forward", vars(verifier))
         verifier._feed_forward = mock.Mock()
         verifier._feed_forward._utq_verify = True
-        with self.assertRaises(omlx._PinError):
+        with self.assertRaises(omlx.ContractError):
             omlx._hook_verifier(verifier)
         restore()
         self.assertIn("_feed_forward", vars(verifier))
@@ -89,6 +82,32 @@ class TestOmlx(unittest.TestCase):
         dispatch(self.root, is_vlm=False)
         self.load.assert_called_with(self.root, backend="mlx_lm", trust_remote_code=False)
 
+    def test_positional_loader_and_extra_arguments(self):
+        def loader(model_name, is_vlm, *, policy=None, revision=None):
+            return model_name, is_vlm, policy
+
+        dispatch = omlx._adapter("1.0.0", loader)
+        self.assertIs(dispatch(self.root, True)[0], self.model)
+        self.install.assert_called_once_with(self.model)
+        self.assertIs(dispatch(self.root, True, revision=None)[0], self.model)
+        self.assertEqual(dispatch(self.root, True, policy="custom"), (self.root, True, "custom"))
+        self.assertEqual(self.load.call_count, 2)
+
+    def test_deepseek_failure_preserves_qwen4_fusion(self):
+        self.patch("utq.mlx.omlx_ds41.is_ds41_checkpoint", side_effect=[True, True, False])
+        loader = self.patch(
+            "utq.mlx.omlx_ds41.load_omlx_deepseek_v41",
+            side_effect=[omlx.ContractError("missing fused kernel"), ("ds", None), ("ds", None)],
+        )
+        dispatch = omlx._adapter("0.8.8", _loader)
+        with self.assertLogs(omlx._LOG, "WARNING") as logs:
+            for _ in range(2):
+                self.assertEqual(dispatch(self.root, is_vlm=True), ("ds", None))
+            self.assertIs(dispatch(self.root, is_vlm=True)[0], self.model)
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual([call.kwargs["fused"] for call in loader.call_args_list], [True, False, False])
+        self.install.assert_called_once_with(self.model)
+
     def test_disabled(self):
         self.toggle.return_value = False
         with mock.patch.object(omlx._LOG, "warning") as warn:
@@ -98,14 +117,14 @@ class TestOmlx(unittest.TestCase):
         self.install.assert_not_called()
         self.load.assert_called_once()
 
-    def test_version_signature_source_and_runtime_fail_closed(self):
-        def changed(model_name, *, is_vlm, extra=None):
+    def test_version_signature_and_runtime_fail_closed(self):
+        def changed(model_name, *, is_vlm, extra):
             raise AssertionError("should use the stock UTQ loader")
 
-        def rebound(model_name, *, is_vlm):
+        def rebound(model_name, *, is_vlm, extra=None):
             raise AssertionError("unexpected implementation")
 
-        for version, fn in (("0.8.9", _loader), ("0.8.7rc1", _loader), ("0.8.7", changed), ("0.8.7", rebound)):
+        for version, fn in (("0.8.6", _loader), ("0.8.7rc1", _loader), ("0.8.7", changed), ("invalid", rebound)):
             with self.subTest(version=version, fn=fn), self.assertLogs(omlx._LOG, "WARNING") as logs:
                 dispatch = omlx._adapter(version, fn)
                 for _ in range(2):
@@ -113,9 +132,8 @@ class TestOmlx(unittest.TestCase):
             self.assertEqual(len(logs.output), 1)
         self.install.assert_not_called()
 
-        # Both 0.8.7 and 0.8.8 pass the loader version gate.
-        for ok_ver in ("0.8.7", "0.8.8"):
-            d_ok = omlx._adapter(ok_ver, _loader)
+        for ok_ver in ("0.8.7", "0.8.8", "0.8.9", "0.10.1", "1.0.0+local", "0.8.7.post1"):
+            d_ok = omlx._adapter(ok_ver, rebound)
             self.assertTrue(d_ok._utq_fused_enabled)
 
         # Per-model layout failure must NOT latch fusion off for subsequent models.
@@ -128,9 +146,9 @@ class TestOmlx(unittest.TestCase):
         self.assertIs(dispatch(self.root, is_vlm=True)[0], self.model)
         self.assertEqual(self.install.call_count, 2)
 
-        # Pin errors latch fusion off process-wide.
+        # Contract failures disable fusion on this adapter.
         self.install.reset_mock()
-        self.install.side_effect = omlx._PinError("missing verifier")
+        self.install.side_effect = omlx.ContractError("missing verifier")
         dispatch = omlx._adapter("0.8.7", _loader)
         with self.assertLogs(omlx._LOG, "WARNING") as logs:
             for _ in range(2):
@@ -218,11 +236,16 @@ class TestOmlx(unittest.TestCase):
         self.assertIs(sys.argv, before)
         self.assertIs(loading.maybe_load_custom_quantization, _loader)
 
-        # Rejected version, changed loader source, and missing loader must never mutate Ultra buffer env.
+        # Rejected version, incompatible loader, and missing loader must never mutate Ultra buffer env.
         def _run_rejected(ver, fn):
             pkg = types.ModuleType("omlx")
             pkg.__version__ = ver
-            pkg.cli = types.SimpleNamespace(main=lambda: 0)
+            def run_cli():
+                if fn is not None:
+                    u.model_loading.maybe_load_custom_quantization(self.root, is_vlm=True)
+                return 0
+
+            pkg.cli = types.SimpleNamespace(main=run_cli)
             u = types.ModuleType("omlx.utils")
             u.model_loading = types.SimpleNamespace(maybe_load_custom_quantization=fn)
             with (
@@ -235,8 +258,8 @@ class TestOmlx(unittest.TestCase):
                 self.assertNotIn("MLX_MAX_OPS_PER_BUFFER", os.environ)
                 self.assertNotIn("MLX_MAX_MB_PER_BUFFER", os.environ)
 
-        _run_rejected("0.8.9", _loader)
-        _run_rejected("0.8.7", lambda model_name, *, is_vlm: (model_name, is_vlm))
+        _run_rejected("0.8.6", _loader)
+        _run_rejected("0.8.7", lambda model_name, *, is_vlm, required: (model_name, is_vlm))
         _run_rejected("0.8.7", None)
 
         # CLI import failure must unwind both Ultra buffer env and patched loader cleanly.
@@ -459,6 +482,7 @@ class TestOmlx(unittest.TestCase):
                 }),
                 mock.patch("utq.mlx._require_mlx", return_value=(fake_mx, fake_nn)),
                 mock.patch("utq.mlx.loader.verify_utq_dir", return_value={"packaging_mode": "complete"}),
+                mock.patch("utq.mlx.loader._get_utq_mlx_linear_cls", return_value=object),
                 mock.patch("utq.mlx.loader._get_utq_mlx_switch_glu_cls", return_value=vlm_t._FakeUTQSwitchGLU),
                 mock.patch("utq.mlx.loader._get_default_mlx_layout", return_value="lane_major"),
                 mock.patch("utq.mlx.loader.transcode_to_lane_major", side_effect=lambda tw: tw),
@@ -613,17 +637,9 @@ class TestOmlx(unittest.TestCase):
         )
         gemv_ok = types.SimpleNamespace(linear=lambda _w, x: _Arr([v + 5 for v in x.vals]))
         gemv_bad = types.SimpleNamespace(linear=lambda _w, x: _Arr([v + 99 for v in x.vals]))
-        expected_digests = {
-            "lang": "7e5e613a0309573a51bd62d8cc27a1aad926a30c1b024afc1d2665fd99ebbc91",
-            "hc_fused": "a1e069bd774174ae3f08601c040fee40941586043539ea6af80ea7c295ca8381",
-            "live_rows": "29a0cfbea164400b2b0c2362c467e4da53e9d5d83413a9b497d1739ae8bc13ae",
-            "row_exact_gemv": "625f772fea3fffef5d1a95c27479a3e03dc9f50fdba1eb121df301a547ed342d",
-            "module_cache": "0116332ad2aac18aa508146ebbb849541b6f539241ddaf06d4603feefb65c7f1",
-            "gdn": "b179e784c9ca4a8386d48011c876ab0b9850b6f1f3576485cbab89c183f3c5e6",
-        }
-
-        def _run_with(gemv_mod):
+        def _run_with(gemv_mod, version="0.8.7"):
             omlx_pkg = types.ModuleType("omlx")
+            omlx_pkg.__version__ = version
             patches_pkg = types.ModuleType("omlx.patches")
             patches_pkg.live_rows = live_rows
             patches_pkg.module_cache = module_cache
@@ -631,14 +647,6 @@ class TestOmlx(unittest.TestCase):
             patches_pkg.row_exact_gemv = gemv_mod
             exact_mod = types.ModuleType("utq.mlx.exact_verify")
             exact_mod.utq_exact_verify_linears = lambda _mx, pair, x: (pair[0](x), pair[1](x))
-            src_map = {
-                id(lang): "lang",
-                id(lang.hc_fused): "hc_fused",
-                id(live_rows): "live_rows",
-                id(gemv_mod): "row_exact_gemv",
-                id(module_cache): "module_cache",
-                id(gdn_mod): "gdn",
-            }
             with (
                 mock.patch.dict(
                     sys.modules,
@@ -648,14 +656,12 @@ class TestOmlx(unittest.TestCase):
                         "utq.mlx.exact_verify": exact_mod,
                     },
                 ),
-                mock.patch("utq.mlx.omlx.inspect.getsource", side_effect=lambda m: src_map[id(m)]),
-                mock.patch(
-                    "utq.mlx.omlx.hashlib.sha256",
-                    side_effect=lambda b: types.SimpleNamespace(hexdigest=lambda: expected_digests[b.decode()]),
-                ),
             ):
                 return omlx._gdn_plans(lang, [layer], fake_mx, _FakeUTQ)
 
-        self.assertEqual(len(_run_with(gemv_ok)), 1)
+        for version in ("0.8.7", "0.8.8"):
+            self.assertEqual(len(_run_with(gemv_ok, version)), 1)
+        for version in ("0.8.9", "0.8.8+local", "1.0.0", None):
+            self.assertEqual(_run_with(gemv_ok, version), [])
         with self.assertLogs(omlx._LOG, "WARNING"):
             self.assertEqual(_run_with(gemv_bad), [])

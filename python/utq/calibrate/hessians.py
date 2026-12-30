@@ -341,6 +341,8 @@ def write_hessian_pack_metadata_and_manifest(
     lm_head_status: dict[str, Any],
     mix_cal_files: list[dict[str, str]] | None = None,
     chat_template: str | None = None,
+    deterministic: bool = False,
+    seed: int = 0x55545131,
 ) -> dict[str, Any]:
     """Write `hessian_meta.json` and deterministic `MANIFEST.sha256` atomically into `save_dir`."""
     save_dir = assert_safe_output_dir(pathlib.Path(save_dir), "write_hessian_pack_metadata_and_manifest")
@@ -380,6 +382,8 @@ def write_hessian_pack_metadata_and_manifest(
         "cal_shuffle_seed": cal_shuffle_seed,
         "trust_remote_code": bool(trust_remote_code),
         "stream_layers": bool(stream_layers),
+        "deterministic": deterministic,
+        "seed": seed,
         "gpus": [int(g) for g in gpus] if gpus is not None else None,
         "lm_head_hessian": dict(lm_head_status),
     }
@@ -446,9 +450,9 @@ def persist_wave_hessians_only(
                 save_dir,
                 lid,
                 moe_specs[lid].experts_pfx,
-                moe_H_gu.pop(lid),
-                moe_H_dn.pop(lid),
-                moe_hits.pop(lid),
+                moe_H_gu.pop(lid).cpu(),
+                moe_H_dn.pop(lid).cpu(),
+                moe_hits.pop(lid).cpu(),
                 extra_dense=save_h_dict or None,
             )
         else:
@@ -503,6 +507,8 @@ def finalize_saved_hessian_pack(
     gpus: list[int] | None,
     mix_cal_files: list[dict[str, str]] | None = None,
     chat_template: str | None = None,
+    deterministic: bool = False,
+    seed: int = 0x55545131,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Finalize optional `hessian_lm_head.pt`, `lm_head_fisher.pt`, `hessian_meta.json`, and `MANIFEST.sha256`."""
     if lm_head_acc is not None:
@@ -545,7 +551,7 @@ def finalize_saved_hessian_pack(
         gpus=gpus,
         lm_head_status=lm_status,
         mix_cal_files=mix_cal_files,
-        chat_template=chat_template,
+        chat_template=chat_template, deterministic=deterministic, seed=seed,
     )
     return lm_status, pack_info
 

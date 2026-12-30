@@ -14,12 +14,42 @@ from .._core.cuda_binders import (
 )
 from .._core.paths import require_safe_rel_path
 from ..pack import verify_utq_safetensors
-from .compat import _enforce_tp1
 from .resolve import _materialize_embedding_chunked
+from .tp_slice import DenseSlice, plan_embedding_tp_slice, plan_linear_tp_slices
+from .workspace import is_shared_expert
 
 
 def _pkg() -> Any:
     return sys.modules["utq.vllm"]
+
+
+def _load_projection(
+    rt: Any, state: Any, dev_id: int, shard: pathlib.Path, prefix: str, info: dict[str, Any], sl: DenseSlice,
+    *, shared: bool = False, fp8: bool = False,
+) -> tuple[int, int, int, int, int]:
+    bounds = (sl.row_lo, sl.row_len, sl.col_lo, sl.col_len)
+    key = (dev_id, str(shard), prefix, *bounds, int(shared), int(fp8))
+    cached = state.loaded_handles_by_key.get(key)
+    if cached is None:
+        bpw, cb = int(info["bpw_x2"]), int(info["codebook_id"])
+        if any(bounds):
+            handle, dims = rt.load_dense_proj_slice(
+                shard, prefix, rate_x2=bpw, cb_id=cb, row_lo=sl.row_lo, row_len=sl.row_len,
+                col_lo=sl.col_lo, col_len=sl.col_len, shared=shared, fp8=fp8,
+            )
+        elif shared:
+            handle, dims = rt.load_shared_proj(shard, prefix, bpw, cb, fp8=fp8)
+        elif fp8:
+            handle, dims = rt.load_dense_proj_fp8(shard, prefix)
+        else:
+            handle, dims = rt.load_dense_proj(shard, prefix, rate_x2=bpw, cb_id=cb)
+        cached = (handle, *dims)
+    pn, pk = info["shape"]
+    expected = (sl.row_len or pn, sl.col_len or pk, sl.orig_n, sl.orig_k)
+    if cached[1:] != expected:
+        raise ValueError(f"UTQ {prefix!r} loaded dimensions {cached[1:]} disagree with rank-local shape {expected}")
+    state.loaded_handles_by_key[key] = cached
+    return cached
 
 
 def _make_vllm_method_classes(
@@ -29,7 +59,7 @@ def _make_vllm_method_classes(
     """Construct `(UTQLinearMethod, UTQEmbeddingMethod)` for the active vLLM base classes."""
 
     class UTQLinearMethod(vllm_linear_base):  # type: ignore[misc,valid-type]
-        """vLLM `LinearMethodBase` executing unfused or fused `utq.v1` dense projections on CUDA at TP=1."""
+        """vLLM `LinearMethodBase` executing unfused or fused `utq.v1` dense projections on CUDA."""
 
         def __init__(
             self,
@@ -42,6 +72,9 @@ def _make_vllm_method_classes(
             self.quant_config = quant_config
             self.vllm_prefix = str(vllm_prefix)
             self.sub_specs = list(sub_specs)
+            self.is_shared_expert = is_shared_expert(self.vllm_prefix) or any(
+                is_shared_expert(p) for p, _ in self.sub_specs
+            )
             self.is_lm_head = bool(is_lm_head)
             self._fixed_head = self.is_lm_head and getattr(quant_config, "_fixed_batch", False)
 
@@ -58,15 +91,12 @@ def _make_vllm_method_classes(
             import torch
 
             del extra_weight_attrs
-            _enforce_tp1(layer, context=f"UTQLinearMethod.create_weights({self.vllm_prefix})")
-            if int(input_size_per_partition) != int(input_size) or sum(
-                int(x) for x in output_partition_sizes
-            ) != int(output_size):
-                raise NotImplementedError(
-                    f"UTQLinearMethod({self.vllm_prefix!r}) requires TP=1 unsharded dims, got "
-                    f"in=({input_size_per_partition}/{input_size}), "
-                    f"out=({output_partition_sizes}/{output_size})."
-                )
+            rank, world = _pkg()._get_tp_rank_and_size(layer)
+            layer._utq_slices = plan_linear_tp_slices(
+                layer, self.sub_specs, is_lm_head=self.is_lm_head, tp_rank=rank, tp_world=world,
+                input_size_per_partition=input_size_per_partition, output_partition_sizes=output_partition_sizes,
+                input_size=input_size, output_size=output_size,
+            )
             layer._utq_vllm_prefix = self.vllm_prefix
             layer._utq_sub_specs = list(self.sub_specs)
             layer._utq_expected_in = int(input_size_per_partition)
@@ -80,7 +110,6 @@ def _make_vllm_method_classes(
             layer.register_buffer("_utq_device_anchor", torch.empty(0, dtype=params_dtype), persistent=False)
 
         def process_weights_after_loading(self, layer: Any) -> None:
-            _enforce_tp1(layer, context=f"UTQLinearMethod.process_weights_after_loading({self.vllm_prefix})")
             if not self.quant_config.model_dir:
                 raise RuntimeError(
                     f"UTQConfig.model_dir was not populated before "
@@ -93,10 +122,16 @@ def _make_vllm_method_classes(
             pkg.ensure_utq_custom_op()
             state = self.quant_config._state()
 
+            disjoint = getattr(rt, "has_disjoint_shared_scratch", False) is True
+            shared = self.is_shared_expert and disjoint
+            fp8 = (
+                getattr(self.quant_config, "dense_prefill_mode", 1) == 4
+                and getattr(rt, "has_dense_linear_fp8_api", False)
+            )
             handles: list[tuple[int, int, int, int]] = []
             total_orig_n = 0
             shard_meta_cache: dict[pathlib.Path, dict[str, Any]] = {}
-            for ckpt_pfx, tinfo in layer._utq_sub_specs:
+            for (ckpt_pfx, tinfo), sl in zip(layer._utq_sub_specs, layer._utq_slices):
                 shard_p = require_safe_rel_path(mdir, str(tinfo["shard"]), f"utq dense shard {ckpt_pfx!r}")
                 verify_shard_metadata(
                     shard_p,
@@ -105,18 +140,9 @@ def _make_vllm_method_classes(
                     check_rates_cbs=True,
                     cache=shard_meta_cache,
                 )
-                cache_key = (dev_id, str(shard_p), ckpt_pfx)
-                cached = state.loaded_handles_by_key.get(cache_key)
-                if cached is not None:
-                    handle, pad_n, pad_k, orig_n, orig_k = cached
-                else:
-                    handle, (pad_n, pad_k, orig_n, orig_k) = rt.load_dense_proj(
-                        shard_p, ckpt_pfx, rate_x2=int(tinfo["bpw_x2"]), cb_id=int(tinfo["codebook_id"])
-                    )
-                    state.loaded_handles_by_key[cache_key] = (handle, pad_n, pad_k, orig_n, orig_k)
-                orig_sh = tinfo.get("orig_shape")
-                if isinstance(orig_sh, list) and len(orig_sh) == 2:
-                    orig_n, orig_k = int(orig_sh[0]), int(orig_sh[1])
+                handle, pad_n, pad_k, orig_n, orig_k = _load_projection(
+                    rt, state, dev_id, shard_p, ckpt_pfx, tinfo, sl, shared=shared, fp8=fp8,
+                )
                 if orig_k != layer._utq_expected_in:
                     raise ValueError(
                         f"UTQ projection {ckpt_pfx!r} in_features={orig_k} != vLLM layer "
@@ -137,8 +163,11 @@ def _make_vllm_method_classes(
                     f"vLLM expected {layer._utq_expected_out} (sub_specs={[p for p, _ in layer._utq_sub_specs]})"
                 )
 
+            plan_rt = rt.dense_lane([h[0] for h in handles]) if disjoint else rt
+            if disjoint and plan_rt.lane != ("shared" if shared else "main"):
+                raise ValueError(f"Cached UTQ handle on wrong scratch lane for {self.vllm_prefix!r}")
             handle_ids, col_offsets, padded_outs, orig_outs, su_group_ids, pad_in_0 = build_fused_dense_plan(
-                rt, handles, label=self.vllm_prefix
+                plan_rt, handles, label=self.vllm_prefix
             )
             layer._utq_handles = handles
             layer._utq_device_id = dev_id
@@ -191,7 +220,7 @@ def _make_vllm_method_classes(
             return out.reshape(*lead_shape, expected_out)
 
     class UTQEmbeddingMethod(vllm_quant_method_base):  # type: ignore[misc,valid-type]
-        """vLLM `QuantizeMethodBase` for native compressed `utq.v1` embeddings (capture-safe, TP=1)."""
+        """vLLM `QuantizeMethodBase` for native compressed `utq.v1` embeddings."""
 
         def __init__(self, quant_config: Any, vllm_prefix: str, ckpt_prefix: str, tinfo: dict[str, Any]) -> None:
             self.quant_config = quant_config
@@ -212,15 +241,12 @@ def _make_vllm_method_classes(
             import torch
 
             del extra_weight_attrs
-            _enforce_tp1(layer, context=f"UTQEmbeddingMethod.create_weights({self.vllm_prefix})")
-            if int(input_size_per_partition) != int(input_size) or sum(
-                int(x) for x in output_partition_sizes
-            ) != int(output_size):
-                raise NotImplementedError(
-                    f"UTQEmbeddingMethod({self.vllm_prefix!r}) requires TP=1 unsharded dims, got "
-                    f"in=({input_size_per_partition}/{input_size}), "
-                    f"out=({output_partition_sizes}/{output_size})."
-                )
+            rank, world = _pkg()._get_tp_rank_and_size(layer)
+            layer._utq_embed_slice = plan_embedding_tp_slice(
+                layer, self.tinfo, tp_rank=rank, tp_world=world,
+                input_size_per_partition=input_size_per_partition, output_partition_sizes=output_partition_sizes,
+                input_size=input_size, output_size=output_size,
+            )
             layer._utq_vllm_prefix = self.vllm_prefix
             layer._utq_ckpt_prefix = self.ckpt_prefix
             layer._utq_tinfo = dict(self.tinfo)
@@ -238,7 +264,6 @@ def _make_vllm_method_classes(
         def process_weights_after_loading(self, layer: Any) -> None:
             import torch
 
-            _enforce_tp1(layer, context=f"UTQEmbeddingMethod.process_weights_after_loading({self.vllm_prefix})")
             if not self.quant_config.model_dir:
                 raise RuntimeError(
                     f"UTQConfig.model_dir was not populated before "
@@ -255,32 +280,13 @@ def _make_vllm_method_classes(
             pkg.ensure_utq_custom_op()
             state = self.quant_config._state()
 
+            sl = layer._utq_embed_slice
+            if sl.orig_k != layer._utq_expected_in or not 1 <= sl.orig_n <= layer._utq_expected_out:
+                raise ValueError(f"Invalid local UTQ embedding dimensions for {self.ckpt_prefix!r}")
             if rt.has_embed_lookup_api:
-                cache_key = (dev_id, str(shard_p), self.ckpt_prefix)
-                cached = state.loaded_handles_by_key.get(cache_key)
-                if cached is not None:
-                    handle, pad_v, pad_d, orig_v, orig_d = cached
-                else:
-                    handle, (pad_v, pad_d, orig_v, orig_d) = rt.load_dense_proj(
-                        shard_p,
-                        self.ckpt_prefix,
-                        rate_x2=int(self.tinfo["bpw_x2"]),
-                        cb_id=int(self.tinfo["codebook_id"]),
-                    )
-                    state.loaded_handles_by_key[cache_key] = (handle, pad_v, pad_d, orig_v, orig_d)
-                orig_sh = self.tinfo.get("orig_shape")
-                if isinstance(orig_sh, list) and len(orig_sh) == 2:
-                    orig_v, orig_d = int(orig_sh[0]), int(orig_sh[1])
-                if orig_d != layer._utq_expected_in:
-                    raise ValueError(
-                        f"UTQ embedding {self.ckpt_prefix!r} embedding_dim={orig_d} != vLLM layer "
-                        f"{self.vllm_prefix!r} expected {layer._utq_expected_in}"
-                    )
-                if not (1 <= orig_v <= layer._utq_expected_out):
-                    raise ValueError(
-                        f"UTQ embedding {self.ckpt_prefix!r} num_embeddings={orig_v} out of range for "
-                        f"vLLM expected {layer._utq_expected_out}"
-                    )
+                handle, _, _, orig_v, orig_d = _load_projection(
+                    rt, state, dev_id, shard_p, self.ckpt_prefix, self.tinfo, sl,
+                )
                 layer._utq_embed_handle = int(handle)
                 layer._utq_device_id = dev_id
                 layer._utq_orig_v = int(orig_v)
@@ -290,7 +296,8 @@ def _make_vllm_method_classes(
                 layer._utq_fallback_weight = None
             else:
                 w_cpu = _materialize_embedding_chunked(
-                    shard_p, self.ckpt_prefix, self.tinfo, out_dtype=layer._utq_params_dtype
+                    shard_p, self.ckpt_prefix, self.tinfo, out_dtype=layer._utq_params_dtype,
+                    row_lo=sl.row_lo, row_count=sl.orig_n, expected_out=layer._utq_expected_out,
                 )
                 layer._utq_fallback_weight = w_cpu.to(device=torch.device("cuda", dev_id))
                 layer._utq_device_id = dev_id

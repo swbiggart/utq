@@ -13,7 +13,7 @@ import stat
 import sys
 import threading
 import weakref
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .env import env_bool, env_ci_active, env_force_color, env_str
 
@@ -165,9 +165,131 @@ def supports_unicode(stream: Any = None) -> bool:
         return False
 
 
-def terminal_width(fallback: int = 96) -> int:
-    """Return detected terminal column count (fallback when unavailable)."""
+def terminal_width(fallback: int = 96, *, stream: Any = None) -> int:
+    """Prefer the output descriptor over COLUMNS and the process stdout."""
+    if stream is not None:
+        try:
+            columns = os.get_terminal_size(stream.fileno()).columns
+            if columns > 0:
+                return columns
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
     return int(shutil.get_terminal_size((fallback, 24)).columns)
+
+
+def _build_layer_ruler(layer_ids: list[int]) -> str:
+    """Build a compact column-aligned ruler (`0, 16, 32, 48, last`) for up to 64 layers."""
+    n = len(layer_ids)
+    if n == 0:
+        return ""
+    buf, placed_until = [" "] * n, -1
+
+    def _place(pos: int, label: str) -> None:
+        nonlocal placed_until
+        if pos < 0 or pos + len(label) > n or pos <= placed_until:
+            return
+        buf[pos : pos + len(label)] = list(label)
+        placed_until = pos + len(label)
+
+    for offset in range(0, n, 16):
+        _place(offset, str(layer_ids[offset]))
+    if n > 1 and (last_pos := n - len(last_lbl := str(layer_ids[-1]))) > placed_until:
+        _place(last_pos, last_lbl)
+    return "".join(buf).rstrip()
+
+
+def _clip(text: str, max_len: int, *, ascii_only: bool = False) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if ascii_only:
+        return text[:max_len] if max_len <= 3 else text[: max_len - 3] + "..."
+    return "…" if max_len == 1 else text[: max_len - 1] + "…"
+
+
+def _fmt_clock(seconds: float) -> str:
+    h, rem = divmod(max(0, int(round(seconds))), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _fmt_short_eta(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    return f"{sec // 60:02d}:{sec % 60:02d}" if sec < 3600 else f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+class _LiveDisplay:
+    """Intercept stderr lines and refresh an idle display until its owner closes it."""
+
+    def __init__(self, stream: Any, log: Callable[[str], None], refresh: Callable[[], None]) -> None:
+        self.stream = stream
+        self._original = sys.stderr
+        self._log = log
+        self._refresh = refresh
+        self._lines: dict[threading.Thread, str] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._ticker = threading.Thread(target=self._tick, name="utq-progress", daemon=True)
+
+    def start(self) -> None:
+        self._ticker.start()
+        try:
+            sys.stderr = self
+            self._refresh_parent()
+        except BaseException:
+            sys.stderr = self._original
+            self._stop.set()
+            self._ticker.join()
+            raise
+
+    def _refresh_parent(self) -> None:
+        if isinstance(self._original, _LiveDisplay) and self._original.stream is self.stream:
+            self._original._refresh()
+
+    def _tick(self) -> None:
+        while not self._stop.wait(1.0):
+            if sys.stderr is self:
+                self._refresh()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._original, name)
+
+    def write(self, text: str) -> int:
+        # print() can issue several writes per line, interleaved across workers.
+        with self._lock:
+            if self._stop.is_set():
+                return self._original.write(text)
+            thread = threading.current_thread()
+            *lines, tail = (self._lines.pop(thread, "") + text).split("\n")
+            if tail:
+                self._lines[thread] = tail
+            for line in lines:
+                if line.strip():
+                    self._log(line.rstrip("\r"))
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            tail = self._lines.pop(threading.current_thread(), "")
+            if tail.strip():
+                self._log(tail)
+
+    @contextlib.contextmanager
+    def finishing(self) -> Iterator[None]:
+        """Join before taking the renderer lock, then restore stderr after the final frame."""
+        try:
+            self._stop.set()
+            self._ticker.join()
+            with self._lock:
+                for tail in self._lines.values():
+                    if tail.strip():
+                        self._log(tail)
+                self._lines.clear()
+            yield
+        finally:
+            sys.stderr = self._original
+            self._refresh_parent()
 
 
 def sgr(text: str, style: str, *, enabled: bool) -> str:

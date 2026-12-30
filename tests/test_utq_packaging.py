@@ -96,7 +96,7 @@ def _verify_sdist_tar_ownership(sdist_path: pathlib.Path) -> None:
 def _build_synthetic_complete_dir(
     root: pathlib.Path,
     *,
-    license_text: str | None = "Apache License\nVersion 2.0, January 2004\n",
+    license_text: str | None = (UTQ_ROOT / "LICENSE").read_text(encoding="utf-8"),
 ) -> pathlib.Path:
     """Create a verified packaging_mode='complete' utq.v1 directory with mixed rates + passthrough."""
     base_dir = root / "src_base_checkpoint"
@@ -585,6 +585,7 @@ class TestModelCardGenerator(unittest.TestCase):
                     "---\n"
                     "license: apache-2.0\n"
                     "pipeline_tag: text-generation\n"
+                    "library_name: utq\n"
                     "base_model: org/Demo-Base\n"
                     "base_model_relation: quantized\n"
                     "tags:\n"
@@ -614,7 +615,7 @@ class TestModelCardGenerator(unittest.TestCase):
             self.assertIn("https://github.com/swbiggart/utq", md)
             self.assertNotIn("x.com/", md)
             self.assertNotIn("Follow @", md)
-            self.assertIn("## Runtime Support & Quickstart", md)
+            self.assertIn("## Runtime support and quickstart", md)
             self.assertIn("pip install vllm utq", md)
             self.assertIn("vllm serve org/Demo-UTQ-Mixed --quantization utq", md)
             self.assertIn('pip install "mlx-lm>=0.32.2" utq', md)
@@ -671,7 +672,7 @@ class TestModelCardGenerator(unittest.TestCase):
             self.assertIn("Follow @woolsey on X", md_with_receipt)
             self.assertIn("https://x.com/woolsey", md_with_receipt)
             self.assertIn("https://huggingface.co/collections/swbiggart/utq", md_with_receipt)
-            self.assertIn("## All UTQ Sizes for This Model", md_with_receipt)
+            self.assertIn("## All UTQ sizes for this model", md_with_receipt)
             self.assertIn("16G-BF16", md_with_receipt)
             self.assertIn("utq-v1", md_with_receipt)
             self.assertIn("trellis-quantization", md_with_receipt)
@@ -683,8 +684,8 @@ class TestModelCardGenerator(unittest.TestCase):
             self.assertIn("10.000 GiB PLE table", md_ple)
             self.assertIn("Offloaded PLE Table (stored)", md_ple)
             self.assertLess(
-                md_with_receipt.index("### 4. Local Verification"),
-                md_with_receipt.index("## All UTQ Sizes for This Model"),
+                md_with_receipt.index("### 4. Local verification"),
+                md_with_receipt.index("## All UTQ sizes for this model"),
             )
             self.assertIn(
                 "Follow-%40demo__user",
@@ -738,7 +739,7 @@ class TestModelCardGenerator(unittest.TestCase):
             # 2. Multi-file disagreement (LICENSE=Apache 2.0 + MODEL_LICENSE=custom) MUST resolve to 'other'!
             multi_dir = root / "multi_lic"
             multi_dir.mkdir()
-            (multi_dir / "LICENSE").write_text("Apache License\nVersion 2.0, January 2004\n", encoding="utf-8")
+            (multi_dir / "LICENSE").write_text((UTQ_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
             (multi_dir / "MODEL_LICENSE").write_text("Custom Research License\nNo redistribution.\n", encoding="utf-8")
             self.assertEqual(card._detect_license_spdx(multi_dir), "other")
 

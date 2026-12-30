@@ -166,7 +166,8 @@ class TestDoctorServeBenchCLI(unittest.TestCase):
         with contextlib.redirect_stdout(buf_sm121):
             cli.main(["doctor", "--vram-gib", "128", "--sm", "sm_121", "--json"])
         warns_121 = json.loads(buf_sm121.getvalue())["hardware"]["warnings"]
-        self.assertTrue(any("sdist + nvcc JIT" in w for w in warns_121))
+        self.assertTrue(any("sm_121" in w and "bundled" in w for w in warns_121))
+        self.assertFalse(any("nvcc JIT" in w for w in warns_121))
 
     def test_mmap_resolution_consistent_across_doctor_serve_and_vllm(self) -> None:
         cases = [

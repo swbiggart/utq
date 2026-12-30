@@ -558,10 +558,12 @@ class TestUtqPvStage2(unittest.TestCase):
             target_f = real_dir / "ple-donor-00000.safetensors"
             target_f.write_bytes(b"donor-bytes")
             (src_c / "ple-donor-00000.safetensors").symlink_to(target_f)
+            (src_c / "utq_stats.json").write_text('{"metric_source": "encoder_measurement"}', encoding="utf-8")
             copy_non_layer_checkpoint_files(src_c, dst_c)
             dst_f = dst_c / "ple-donor-00000.safetensors"
             self.assertTrue(dst_f.is_file() and not dst_f.is_symlink())
             self.assertEqual(dst_f.read_bytes(), b"donor-bytes")
+            self.assertFalse((dst_c / "utq_stats.json").exists())
 
         # Generic RuntimeError in layer-major capture is NOT swallowed
         tiny = _DenseModel(vocab=16, h_dim=128).eval()

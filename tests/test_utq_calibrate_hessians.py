@@ -483,6 +483,20 @@ class TestCalibrateHessianCliValidation(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertIn("accelerate", json.loads(out)["error"])
 
+        from utq.discover import build_discovery_report, init_operator_key, sign_discovery_report
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        model = root / "model"
+        model.mkdir()
+        header = b'{"layers.0.fc1.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[0,512]}}'
+        (model / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header)
+        key = init_operator_key(root / "operator.key")
+        report = root / "signed.json"
+        report.write_text(json.dumps(sign_discovery_report(
+            build_discovery_report(model), key_file=key, operator="test", allow_remote_code=True
+        )), encoding="utf-8")
         captured: list[CalibrationConfig] = []
 
         def _fake_run(cfg: CalibrationConfig) -> dict[str, Any]:
@@ -501,7 +515,9 @@ class TestCalibrateHessianCliValidation(unittest.TestCase):
         ):
             rc_j, out_j, err_j = _run_cli([
                 "calibrate",
-                "./m",
+                str(model),
+                "--discovery-report", str(report),
+                "--discovery-key-file", str(key),
                 "--corpus",
                 "c.jsonl",
                 "--hessians-only",

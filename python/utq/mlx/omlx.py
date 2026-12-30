@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit, process-local adapter for the oMLX 0.8.7/0.8.8 custom loader."""
+"""Process-local oMLX custom loader with optional contract-checked acceleration."""
 from __future__ import annotations
 
 from contextlib import ExitStack
 from contextvars import ContextVar
 import functools
-import hashlib
 import inspect
 import logging
 import os
@@ -17,61 +16,13 @@ from typing import Any
 from .._core.env import env_bool, env_str, temporary_env
 from . import aux_bind as _aux_bind, aux_quant as _aux
 from ._state import _STANDALONE_FAST_PATHS
+from .omlx_contracts import ContractError, check_call, check_runtime as _check_runtime
+from .omlx_contracts import loader_matches as _matches, supported_version
 
 _is_int8_linear = _aux_bind.is_int8_linear
 _is_dense_bf16_residual = _aux_bind.is_dense_bf16_residual
 
 _LOG = logging.getLogger("omlx.utq")
-_SUPPORTED_VERSIONS = frozenset({"0.8.7", "0.8.8"})
-_LOADER = "d0642aecde58c2e510fac3aed7ebe8972539661eb0716a051d7bdbebe3e8c6b2"
-
-
-class _PinError(ValueError):
-    """Raised when oMLX version, loader, or runtime hooks drift from the pinned surface."""
-
-
-def _signature(fn: Any) -> str:
-    sig = inspect.signature(fn, follow_wrapped=False)
-    params = [p.replace(annotation=inspect.Parameter.empty) for p in sig.parameters.values()]
-    return str(sig.replace(parameters=params, return_annotation=inspect.Signature.empty))
-
-
-def _check(fn: Any, signature: str, digest: str) -> None:
-    """Pin source as well as live parameters. Reject decorated or rebound lookalikes."""
-    if (_signature(fn) != signature or hasattr(fn, "__signature__") or hasattr(fn, "__wrapped__")
-            or hashlib.sha256(inspect.getsource(fn).encode()).hexdigest() != digest):
-        raise _PinError(f"unexpected {fn.__qualname__} signature or source")
-
-
-def _check_runtime(lang: Any, router: Any) -> None:
-    try:
-        _check(lang.Qwen4ExpDecoderLayer.__call__,
-               "(self, hidden_states, input_ids, mask, cache, position_ids, "
-               "gdn_sink=None, target_verify=False, write=None, defer_write=False, attention_sink=None)",
-               "f6443d46e875e5bff3977761e89976e85d63c0f63e2f43b7e7ee4ac35a3fe627")
-        _check(lang.Qwen3_5MoeSparseMoeBlock.__call__, "(self, x)",
-               "c082a65d7596f947024b93c23e38aa4f4419da641bc8c4977538e112c93e229f")
-        verify = type(lang._VERIFIER)._feed_forward
-        if hasattr(verify, "__wrapped__"):
-            # DFlash and Lightning install one sg8 wrapper before loading the model.
-            # getsource(function) unwraps it, so fingerprint the live code object too.
-            wrapper = hashlib.sha256(inspect.getsource(verify.__code__).encode()).hexdigest()
-            if (not getattr(verify, "_omlx_sg8_swiglu", False)
-                    or hasattr(verify, "__signature__") or _signature(verify) != "(self, feed_forward, x)"
-                    or wrapper != "04727deb4f2290c5b7b94f77ad9ea0182e1f00ab54c3514b7e0286861ec5c5e3"):
-                raise _PinError("unexpected speculative verifier wrapper")
-            verify = verify.__wrapped__
-        _check(verify, "(self, feed_forward, x)",
-               "c19fcc5153be4cbf8c45cd7ab44a7c8ecb1ca6d6df89ccfd1809e102a34ffa2a")
-        _check(router.router_gemv, "(weight)", "4cfb816dea64419c35d02cf1284deb4c29fa192d0588b3f1a0be4d0d9757df06")
-        _check(router.softmax_topk_rows, "(logits, top_k, max_rows=8)",
-               "92c756676b957f867c5c932a98c54ebe233a18d6c88724ebcaab2c762003d413")
-        _check(router.softmax_topk_row, "(logits, top_k)",
-               "41c3c107f778923f67592300c4cdc6922f53bb4f9bcaff4f241987c959ff2f56")
-        _check(router.fused_moe_combine, "(routed, scores, shared, gate)",
-               "20574b931c703eaa675f961204586af9c9d27aa24d9447adc10b649c106f61ba")
-    except AttributeError as exc:
-        raise _PinError(str(exc)) from exc
 
 
 def _resident_table(lang: Any, layers: Any, mx: Any, nn: Any) -> Any:
@@ -89,8 +40,7 @@ def _resident_table(lang: Any, layers: Any, mx: Any, nn: Any) -> Any:
         return None  # nf4_ple_gs64 residency is chosen at load time (UTQ_MLX_RESIDENT_PLE).
     if getattr(embedding, "fused", None) is not None:
         raise ValueError("resident PLE needs oMLX SSD offload disabled and unfused FP8 shards")
-    _check(lang.ShardedEmbedding.__call__, "(self, indices, column_ranges=None)",
-           "881209b3a08d5f5e3d3d0f0d4b8763c29cc8a136d4ac4fce2ef8027575de6a8a")
+    check_call(lang.ShardedEmbedding.__call__, 2, "column_ranges")
     if len(shards) != 128 or any(type(shard) is not OffloadedFP8NGramEmbedding for shard in shards):
         raise ValueError("expected 128 FP8 PLE shards")
     size = sum(shard._rows.nbytes for shard in shards)
@@ -123,20 +73,18 @@ def _resident_table(lang: Any, layers: Any, mx: Any, nn: Any) -> Any:
 
 def _gdn_plans(lang: Any, layers: Any, mx: Any, linear_type: type) -> list[Any]:
     """Seed oMLX's checked per-layer caches with UTQ input projections and dense gates."""
-    from omlx.patches import live_rows, module_cache, qwen35_gdn_prework as gdn, row_exact_gemv
+    import omlx
+
+    # The private tuples have no named fields or layout capability to inspect.
+    if getattr(omlx, "__version__", None) not in ("0.8.7", "0.8.8"):
+        return []
+    from omlx.patches import qwen35_gdn_prework as gdn, row_exact_gemv
 
     from .exact_verify import utq_exact_verify_linears
 
-    for mod, digest in (
-        (lang, "7e5e613a0309573a51bd62d8cc27a1aad926a30c1b024afc1d2665fd99ebbc91"),
-        (lang.hc_fused, "a1e069bd774174ae3f08601c040fee40941586043539ea6af80ea7c295ca8381"),
-        (live_rows, "29a0cfbea164400b2b0c2362c467e4da53e9d5d83413a9b497d1739ae8bc13ae"),
-        (row_exact_gemv, "625f772fea3fffef5d1a95c27479a3e03dc9f50fdba1eb121df301a547ed342d"),
-        (module_cache, "0116332ad2aac18aa508146ebbb849541b6f539241ddaf06d4603feefb65c7f1"),
-        (gdn, "b179e784c9ca4a8386d48011c876ab0b9850b6f1f3576485cbab89c183f3c5e6"),
-    ):
-        if hashlib.sha256(inspect.getsource(mod).encode()).hexdigest() != digest:
-            raise _PinError("unexpected oMLX Qwen4 runtime source")
+    check_call(gdn._qwen4_gdn_geometry_ok, 1)
+    check_call(gdn._canonical_dense_projection, 4)
+    check_call(row_exact_gemv.linear, 2)
 
     plans = []
     for layer in layers:
@@ -202,7 +150,7 @@ def _gdn_plans(lang: Any, layers: Any, mx: Any, linear_type: type) -> list[Any]:
 
 
 class _VerifyMoE:
-    """Only the pinned, instance-local replacement implements this marker."""
+    """Only the checked, instance-local replacement implements this marker."""
 
 
 def _hook_verifier(verifier: Any) -> Any:
@@ -211,7 +159,7 @@ def _hook_verifier(verifier: Any) -> Any:
     if getattr(verifier._feed_forward, "_utq_verify", None) is _VerifyMoE:
         return
     if "_feed_forward" in vars(verifier):
-        raise _PinError("unexpected instance verifier")
+        raise ContractError("unexpected instance verifier")
 
     def dispatch(feed_forward, x):
         if isinstance(feed_forward, _VerifyMoE):
@@ -246,14 +194,14 @@ def _install(model: Any) -> Any:
     from . import UTQMLXLinear, UTQMLXPerExpertSwitchGLU, UTQMLXSwitchGLU
     from .dual_rate import DualRate
     from .exact_verify import _prefill_aware_model
-    from .shared_expert import SharedExpertPlan
+    from .shared_expert import SharedExpertPlan, _probe_matches
 
     _check_runtime(lang, router)
     lm = model.language_model
     if type(lm) is not lang.LanguageModel:
         raise ValueError("unexpected Qwen4 language model")
-    _check(lang.LanguageModel.__call__, "(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs)",
-           "d1ff4ff16ce7535deec24fceb6558ecbbfa4a8e35284bc64489f0180628eb1e0")
+    check_call(live_rows.paused, 0)
+    check_call(cached_per_module, 3, "depth")
     exact_rows = ContextVar("omlx_exact_rows", default=True)
 
     layers = lm.model.layers
@@ -267,10 +215,10 @@ def _install(model: Any) -> Any:
 
     class Routed(nn.Module):
         # No projection handles: oMLX's affine gather path cannot consume UTQ shards.
-        def __init__(self, switch):
+        def __init__(self, switch, top_k):
             super().__init__()
             self.original = switch
-            self.plan = (DualRate(switch) if type(switch) is UTQMLXPerExpertSwitchGLU
+            self.plan = (DualRate(switch, top_k=top_k) if type(switch) is UTQMLXPerExpertSwitchGLU
                          and env_bool("UTQ_MLX_DUAL_RATE", True) else None)
 
         def __call__(self, x, indices):
@@ -289,7 +237,7 @@ def _install(model: Any) -> Any:
             self.gate = block.gate
             self.shared_expert = block.shared_expert
             self.shared_expert_gate = block.shared_expert_gate
-            self.switch_mlp = Routed(block.switch_mlp)
+            self.switch_mlp = Routed(block.switch_mlp, block.top_k)
             self._shared_plan = (
                 SharedExpertPlan.try_create(block, UTQMLXLinear, nn.Linear)
                 if self.switch_mlp.plan is not None and env_bool("UTQ_MLX_SHARED_FUSED", True)
@@ -341,7 +289,8 @@ def _install(model: Any) -> Any:
                 return composed(self, x)
             indices, scores = routing
             routed = self["switch_mlp"](x, indices)
-            if shared_w is not None and self._shared_plan is not None:
+            if (shared_w is not None and self._shared_plan is not None
+                    and scores.dtype == routed.dtype == mx.bfloat16):
                 return self._shared_plan.run(x, routed, scores, shared_w)
             shared = self["shared_expert"](x)
             gate = (self["shared_expert_gate"](x) if x.shape[1] == 1
@@ -352,7 +301,7 @@ def _install(model: Any) -> Any:
             return (routed * scores[..., None]).sum(axis=-2) + mx.sigmoid(gate) * shared
 
     class UTQResidual(lang.Qwen4ExpGatedResidual):
-        """Trace the pinned hyper-connection after its first eager kernel validation."""
+        """Trace the checked hyper-connection after its first eager kernel validation."""
 
         def __call__(self, hyper_input, target_verify=False, write=None):
             if (hyper_input.ndim != 3 or hyper_input.shape[0] != 1 or hyper_input.dtype != mx.bfloat16
@@ -414,7 +363,17 @@ def _install(model: Any) -> Any:
             if skey not in tested_shared:
                 tested_shared.add(skey)
                 splan.verify(original)
+            else:
+                splan.verify_shared(original)
             shared_layers += 1
+    # A compatible Python signature alone cannot establish route ordering,
+    # score normalization or the scalar gate convention.
+    _, original, candidate = replacements[0]
+    probe = ((mx.arange(2048) % 31 - 15) * 0.0625).astype(mx.bfloat16).reshape(1, 1, 2048)
+    ref = original(probe)
+    got = candidate._route(probe, None)
+    if not _probe_matches(mx, got, ref):
+        raise ValueError("oMLX routed MoE probe disagrees with the original block")
     plans = _gdn_plans(lang, layers, mx, UTQMLXLinear)
     resident = _resident_table(lang, layers, mx, nn)
 
@@ -480,85 +439,95 @@ def get_omlx_install_stats() -> dict[str, Any]:
 
 
 def _is_trusted_dir(name: str | Path) -> bool:
-    raw = env_str("UTQ_OMLX_TRUST_DIR")
-    if not raw:
-        return False
+    entries = (env_str("UTQ_OMLX_TRUST_DIR") or "").split(os.pathsep)
     target = Path(name).resolve()
-    for entry in raw.split(os.pathsep):
-        cleaned = entry.strip()
-        if cleaned and Path(cleaned).expanduser().resolve() == target:
-            return True
-    return False
+    return any(Path(entry.strip()).expanduser().resolve() == target for entry in entries if entry.strip())
 
 
 def _is_help_request(arguments: list[str]) -> bool:
-    for arg in arguments:
-        if arg == "--":
-            return False
-        if arg in ("-h", "--help"):
-            return True
-    return False
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    return any(arg in ("-h", "--help") for arg in options)
 
 
 def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any:
-    enabled = env_bool("UTQ_OMLX_FUSED", True)
-    warned = False
+    requested = env_bool("UTQ_OMLX_FUSED", True)
+    disabled: dict[str, str] = {}
 
-    def disable(reason: Any) -> None:
-        nonlocal enabled, warned
-        enabled = False
-        _set_install_stats(fused_enabled=False, skip_reason=str(reason))
-        if not warned:
-            _LOG.warning("UTQ oMLX fusion disabled (%s). Using stock utq.mlx.", reason)
-            warned = True
+    def disable(family: str, reason: Any) -> None:
+        if family not in disabled:
+            disabled[family] = str(reason)
+            _LOG.warning("UTQ oMLX fusion disabled for %s (%s).", family, reason)
+        _set_install_stats(fused_enabled=False, skip_reason=disabled[family])
 
-    if enabled:
-        try:
-            if version not in _SUPPORTED_VERSIONS:
-                raise _PinError(f"expected oMLX 0.8.7/0.8.8, got {version}")
-            _check(original, "(model_name, *, is_vlm)", _LOADER)
-        except Exception as exc:
-            disable(exc)
-    else:
-        _set_install_stats(fused_enabled=False, skip_reason="disabled via UTQ_OMLX_FUSED=0")
+    compatible = _matches(original)
+    enabled = requested and supported_version(version) and compatible
+    signature = inspect.signature(original) if compatible else None
+    if not enabled:
+        _set_install_stats(fused_enabled=False, skip_reason="incompatible loader" if requested else "UTQ_OMLX_FUSED=0")
 
     @functools.wraps(original)
     def dispatch(*args: Any, **kwargs: Any) -> Any:
-        name = args[0] if args else kwargs.get("model_name")
-        if (not isinstance(name, (str, Path)) or len(args) > 1 or "is_vlm" not in kwargs
-                or not (Path(name) / "utq_config.json").is_file()):
+        if signature is not None:
+            try:
+                supplied = signature.bind(*args, **kwargs).arguments
+            except TypeError:
+                return original(*args, **kwargs)
+            for key in supplied.keys() - {"model_name", "is_vlm"}:
+                default = signature.parameters[key].default
+                value = supplied[key]
+                if value is default:
+                    continue
+                try:
+                    if type(value) is type(default) and (value == default) is True:
+                        continue
+                except (TypeError, ValueError, RuntimeError):
+                    pass
+                return original(*args, **kwargs)
+            name, is_vlm = supplied["model_name"], supplied["is_vlm"]
+        elif len(args) <= 1 and "is_vlm" in kwargs:
+            name, is_vlm = args[0] if args else kwargs.get("model_name"), kwargs["is_vlm"]
+        else:
             return original(*args, **kwargs)
-        is_vlm = kwargs["is_vlm"]
+        if not isinstance(name, (str, Path)) or not (Path(name) / "utq_config.json").is_file():
+            return original(*args, **kwargs)
         if is_vlm:
             from . import omlx_ds41
             if omlx_ds41.is_ds41_checkpoint(name):
+                fused = enabled and "DeepSeek-V4.1" not in disabled
+                if requested and not fused:
+                    disable("DeepSeek-V4.1", f"unverified oMLX {version} loader")
                 try:
-                    return omlx_ds41.load_omlx_deepseek_v41(name, version=version, fused=enabled, hooks=hooks)
-                except _PinError as exc:
-                    disable(exc)
-                    if not getattr(exc, "core", False):
+                    return omlx_ds41.load_omlx_deepseek_v41(name, version=version, fused=fused, hooks=hooks)
+                except ContractError as exc:
+                    disable("DeepSeek-V4.1", exc)
+                    if fused and not exc.core:
                         try:
                             return omlx_ds41.load_omlx_deepseek_v41(name, version=version, fused=False, hooks=hooks)
-                        except _PinError as exc2:
-                            disable(exc2)
+                        except ContractError as exc2:
+                            disable("DeepSeek-V4.1", exc2)
         from . import load
         token = _STANDALONE_FAST_PATHS.set(False)
         try:
             loaded = load(name, backend="mlx_vlm" if is_vlm else "mlx_lm", trust_remote_code=_is_trusted_dir(name))
         finally:
             _STANDALONE_FAST_PATHS.reset(token)
-        if is_vlm and enabled:
+        config = getattr(loaded[0], "config", None)
+        kind = config.get("model_type") if isinstance(config, dict) else getattr(config, "model_type", None)
+        qwen4 = is_vlm and (kind or getattr(loaded[0], "model_type", None)) in ("qwen4_moe", "qwen4_exp")
+        if qwen4 and requested and (not enabled or "Qwen4" in disabled):
+            disable("Qwen4", f"unverified oMLX {version} loader")
+        elif qwen4 and enabled:
             try:
                 restore = _install(loaded[0])
                 if restore is not None and hooks is not None:
                     hooks.callback(restore)
-            except _PinError as exc:
-                disable(exc)
+            except ContractError as exc:
+                disable("Qwen4", exc)
             except Exception as exc:
                 _set_install_stats(fused_enabled=False, skip_reason=str(exc))
                 _LOG.warning("UTQ oMLX fusion skipped for %s (%s). Using stock utq.mlx.", Path(name).name, exc)
         else:
-            _set_install_stats(fused_enabled=False, skip_reason="non-VLM model" if not is_vlm else "fusion disabled")
+            _set_install_stats(fused_enabled=False, skip_reason="non-VLM model" if not is_vlm else "stock loader")
         return loaded
 
     dispatch._utq_fused_enabled = enabled
@@ -578,7 +547,10 @@ def serve(args: Any) -> int:
             sys.argv = saved
     engram_dir, omlx_args = extract_omlx_engram_dir_arg(raw_args)
     import omlx
-    from omlx.utils import model_loading
+    try:
+        from omlx.utils import model_loading
+    except ImportError:
+        model_loading = None
     with ExitStack() as hooks:
         if engram_dir is not None:
             hooks.enter_context(temporary_env({"UTQ_ENGRAM_DIR": str(Path(engram_dir).expanduser())}))

@@ -10,7 +10,8 @@ import json
 import pathlib
 from typing import Any, Callable
 
-from .env import env_bool, env_int, env_str
+from .cuda_fp8 import resolve_dense_prefill_mode, resolve_moe_prefill_mode
+from .env import env_bool, env_int
 from .paths import require_safe_rel_path
 
 
@@ -27,16 +28,13 @@ def default_moe_prefill_threshold() -> int:
 
 
 def default_moe_prefill_mode() -> int:
-    """Resolve `UTQ_MOE_PREFILL_MODE` (`bf16` default -> 2, `int8` -> 1)."""
-    raw = env_str("UTQ_MOE_PREFILL_MODE")
-    if raw is None:
-        return 2
-    low = raw.lower()
-    if low == "bf16":
-        return 2
-    if low == "int8":
-        return 1
-    raise ValueError(f"Invalid UTQ_MOE_PREFILL_MODE={raw!r} (expected 'bf16' or 'int8')")
+    """Resolve `UTQ_MOE_PREFILL_MODE` (`bf16` default -> 2, `int8` -> 1, `fp8` -> 4, `auto`)."""
+    return resolve_moe_prefill_mode(vllm_serving=False)
+
+
+def default_dense_prefill_mode() -> int:
+    """Resolve `UTQ_DENSE_PREFILL_MODE` (`bf16` default -> 1, `fp8` -> 4, `auto`)."""
+    return resolve_dense_prefill_mode(vllm_serving=False)
 
 
 def materialize_embedding_requested() -> bool:
@@ -382,6 +380,7 @@ __all__ = [
     "bind_tied_lm_head",
     "build_fused_dense_plan",
     "code_to_dtype",
+    "default_dense_prefill_mode",
     "default_moe_prefill_mode",
     "default_moe_prefill_threshold",
     "default_prefill_threshold",

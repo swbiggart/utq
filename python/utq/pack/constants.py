@@ -61,6 +61,14 @@ def encoder_tags_equivalent(tags: Iterable[str]) -> bool:
     return any(norm.issubset(grp) for grp in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS)
 
 
+def compatible_pool_tags(tag: str) -> tuple[str, ...]:
+    """Prefer the exact pool key, then registered alternatives from a single backend."""
+    for group in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS:
+        if tag in group and all(t.startswith("metal_") == tag.startswith("metal_") for t in group):
+            return tuple(t for t in reversed(group) if t != tag)
+    return ()
+
+
 def canonical_equivalent_encoder_tag(tags: Iterable[str]) -> str:
     """Return the sole tag, or highest shared-release-ranked tag from a verified group; else fail closed."""
     raw = [str(t).strip() if t is not None else "" for t in tags]

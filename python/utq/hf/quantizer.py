@@ -9,6 +9,7 @@ from typing import Any
 from .._core.cuda_binders import bind_tied_lm_head, swap_hf_moe_modules
 from .._core.model_specs import is_visual_key
 from .._core.paths import require_safe_rel_path
+from ..pack import UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_NF4_MTP_GS64, UTQ_FEATURE_NF4_PLE_GS64
 from .config import _make_config_class, _resolve_transformers_bases
 from .helpers import (
     _UTQ_PACKED_SUFFIXES,
@@ -24,8 +25,15 @@ from .helpers import (
     _should_skip_module,
     validate_utq_checkpoint_dir,
 )
-
-from ..pack import UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_NF4_MTP_GS64, UTQ_FEATURE_NF4_PLE_GS64
+from .model_paths import (
+    _check_attention_projection,
+    _has_visual_submodule,
+    _mapped_name,
+    _passthrough_keys,
+    _resolve_skeleton_submodule,
+    _skeleton_path_candidates,
+    _validate_aliased_passthrough,
+)
 
 _QUANTIZER_UNSUPPORTED_AUX_FEATURES: frozenset[str] = frozenset({
     UTQ_FEATURE_INT8_GS64,
@@ -112,11 +120,9 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
                 if isinstance(utq_cfg, dict) and isinstance(utq_cfg.get("tensors"), dict):
                     tensors = utq_cfg["tensors"]
                     pfx = param_name[: -len(".scales")]
-                    if pfx in tensors or pfx in getattr(self, "_loaded_prefixes", set()):
-                        return True
-                    if pfx.startswith("model.") and f"model.language_model.{pfx[len('model.'):]}" in tensors:
-                        return True
-                    return False
+                    return pfx in self._loaded_prefixes or any(
+                        candidate in tensors for candidate in _skeleton_path_candidates(pfx, self._strip_lm_prefix)
+                    )
             return True
 
         def param_element_size(self, model: Any, param_name: str, param: Any) -> float:
@@ -142,7 +148,6 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
             set_sub = hf_mod._set_submodule
             group_moe = hf_mod._group_moe_triplets
             parse_moe_idx = hf_mod._parse_unique_moe_layer_indices
-            resolve_skel = getattr(hf_mod, "_resolve_skeleton_submodule", None)
             patch_ml = getattr(hf_mod, "_patch_modulelist_moe_parent", None)
 
             qcfg = self.quantization_config
@@ -177,7 +182,7 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
             out_dtype = req_dtype if isinstance(req_dtype, torch.dtype) else torch.bfloat16
             self._target_device, self._target_dtype = dev, out_dtype
 
-            is_text_only_model = get_sub(model, "visual") is None and get_sub(model, "model.visual") is None
+            is_text_only_model = not _has_visual_submodule(model)
             strip_lm_prefix = (
                 any(k.startswith("model.language_model.") for k in tensors_cfg)
                 and get_sub(model, "model.language_model") is None
@@ -186,9 +191,7 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
             self._strip_lm_prefix, self._is_text_only_model = strip_lm_prefix, is_text_only_model
 
             def _map_name(name: str) -> str:
-                if strip_lm_prefix and name.startswith("model.language_model."):
-                    return "model." + name[len("model.language_model.") :]
-                return name
+                return _mapped_name(model, name, strip_lm_prefix)
 
             try:
                 cuda_rt = cuda_rt_cls(
@@ -204,6 +207,7 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
 
             skip_list = qcfg.modules_to_not_convert
             tied_embed_entry: tuple[str, dict[str, Any]] | None = None
+            aliases: dict[str, str] = {}
             loaded_key_prefixes: set[str] = set()
             extra_utq_keys: set[str] = set()
 
@@ -221,15 +225,18 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
 
             # 1. Replace quantized dense & embedding modules directly on CUDA
             for pfx, tinfo in non_moe_entries:
-                mod_path = _map_name(pfx)
+                resolved = _resolve_skeleton_submodule(model, pfx, strip_lm_prefix, is_moe=False)
+                mod_path, target_mod = resolved if resolved is not None else (_map_name(pfx), None)
                 if _should_skip_module(mod_path, pfx, skip_list):
                     continue
-                target_mod = get_sub(model, mod_path)
                 if target_mod is None:
                     if is_text_only_model and is_visual_key(pfx):
                         continue
                     raise KeyError(f"UTQ tensor {pfx!r} (mapped to {mod_path!r}) not found in model skeleton")
 
+                _check_attention_projection(model, mod_path, target_mod)
+                if mod_path != pfx:
+                    aliases[pfx] = mod_path
                 self._expected_prefixes.add(pfx)
                 shard_p = require_safe_rel_path(mdir, str(tinfo["shard"]), "hf quantizer shard")
                 kind, cid, rx2 = str(tinfo["kind"]), int(tinfo["codebook_id"]), int(tinfo["bpw_x2"])
@@ -255,6 +262,10 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
                             f"UTQ embedding {pfx!r} shape {(emb_mod.num_embeddings, emb_mod.embedding_dim)} != "
                             f"model {(int(target_mod.num_embeddings), int(target_mod.embedding_dim))}"
                         )
+                    if type(target_mod) is not nn.Embedding:
+                        from .embedding import attach_embedding_post_transform
+
+                        attach_embedding_post_transform(emb_mod, target_mod)
                     set_sub(model, mod_path, emb_mod)
                     self._loaded_prefixes.add(pfx)
                     self._replaced_modules.add(mod_path)
@@ -262,6 +273,8 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
                     if tinfo.get("tied_weights") is True or _config_tie_word_embeddings(getattr(model, "config", None)):
                         tied_embed_entry = (pfx, tinfo)
                 elif kind == "dense":
+                    if isinstance(target_mod, nn.Embedding):
+                        raise ValueError(f"UTQ dense tensor {pfx!r} cannot replace an nn.Embedding module")
                     has_bias = getattr(target_mod, "bias", None) is not None
                     lin_mod = utq_lin_cls.from_cuda_shard(
                         cuda_rt, shard_p, pfx, rate_x2=rx2, cb_id=cid, orig_shape=orig_sh,
@@ -293,32 +306,35 @@ def _make_quantizer_class(quant_base: type, has_transformers: bool) -> type:
             if moe_groups:
                 moe_layer_indices = parse_moe_idx(moe_groups)
 
-                def _on_moe_replaced(_epfx: str, mpath: str, grp: dict[str, tuple[str, dict[str, Any]]]) -> None:
+                def _on_moe_replaced(epfx: str, mpath: str, grp: dict[str, tuple[str, dict[str, Any]]]) -> None:
+                    if mpath != epfx:
+                        aliases[epfx] = mpath
                     for sub_pfx, sub_info in grp.values():
                         self._expected_prefixes.add(sub_pfx)
                         self._loaded_prefixes.add(sub_pfx)
                         _record_keys(sub_pfx, _map_name(sub_pfx), sub_info)
                     self._replaced_modules.add(mpath)
 
-                res_fn = (
-                    (lambda m, p: resolve_skel(m, p, strip_lm_prefix, is_moe=True))
-                    if callable(resolve_skel)
-                    else None
-                )
                 swap_hf_moe_modules(
                     model, mdir, cuda_rt, moe_groups, moe_layer_indices,
                     map_name=_map_name, get_submodule=get_sub, set_submodule=set_sub,
                     moe_cls=utq_moe_cls,
                     resolve_activation_fn=lambda _p, ginfo: _derive_activation_spec(qcfg, model, utq_cfg, ginfo),
-                    resolve_target_fn=res_fn, patch_modulelist_fn=patch_ml,
+                    resolve_target_fn=lambda m, p: _resolve_skeleton_submodule(m, p, strip_lm_prefix, is_moe=True),
+                    patch_modulelist_fn=patch_ml,
                     hf_cfg=getattr(model, "config", None),
                     should_skip_fn=lambda mp, ep: _should_skip_module(mp, ep, skip_list),
                     prefill_threshold=qcfg.prefill_threshold,
                     on_replaced=_on_moe_replaced,
                 )
 
+            if aliases:
+                passthrough_set = _passthrough_keys(mdir, utq_cfg)
+                _validate_aliased_passthrough(model, aliases, passthrough_set, is_text_only_model=is_text_only_model)
+            else:
+                passthrough_set = set(utq_cfg.get("passthrough_tensors") or ())
+
             # 3. Tie `lm_head` directly to `embed_tokens`'s CUDA handle when word embeddings are tied
-            passthrough_set = set(utq_cfg.get("passthrough_tensors") or ())
             if (
                 tied_embed_entry is not None
                 and "lm_head" not in tensors_cfg

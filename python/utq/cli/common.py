@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import sys
+from typing import Any
 
 from .._cli_util import (
     CliUsageError,
@@ -19,42 +20,84 @@ from ..allocate import bpw_to_bpw_x2
 PRESET_DEFAULTS: dict[str, tuple[int, int]] = {
     # preset -> (block_ldl, warm_steps)
     "fast": (1, 32),
-    "balanced": (8, 64),
+    "balanced": (8, 128),
     "quality": (8, 128),
+    "max": (8, 128),
 }
+
+PRESET_EXTENDED_DEFAULTS: dict[str, dict[str, Any]] = {
+    "fast": {
+        "block_ldl": 1,
+        "warm_steps": 32,
+        "default_mode": "standard",
+        "default_max_docs": 64,
+        "default_pv_preset": "fast",
+    },
+    "balanced": {
+        "block_ldl": 8,
+        "warm_steps": 128,
+        "default_mode": "standard",
+        "default_max_docs": 64,
+        "default_pv_preset": "balanced",
+    },
+    "quality": {
+        "block_ldl": 8,
+        "warm_steps": 128,
+        "default_mode": "standard",
+        "default_max_docs": 64,
+        "default_pv_preset": "balanced",
+    },
+    "max": {
+        "block_ldl": 8,
+        "warm_steps": 128,
+        "default_mode": "standard",
+        "default_max_docs": 1568,
+        "default_pv_preset": "thorough",
+    },
+}
+
+
+def resolve_preset_defaults(preset: str) -> dict[str, Any]:
+    """Return extended defaults for `preset` (`fast`, `balanced`, `quality`, or `max`)."""
+    key = str(preset or "balanced").strip().lower()
+    if key not in PRESET_EXTENDED_DEFAULTS:
+        raise CliUsageError(
+            f"unsupported --preset {preset!r}: expected one of {', '.join(PRESET_EXTENDED_DEFAULTS)}"
+        )
+    return dict(PRESET_EXTENDED_DEFAULTS[key])
 
 _CANONICAL_CMD_MAP: dict[str, str] = {}
 
 _INSTALL_HINTS: dict[str, str] = {
     "quantize": (
-        'Install quantization extras with: pip install "utq[quant]" '
-        "(requires NVIDIA CUDA Toolkit / nvcc on CUDA hosts, or Apple Command Line Tools "
-        "`xcode-select --install` on Apple Silicon Macs)."
+        'Install quantization extras with pip install "utq[quant]" '
+        "to use the bundled encoder. Source builds need the CUDA Toolkit with nvcc "
+        "or Apple Command Line Tools on Apple Silicon."
     ),
     "build-encoder": (
-        'Install quantization extras with: pip install "utq[quant]" '
-        "and ensure NVIDIA CUDA Toolkit (nvcc) is installed or set UTQ_CUDA_ENCODER_LIB."
+        'Install quantization extras with pip install "utq[quant]" '
+        "and use the bundled encoder or set UTQ_CUDA_ENCODER_LIB. Source builds require the CUDA Toolkit with nvcc."
     ),
     "calibrate": (
-        'Install calibration extras with: pip install "utq[hf]" '
-        "(also requires NVIDIA CUDA Toolkit / nvcc for GPU quantization)."
+        'Install calibration extras with pip install "utq[hf]". '
+        "Inline CUDA encoding uses the bundled encoder. Only source builds need nvcc."
     ),
     "eval": (
         'Install evaluation extras with: pip install "utq[hf]" '
         "(note: 'utq compare' runs in pure Python stdlib without PyTorch)."
     ),
     "tune": (
-        'Install tuning extras with: pip install "utq[hf]" datasets '
-        "(datasets is required for --dataset pv-mix; CUDA Toolkit / nvcc for discrete PV updates)."
+        'Install tuning extras with pip install "utq[hf]" datasets. '
+        "The --dataset pv-mix option needs datasets. Only CUDA source builds need nvcc."
     ),
     "tune run": (
-        'Install tuning extras with: pip install "utq[hf]" datasets '
-        "(datasets is required for --dataset pv-mix; CUDA Toolkit / nvcc for discrete PV updates)."
+        'Install tuning extras with pip install "utq[hf]" datasets. '
+        "The --dataset pv-mix option needs datasets. Only CUDA source builds need nvcc."
     ),
     "tune build-corpus": 'Install corpus extras with: pip install "utq[hf]" datasets (for --dataset pv-mix).',
     "convert": (
-        'Install conversion extras with: pip install "utq[hf]" '
-        "(requires NVIDIA CUDA Toolkit / nvcc on CUDA hosts, or Apple Command Line Tools on Apple Silicon Macs)."
+        'Install conversion extras with pip install "utq[hf]" to use the bundled encoder. '
+        "Source builds need nvcc or Apple Command Line Tools."
     ),
     "index stats": 'Install PyTorch/safetensors extras with: pip install "utq[hf]" for --ref-dir dequant-diff stats.',
     "trace-router": 'Install calibration extras with: pip install "utq[hf]".',
@@ -102,8 +145,11 @@ Index & Mix:
   mix              Combine source checkpoints from a saved recipe or a UTQ Index + memory budget
 
 Inspect & Verify:
+  discover         Review local checkpoint headers and sign or verify code approvals
   inspect          Inspect a utq.v1 .safetensors shard header and alignment
   verify           Verify a utq.v1 shard or checkpoint directory
+  publish          Check and optionally upload a conversion to the Hub
+  reproduce        Verify a conversion recipe and checkpoint hashes
   card             Generate a Hugging Face model card (README.md) for a complete checkpoint
 
 Evaluate:
@@ -121,7 +167,7 @@ Apple Silicon:
 
 Developer:
   codebooks        Verify and print canonical codebook LUT SHA-256 hashes
-  build-encoder    Build and cache libutq_enc.so for the local CUDA GPU
+  build-encoder    Locate the CUDA encoder or build and cache it from source
   completion       Generate shell completion scripts for bash, zsh, or fish
 
 Run 'utq COMMAND --help' for command-specific options and examples.
@@ -283,7 +329,9 @@ def _format_missing_dep_error(cmd_name: str, exc: BaseException) -> str:
     pkg = getattr(exc, "name", None)
     if not pkg and getattr(exc, "__cause__", None) is not None:
         pkg = getattr(exc.__cause__, "name", None)
-    if pkg == "mlx_vlm":
+    if pkg == "huggingface_hub":
+        hint = 'Install Hub support with pip install "utq[hub]".'
+    elif pkg == "mlx_vlm":
         hint = (
             'Install Apple Silicon MLX VLM extras with: pip install "utq[mlx,vlm]" '
             "(requires Python 3.11+ on Apple Silicon)."
@@ -341,6 +389,7 @@ def _emit_cli_error(
 
 __all__ = [
     "PRESET_DEFAULTS",
+    "PRESET_EXTENDED_DEFAULTS",
     "_CANONICAL_CMD_MAP",
     "_INSTALL_HINTS",
     "_METAL_TOOLCHAIN_ERR_RX",
@@ -353,4 +402,5 @@ __all__ = [
     "_parse_layer_spec",
     "_resolve_preset",
     "_validate_rate_spec_syntax",
+    "resolve_preset_defaults",
 ]

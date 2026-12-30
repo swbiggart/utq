@@ -22,6 +22,7 @@ from ._rate_compat import (
     validate_index_doc_compat as validate_index_doc, validate_stats_doc_compat as validate_stats_doc,
     verify_shard_compat as verify_utq_safetensors, verify_shard_header_compat as verify_utq_safetensors_header,
 )
+from ._expert_hashes import build_expert_hash_sidecar
 from ._helpers import (
     _HEX64_RX, _check_shard_gu_signs_shared, _compute_validated_base_dir_sha, _list_utq_candidate_shards,
     _resolve_auth_token, _verify_base_dir_identity, _verify_declared_wfp,
@@ -302,6 +303,7 @@ def build_utq_index(
     source_specs: list[str | pathlib.Path],
     *,
     out_path: str | pathlib.Path,
+    expert_hashes_out: str | pathlib.Path | None = None,
     base_model: str | None = None,
     base_dir: str | pathlib.Path | None = None,
     base_manifest_sha256: str | None = None,
@@ -322,6 +324,8 @@ def build_utq_index(
         p = pathlib.Path(str(raw)).expanduser()
         if p.is_dir():
             inspected.append(_inspect_local_source(p.resolve()))
+        elif expert_hashes_out is not None:
+            raise ValueError("--expert-hashes-out requires local sources")
         else:
             inspected.append(_inspect_hf_source(str(raw), hf_token=hf_token))
 
@@ -475,6 +479,8 @@ def build_utq_index(
         doc["domain_profiles"] = domain_profiles
 
     validate_index_doc(doc)
+    if expert_hashes_out is not None:
+        doc["expert_hashes_sha256"] = build_expert_hash_sidecar(sources_clean, expert_hashes_out, index_path=out_path)
     doc["index_sha256"] = canonical_json_sha256(doc)
     write_json_atomic(pathlib.Path(out_path), doc)
     return doc

@@ -288,7 +288,7 @@ class TestContentBoundReuseAndStrictHessianGuard(unittest.TestCase):
     def test_rtn_fallback_shard_rejected_by_strict_hessian_resume_and_pool(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            pfx = "model.layers.0.self_attn.q_proj"
+            pfx = "model.layers.0.self_attn.o_proj"
             pool_dir = root / "pool"
             pool_dir.mkdir()
             shard_p = root / "model-utq-L000.safetensors"

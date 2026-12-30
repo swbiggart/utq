@@ -30,6 +30,7 @@ from .shard_prov import (
     verify_pool_shard_integrity,
     write_text_atomic,
 )
+from .target_coverage import select_unindexed_safetensors
 
 MODEL_METADATA_FILES: tuple[str, ...] = (
     "config.json",
@@ -228,8 +229,8 @@ def _scan_checkpoint_shard_keys(model_dir: pathlib.Path) -> dict[str, list[str]]
             for tname, sname in sorted(wmap.items()):
                 shard_map.setdefault(str(sname), []).append(str(tname))
             return shard_map
-    for sp in sorted(model_dir.glob("*.safetensors")):
-        safe_sp = require_safe_rel_path(model_dir, sp.name, "weight_content_fingerprint")
+    for sname in select_unindexed_safetensors(model_dir):
+        safe_sp = require_safe_rel_path(model_dir, sname, "weight_content_fingerprint")
         if safe_sp.is_file():
             hdr, _, _ = read_safetensors_header(safe_sp)
             shard_map[safe_sp.name] = sorted(k for k in hdr if k != "__metadata__")

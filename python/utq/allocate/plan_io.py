@@ -7,13 +7,14 @@ import json
 import pathlib
 from typing import Any
 
+from .._core.paths import unique_object
 from ..pack import default_codebook_for_bpw_x2
 
 
 def load_utq_plan(plan_path: str | pathlib.Path) -> dict[str, Any]:
     """Load and validate a `utq.plan.v1` JSON plan file."""
     p = pathlib.Path(plan_path)
-    obj = json.loads(p.read_text(encoding="utf-8"))
+    obj = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     if obj.get("schema_version") != "utq.plan.v1":
         raise ValueError(f"{p}: unsupported plan schema_version={obj.get('schema_version')!r}")
     if not isinstance(obj.get("layers"), dict) or not obj["layers"]:
@@ -84,6 +85,8 @@ def shard_pool_key(
     encoder_tag: str = "",
     cal_sig: str = "",
     weight_content_fp: str = "",
+    exclude_proj: str = "",
+    quant_mode: str = "",
 ) -> str:
     """Deterministic 16-hex content key for `--shard-pool` reuse across budget tiers."""
     payload = {
@@ -108,6 +111,8 @@ def shard_pool_key(
         "cal_sig": cal_sig,
         "weight_content_fp": weight_content_fp,
     }
+    if quant_mode:
+        payload.update(exclude_proj=exclude_proj, quant_mode=quant_mode)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 

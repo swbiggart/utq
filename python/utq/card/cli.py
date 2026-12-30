@@ -13,10 +13,12 @@ from .summary import DEFAULT_SPEC_REPO_URL, DEFAULT_X_HANDLE, _fmt_gib
 
 
 def _cmd_card(args: argparse.Namespace) -> int:
+    from .._checkpoint import checkpoint_path, repo_id
+
     out_path = getattr(args, "output", None)
     markdown, summary = generate_model_card(
-        args.dir,
-        repo_id=args.repo_id,
+        checkpoint_path(args.dir),
+        repo_id=repo_id(args.repo_id),
         out_path=out_path,
         license_id=args.license,
         license_name=args.license_name,
@@ -28,7 +30,7 @@ def _cmd_card(args: argparse.Namespace) -> int:
         collection_url=args.collection_url,
         family_table_path=args.family_table,
         eval_report_path=args.eval_report,
-        measured_vram_gib=args.measured_vram_gib,
+        measured_vram_gib=args.measured_vram_gib, gpu=args.gpu, tok_s=args.tok_s, kv_context=args.kv_context,
         strict_align=args.strict_align,
         check_sha256=args.check_sha256,
         allow_empty_passthrough=args.allow_empty_passthrough,
@@ -57,13 +59,15 @@ def register_cli(subparsers: argparse._SubParsersAction[Any]) -> argparse.Argume
         ),
         epilog=(
             "Examples:\n"
+            '  utq card ./model-utq --repo-id org/Model-UTQ --gpu "NVIDIA GeForce RTX 4090" '
+            "--tok-s 42 --kv-context 8192\n"
             "  utq card ./model-utq --repo-id org/Model-UTQ -o ./model-utq/README.md\n"
             "  utq card ./model-utq --repo-id org/Model-UTQ --base-model org/Model --eval-report eval.json\n"
             "  utq card ./model-utq --repo-id org/Model-UTQ "
             "--collection-url https://huggingface.co/collections/org/utq --family-table ./sizes.md"
         ),
     )
-    s_card.add_argument("dir", metavar="DIR", help="Verified complete utq.v1 checkpoint directory")
+    s_card.add_argument("dir", metavar="DIR", help="Complete checkpoint directory or Hub repo ID")
     s_card.add_argument("--repo-id", required=True, help="Hugging Face repository ID (e.g. org/Model-UTQ)")
     s_card.add_argument(
         "-o",
@@ -126,6 +130,9 @@ def register_cli(subparsers: argparse._SubParsersAction[Any]) -> argparse.Argume
         metavar="FILE",
         help="Path to a utq.eval_report.v1 JSON report to embed under Evaluation results",
     )
+    s_card.add_argument("--gpu", help="Exact GPU name for context and throughput measurements")
+    s_card.add_argument("--tok-s", type=float, help="Measured decode tokens per second on --gpu")
+    s_card.add_argument("--kv-context", type=int, help="Usable KV context in tokens on --gpu")
     s_card.add_argument(
         "--measured-vram-gib",
         type=float,

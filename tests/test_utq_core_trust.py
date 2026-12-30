@@ -471,11 +471,10 @@ class TestCorePathContainmentAndOverlay(unittest.TestCase):
     def test_card_license_symlink_containment_blocks_escape_and_allows_hf_blob(self) -> None:
         from utq.card.license import _detect_license_spdx, _find_license_files
 
-        apache_txt = "Apache License\nVersion 2.0, January 2004\n"
-        mit_txt = (
-            "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n"
-            "of this software.\n"
-        )
+        from utq.card.license import _MIT
+
+        apache_txt = (UTQ_ROOT / "LICENSE").read_text(encoding="utf-8")
+        mit_txt = "MIT License\nCopyright (c) 2026 Example\n" + _MIT
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             outside_apache = root / "outside_apache.txt"

@@ -6,6 +6,7 @@ import json
 import pathlib
 from typing import Any
 
+from .._core.cuda_fp8 import dispatch_dense_fused_prefill, resolve_dense_prefill_mode
 from .._core.cuda_ops import UtqCudaRuntime, default_prefill_threshold, run_dense_roofline_bf16
 from ..decode import dequantize_utq_tensor
 from ..pack import verify_utq_safetensors
@@ -103,8 +104,14 @@ class UTQLinear(_torch_nn_module_base()):  # type: ignore[misc]
         bias: Any | None = None,
         prefill_threshold: int | None = None,
     ) -> "UTQLinear":
-        handle, (pad_n, pad_k, orig_n, orig_k) = runtime.load_dense_proj(
-            shard_path, prefix, rate_x2=rate_x2, cb_id=cb_id
+        use_fp8_load = (
+            resolve_dense_prefill_mode(vllm_serving=False) == 4
+            and getattr(runtime, "has_dense_linear_fp8_api", False)
+        )
+        handle, (pad_n, pad_k, orig_n, orig_k) = (
+            runtime.load_dense_proj_fp8(shard_path, prefix)
+            if use_fp8_load
+            else runtime.load_dense_proj(shard_path, prefix, rate_x2=rate_x2, cb_id=cb_id)
         )
         if runtime.has_roofline_dense_api:
             runtime.ensure_dequant_workspace(min_elems=32 * pad_k)
@@ -218,7 +225,12 @@ class UTQLinear(_torch_nn_module_base()):  # type: ignore[misc]
 
         stream_ptr = int(torch.cuda.current_stream(x.device).cuda_stream)
         if x2d.dtype != torch.float32 and self._runtime.has_roofline_dense_api:
-            y_out = run_dense_roofline_bf16(
+            y_fp8 = dispatch_dense_fused_prefill(
+                self._runtime, stream_ptr, x2d, (self._proj_handle,), (0,), (self.out_features,),
+                self.padded_in, self.out_features, self.prefill_threshold,
+                dense_prefill_mode_fn=lambda: resolve_dense_prefill_mode(vllm_serving=False),
+            )
+            y_out = y_fp8 if y_fp8 is not None else run_dense_roofline_bf16(
                 self._runtime,
                 stream_ptr,
                 x2d,

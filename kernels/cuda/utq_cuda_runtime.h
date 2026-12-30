@@ -75,6 +75,20 @@ typedef struct UtqCudaCtx UtqCudaCtx;
 // Return runtime ABI version (`UTQ_CUDA_ABI_VERSION`).
 UTQ_API uint32_t    utq_cuda_abi_version(void);
 
+// Returns 1 for independent routed decode/prefill and main/shared dense scratch.
+// Each pool fences eager uses across streams. Drain these before capture.
+// Each successful captured call freezes its pool's addresses across streams.
+// If a later call in the same capture fails, the pool stays frozen. Discard the failed graph.
+// The caller must order graph replays against other uses of each captured pool,
+// including any side streams forked and rejoined inside a multi-stream graph.
+UTQ_API int utq_cuda_has_disjoint_shared_scratch(void);
+
+// Query a borrowed eager cudaEvent_t under thread-local relaxed capture mode.
+// The caller owns the event and must prevent re-recording or destruction during
+// the query. This neither waits on a stream nor orders graph replay.
+// Returns 1 if complete, 0 if not ready, or -1 on query or capture-mode failure.
+UTQ_API int utq_cuda_event_query_relaxed(void* cuda_event);
+
 // Initialize a UTQ CUDA runtime context bound to `device_id` (0..N-1).
 UTQ_API UtqCudaCtx* utq_cuda_init(int device_id, char* err_buf, size_t err_cap);
 UTQ_API void        utq_cuda_destroy(UtqCudaCtx* ctx);
@@ -174,6 +188,26 @@ UTQ_API int utq_cuda_load_dense_proj(
     size_t err_cap
 );
 
+// Load before capture. The handle selects lane 0 (main) or 1 (shared expert)
+// for every dense entry point. Fused calls require a single lane. Set prepare_linear
+// to 1 for the additional strided linear prefill buffers and BLAS handles.
+// Warm each lane before capture. Streams may change between calls, but order
+// all replays against other uses of that lane, including eager calls.
+UTQ_API int utq_cuda_load_dense_proj_lane(
+    UtqCudaCtx* ctx, const char* shard_path, const char* proj_prefix,
+    uint32_t bpw_x2, uint32_t codebook_id, uint32_t lane, uint32_t prepare_linear,
+    char* err_buf, size_t err_cap
+);
+
+// Same lane and prefill contract, with the tile ranges defined by UtqDenseSliceSpec below.
+// Zero offsets and lengths load the full projection.
+UTQ_API int utq_cuda_load_dense_proj_slice_lane(
+    UtqCudaCtx* ctx, const char* shard_path, const char* proj_prefix,
+    uint32_t req_rate_x2, uint32_t req_cb_id,
+    uint32_t row_lo, uint32_t row_len, uint32_t col_lo, uint32_t col_len,
+    uint32_t lane, uint32_t prepare_linear, char* err_buf, size_t err_cap
+);
+
 UTQ_API int utq_cuda_dense_dims(
     const UtqCudaCtx* ctx,
     int proj_handle,
@@ -183,6 +217,11 @@ UTQ_API int utq_cuda_dense_dims(
     uint32_t* out_orig_k
 );
 
+// All utq_cuda_moe_forward_* calls use separate routed decode and prefill pools,
+// independent of both dense lanes. Device calls use the supplied stream. Eager
+// calls fence each pool across streams. Drain before capture and order replay
+// against all other uses of the same pool, even on a different stream.
+//
 // Host-pointer MoE forward (exact mirror of `utq_metal_moe_forward_f32_ex`).
 // `execution_mode`: `UTQ_EXEC_DECODE` (0), `UTQ_CUDA_MOE_PREFILL_INT8` (1), or `UTQ_CUDA_MOE_PREFILL_BF16` (2).
 // `act_mode`: `UTQ_ACT_SWIGLU` (0), `UTQ_ACT_SWIGLU_CLAMPED` (1), `UTQ_ACT_SWIGLU_GPTOSS` (2),
@@ -466,9 +505,7 @@ UTQ_API int utq_cuda_dense_handle(const UtqCudaCtx* ctx, const char* proj_name);
 // CUDA-Graph capture-safe for decode and exact paths (`m <= 64`, `UTQ_EXEC_DECODE`, or `UTQ_CUDA_DENSE_DECODE_EXACT`)
 // after `utq_cuda_load_dense_bundle` / `utq_cuda_load_dense_bundle_slices`; fails closed (-1) if capture reaches
 // the cuBLAS / large-M prefill path (`m > 64` in BF16/FP8 prefill modes).
-// Graph replay ownership: once any dense entry point is captured on a stream, external graph replay
-// bypasses runtime entry checks and MUST execute on that same captured stream (never replayed on a
-// different stream or concurrently with eager dense calls on another stream).
+// Graph replay ownership applies per lane. See utq_cuda_has_disjoint_shared_scratch.
 UTQ_API int utq_cuda_dense_linear_dev(
     UtqCudaCtx* ctx,
     void* cuda_stream,

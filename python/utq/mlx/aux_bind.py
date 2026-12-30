@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from .._core.model_specs import is_mtp_key, is_visual_key
+from .._core.model_specs import is_mtp_key
 from ..pack.aux_quant import aux_scale_key_for_weight
 from ._state import _pkg
 from .aux_quant import _get_utq_mlx_int8_linear_cls, dequantize_nf4_gs64_mlx
+from .module_paths import has_visual_modules, is_visual_prefix
 from .skeleton import _get_mlx_submodule, _resolve_mlx_module_path, _set_mlx_submodule
 
 
@@ -48,7 +49,7 @@ def bind_int8_gs64_linears(model: Any, raw: dict[str, Any], utq_cfg: dict[str, A
         pfx = key[: -len(".weight")]
         mod_path = _resolve_mlx_module_path(model, pfx)
         if mod_path is None:
-            if is_visual_key(pfx) or is_mtp_key(pfx):
+            if (is_visual_prefix(pfx) and not has_visual_modules(model)) or is_mtp_key(pfx):
                 continue
             raise KeyError(f"int8_gs64 tensor {key!r} does not match any module in the MLX skeleton")
         target = _get_mlx_submodule(model, mod_path)

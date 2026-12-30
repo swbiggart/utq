@@ -8,17 +8,45 @@ import math
 import pathlib
 from typing import Any
 
+from .._checkpoint import two_matrix
 from .._core.compat import compute_dir_compat_fingerprint
 from .._core.geometry import GIB
 from .._core.paths import assert_contained_file, read_safetensors_header, validate_safe_rel_path
 from ..pack import CB_SPECS, verify_utq_dir
 from ..pack.ple_fp8 import is_ple_ngram_tensor_key
+from ..vision.detect import detect_vision_quantization, is_vision_tensor_key
 from .license import _detect_license_spdx, _find_license_files
 
 DEFAULT_SPEC_REPO_URL = "https://github.com/swbiggart/utq"
 DEFAULT_X_HANDLE: str | None = None
 DEFAULT_OTHER_LICENSE_NAME = "upstream-license"
 _AUX_EXCLUDED_NAMES = frozenset({"README.md", "readme.md"})
+
+
+def _card_text(value: Any) -> str:
+    from ..cli.plan_replay import contains_private_text
+
+    if not isinstance(value, str) or not value.isprintable() or any(c in value for c in "`<>[]|"):
+        return ""
+    return "" if contains_private_text(value) else value.strip()
+
+
+def _card_list(values: Any) -> list[str]:
+    return [text for v in values if (text := _card_text(v))] if isinstance(values, (tuple, list)) else []
+
+
+def _card_encoder_metadata(raw: Any) -> dict[str, Any]:
+    allowed = ("scope", "block_ldl", "damp", "shrink_alpha", "warm_steps", "used_hessian",
+               "cal_docs", "cal_len", "cal_shuffle_seed", "encoder_tag")
+    result = {}
+    if isinstance(raw, dict):
+        for key in allowed:
+            value = raw.get(key)
+            if isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value)):
+                result[key] = value
+            elif text := _card_text(value):
+                result[key] = text
+    return result
 
 
 def _fmt_gib(nbytes: int) -> str:
@@ -150,7 +178,10 @@ def summarize_utq_dir(
     total_quant_elems = 0
     weighted_rate_x2 = 0
 
-    for tinfo in tensors_cfg.values():
+    vision = detect_vision_quantization(ucfg)
+    for prefix, tinfo in tensors_cfg.items():
+        if is_vision_tensor_key(prefix):
+            continue
         if not isinstance(tinfo, dict):
             continue
         kind = str(tinfo.get("kind", "dense"))
@@ -186,27 +217,8 @@ def summarize_utq_dir(
     min_rate_x2 = min(rate_counts) if rate_counts else 0
     max_rate_x2 = max(rate_counts) if rate_counts else 0
 
-    enc_raw = ucfg.get("encoder_metadata") if isinstance(ucfg.get("encoder_metadata"), dict) else {}
-    # Keep only safe scalar provenance keys (never local directory paths).
-    safe_enc_keys = (
-        "scope",
-        "block_ldl",
-        "damp",
-        "shrink_alpha",
-        "warm_steps",
-        "used_hessian",
-        "cal_docs",
-        "cal_len",
-        "cal_shuffle_seed",
-        "encoder_tag",
-    )
-    encoder_meta = {k: enc_raw[k] for k in safe_enc_keys if k in enc_raw}
-
-    notices = [
-        pathlib.Path(str(n)).name
-        for n in (ucfg.get("copied_notices") or [])
-        if str(n).strip()
-    ]
+    encoder_meta = _card_encoder_metadata(ucfg.get("encoder_metadata"))
+    notices = [pathlib.Path(n).name for n in _card_list(ucfg.get("copied_notices"))]
     if not notices:
         for cand in sorted(mdir.iterdir()):
             u = cand.name.upper()
@@ -214,12 +226,12 @@ def summarize_utq_dir(
                 continue
             v_errs = []
             safe_cand = validate_safe_rel_path(mdir, cand.name, "summarize_utq_dir", v_errs)
-            if not v_errs and safe_cand is not None and safe_cand.is_file():
+            if not v_errs and safe_cand is not None and safe_cand.is_file() and _card_text(cand.name):
                 notices.append(cand.name)
 
     text_cfg = mcfg.get("text_config") if isinstance(mcfg.get("text_config"), dict) else {}
-    architectures = [str(a) for a in (mcfg.get("architectures") or []) if str(a).strip()]
-    model_type = str(mcfg.get("model_type") or text_cfg.get("model_type") or "")
+    architectures = _card_list(mcfg.get("architectures"))
+    model_type = _card_text(mcfg.get("model_type") or text_cfg.get("model_type"))
     num_hidden_layers = mcfg.get("num_hidden_layers", text_cfg.get("num_hidden_layers"))
 
     codebook_summary = [
@@ -239,10 +251,10 @@ def summarize_utq_dir(
         for rx2 in sorted(rate_counts)
     ]
 
-    lic_files = [p.name for p in _find_license_files(mdir)]
+    lic_files = _card_list([p.name for p in _find_license_files(mdir)])
     primary_lic_file = "LICENSE" if "LICENSE" in lic_files else (lic_files[0] if lic_files else None)
 
-    total_represented_params = total_quant_elems + passthrough_params
+    total_represented_params = total_quant_elems + vision["vision_params"] + passthrough_params
     effective_weight_bpw = (
         (weight_bytes * 8.0) / float(total_represented_params) if total_represented_params > 0 else 0.0
     )
@@ -255,11 +267,15 @@ def summarize_utq_dir(
         else round(weight_bytes / GIB, 6)
     )
 
+    keys = set(ucfg.get("tensors") or {}) | set(ucfg.get("passthrough_tensors") or {})
+    keys.update(_read_optional_json(mdir, "model.safetensors.index.json").get("weight_map") or {})
     return {
+        "is_2matrix_moe": two_matrix(" ".join([model_type, *architectures]).lower(), {**mcfg, **text_cfg}, keys),
+        "has_conversion_recipe": _read_optional_json(mdir, "utq_recipe.json").get("schema") == "utq.convert_recipe.v1",
         "schema_version": str(ucfg.get("schema_version") or ucfg.get("format") or "utq.v1"),
         "min_reader_version": int(ver["min_reader_version"]),
         "packaging_mode": str(ver["packaging_mode"]),
-        "required_features": [str(f) for f in (ucfg.get("required_features") or [])],
+        "required_features": _card_list(ucfg.get("required_features")),
         "compat_fingerprint": compat_fp,
         "utq_config_sha256": utq_config_sha256,
         "n_shards": int(ver["n_shards"]),
@@ -267,6 +283,9 @@ def summarize_utq_dir(
         "n_passthrough_shards": int(ver["n_passthrough_shards"]),
         "aligned_shards": aligned_shards,
         "n_quantized_tensors": int(ver["n_tensors"]),
+        "n_text_quantized_tensors": len(tensors_cfg) - vision["vision_tensor_count"],
+        "n_vision_quantized_tensors": vision["vision_tensor_count"],
+        "vision_quantization": vision,
         "n_passthrough_tensors": int(ver["n_passthrough_tensors"]),
         "kind_counts": dict(sorted(kind_counts.items())),
         "utq_shard_bytes": utq_shard_bytes,
@@ -291,7 +310,7 @@ def summarize_utq_dir(
         "effective_weight_bpw": round(effective_weight_bpw, 4),
         "rates": rate_summary,
         "codebooks": codebook_summary,
-        "base_revision": str(ucfg["base_revision"]) if ucfg.get("base_revision") else None,
+        "base_revision": _card_text(ucfg.get("base_revision")) or None,
         "base_manifest_sha256": str(ucfg["base_manifest_sha256"]) if ucfg.get("base_manifest_sha256") else None,
         "copied_notices": notices,
         "license_files": lic_files,

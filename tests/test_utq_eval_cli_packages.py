@@ -66,7 +66,7 @@ def _make_complete_checkpoint(root: pathlib.Path) -> pathlib.Path:
         encoding="utf-8",
     )
     (base_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
-    (base_dir / "LICENSE").write_text("Apache License\nVersion 2.0, January 2004\n", encoding="utf-8")
+    (base_dir / "LICENSE").write_text((UTQ_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
     p_q = "model.layers.0.self_attn.q_proj"
     write_aligned_safetensors_streaming(
         base_dir / "model.safetensors",
@@ -502,7 +502,7 @@ class TestCalibrateScopeShrinkChunkFlags(unittest.TestCase):
         parser = cli.build_parser()
         ns_def = parser.parse_args(["calibrate", "./m", "--corpus", "c.jsonl", "--target", "2.5=./o"])
         self.assertEqual(ns_def.scope, "auto")
-        self.assertEqual(ns_def.expert_shrinkage, 200.0)
+        self.assertEqual(ns_def.expert_shrinkage, 50.0)
         self.assertEqual(ns_def.chunk_experts, 32)
 
         ns_custom = parser.parse_args([

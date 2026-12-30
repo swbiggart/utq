@@ -172,6 +172,20 @@ class TestBankSchemasAndCodecs(unittest.TestCase):
 
 
 class TestBankBuildBackfillAndTrace(unittest.TestCase):
+    def test_analytic_error_halves_per_half_bit(self) -> None:
+        errors = []
+        with tempfile.TemporaryDirectory() as td:
+            for rx2 in (4, 5, 6):
+                donor = pathlib.Path(td) / str(rx2)
+                _write_uniform_moe_donor(donor, rate_x2=rx2, cb_id=0, n_layers=1)
+                stats = compute_source_stats(donor, base_model="org/test-moe")
+                proj = stats["layers"]["0"]["projections"]["gate_proj"]
+                errors.append(decode_f16_b64(proj["h_err_f16_b64"], expected_len=4))
+        for first, second, third in zip(*errors):
+            self.assertGreater(first, 0.0)
+            self.assertEqual(second, 0.5 * first)
+            self.assertEqual(third, 0.25 * first)
+
     def test_backfill_build_and_verify_local_donors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

@@ -24,7 +24,47 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "[utq-lint] 1/6 Checking LICENSE, NOTICE, SPDX headers & privacy hygiene..."
 python3 - "${UTQ_ROOT}" <<'PY'
-import pathlib, re, sys
+import pathlib, re, subprocess, sys
+
+# --- attribution-hygiene-start ---
+_AI_COAUTHOR_NAMES = r"(?:claude|anthropic|chatgpt|codex|copilot|cursor|gemini|deepmind|antigravity|aider|windsurf)"
+_AI_COAUTHOR_RX = re.compile(
+    rf"^\s*co-authored-by\s*:.*\b{_AI_COAUTHOR_NAMES}\b|noreply@(?:anthropic|openai)\.com",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AI_GEN_FOOTER_RX = re.compile(
+    rf"^\s*generated[- ]by\s*:|\bgenerated\s+with\s+(?:\[?\s*)?{_AI_COAUTHOR_NAMES}\b|\U0001f916",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AI_MODEL_CREDIT_RX = re.compile(
+    r"\b(?:claude|anthropic|chatgpt|codex|copilot|antigravity|windsurf|aider"
+    r"|gemini(?:\s+\d|\s+pro|\s+flash)?)\b",
+    re.IGNORECASE,
+)
+_TIERED_REVIEW_RX = re.compile(
+    r"\b(?:address|from|per|via|by)\s+[A-Z][A-Za-z0-9_-]+\s+(?:High|Max|Pro|Medium|Low|Fast|Lite|Flash)\s+review\b",
+)
+
+
+def check_attribution_text(text: str, *, is_commit: bool = False) -> list[str]:
+    hits: list[str] = []
+    for label, rx in (
+        ("ai_coauthor_trailer", _AI_COAUTHOR_RX),
+        ("ai_generation_footer", _AI_GEN_FOOTER_RX),
+    ):
+        m = rx.search(text)
+        if m:
+            hits.append(f"{label}: {m.group(0)!r}")
+    if is_commit:
+        for label, rx in (
+            ("ai_model_or_tool_credit", _AI_MODEL_CREDIT_RX),
+            ("tiered_review_credit", _TIERED_REVIEW_RX),
+        ):
+            m = rx.search(text)
+            if m:
+                hits.append(f"{label}: {m.group(0)!r}")
+    return hits
+# --- attribution-hygiene-end ---
 
 root = pathlib.Path(sys.argv[1])
 errors = []
@@ -99,13 +139,33 @@ for p in sorted(root.rglob("*")):
         head = "\n".join(text.splitlines()[:5])
         if "SPDX-License-Identifier: Apache-2.0" not in head:
             errors.append(f"{rel}: missing SPDX-License-Identifier: Apache-2.0 header")
-    if rel != "scripts/lint.sh":
+    if rel not in {"scripts/lint.sh", "tests/test_utq_commit_hygiene.py"}:
         for i, line in enumerate(text.splitlines(), 1):
+            for hit in check_attribution_text(line, is_commit=False):
+                errors.append(f"{rel}:{i}: forbidden attribution ({hit})")
             if "utq-lint:allow" in line:
                 continue
             m = priv_rx.search(line)
             if m:
                 errors.append(f"{rel}:{i}: private path/IP/mDNS literal {m.group(0)!r}")
+
+if (root / ".git").exists():
+    log_proc = subprocess.run(
+        ["git", "-C", str(root), "log", "--format=%H%x1f%B%x1e", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if log_proc.returncode != 0:
+        errors.append(f"git log failed (rc={log_proc.returncode}): {log_proc.stderr.strip()}")
+    else:
+        for rec in log_proc.stdout.split("\x1e"):
+            rec = rec.strip()
+            if not rec or "\x1f" not in rec:
+                continue
+            sha, body = rec.split("\x1f", 1)
+            for hit in check_attribution_text(body, is_commit=True):
+                errors.append(f"commit {sha[:7]}: forbidden attribution ({hit})")
 
 # Standalone byte caps (excluding _libs/, dist/, build/, .git/, caches, *.egg-info/):
 # - python/ package source tree <= 4.50 MiB (4,718,592 B)

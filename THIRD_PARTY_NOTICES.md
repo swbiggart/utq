@@ -15,6 +15,12 @@ Apache License, Version 2.0 ([LICENSE](LICENSE)).
   - `kernels/cuda/kernels_utq.cuh` — `TILE_32x8` lane unpack and warp `FWHT-128` butterfly adapted for NVIDIA `sm_80/86/89/90/120` `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` INT8 Tensor Core prefill and Split-K decode on identical on-disk weights.
   - `quantizer/utq_trellis_enc.cu`, `quantizer/utq_trellis_enc.metal`, `quantizer/utq_metal_enc.mm` — Viterbi tail-biting trellis encoder (NVIDIA CUDA and Apple Silicon Metal 3.2+) extended to `utq.v1` analytical signed `int8` codebooks (`gauss128_i8` / `gauss512_i8` / `gauss1024_i8`) and `1.5–6.0 bpw` (`bpw_x2 = 3..12`).
 
+### vLLM
+- [vLLM](https://github.com/vllm-project/vllm) contributors, Apache License 2.0.
+- `python/utq/vllm/qwen4_prefill.py` adapts Qwen4 sparse attention and block selection from
+  `vllm/models/qwen4_exp/nvidia/ops/qsa.py` and `qsa_indexer.py`. The UTQ version translates
+  selected blocks once per query and specializes BF16 prefill for a single request.
+
 ### TurboNAX
 - **Upstream Repository:** https://github.com/davidtai/turbonax
 - **Copyright:** Copyright (c) 2026 David Tai
@@ -114,16 +120,21 @@ SOFTWARE.
 
 ## 2. Prebuilt Linux Wheel Statically Linked Runtime Libraries
 
-Prebuilt Linux `manylinux_2_28_x86_64` wheels bundle `utq/_libs/libutq_cuda_runtime.so` and `utq/_libs/libutq_selector2.so`, which statically link the following redistributable runtime libraries and CUDA Toolkit headers (not included in source distributions or macOS wheels):
+Prebuilt Linux wheels for `manylinux_2_28_x86_64` and `manylinux_2_28_aarch64` bundle three shared libraries:
+- `utq/_libs/libutq_cuda_runtime.so`
+- `utq/_libs/libutq_selector2.so`
+- `utq/_libs/libutq_trellis_enc.so`
+
+Source distributions and macOS wheels omit these libraries.
 
 ### NVIDIA CUDA Runtime (`libcudart_static`) & CUB/CCCL
 - **Vendor:** NVIDIA Corporation
-- **Scope:** Statically linked (`-cudart static`) into `utq/_libs/libutq_cuda_runtime.so` and `utq/_libs/libutq_selector2.so` (which compiles against NVIDIA CUB `BlockRadixSort` headers from the CUDA Toolkit) in prebuilt Linux CUDA wheels.
+- **Scope:** All three libraries statically link the CUDA runtime (`-cudart static`). `libutq_selector2.so` also compiles against the CUB/CCCL `BlockRadixSort` headers from the CUDA Toolkit.
 - **License:** Distributed under the NVIDIA CUDA Toolkit End User License Agreement (EULA) redistributable runtime terms (https://docs.nvidia.com/cuda/eula/index.html) and Apache-2.0 with LLVM Exception / BSD-3-Clause (NVIDIA CCCL/CUB).
 
 ### GNU Compiler Collection Runtime Libraries (`libstdc++` and `libgcc`)
 - **Copyright:** Copyright Free Software Foundation, Inc.
-- **Scope:** Statically linked (`-static-libstdc++ -static-libgcc` into `utq/_libs/libutq_cuda_runtime.so`; `-static-libgcc` into `utq/_libs/libutq_selector2.so`) in prebuilt Linux CUDA wheels.
+- **Scope:** All three libraries statically link both GCC runtime libraries (`-static-libstdc++ -static-libgcc`).
 - **License:** Distributed under the GNU General Public License, Version 3, with the GCC Runtime Library Exception, Version 3.1 (https://www.gnu.org/licenses/gcc-exception-3.1.html).
 
 ## 3. Original Components (Zero Third-Party Code or Codebooks)
@@ -136,19 +147,19 @@ The following components of `utq.v1` are original work by Scott Biggart:
 - Universal `0-ULP` `1.000×`-byte 8-tile lane-major runtime transcode & coalesced decode kernels: load-time GPU re-layout from canonical `utq.v1` bytes (`kernels/mlx/lane_major_{core,dense,dequant,moe}.metal`, plus `utq_transcode_v1_to_lm_kernel` in `kernels/cuda/kernels_utq.cuh` and `kernels/metal/utq_kernels.metal`; excluding `kernels/mlx/lane_major_nax.metal` credited under TurboNAX in §1) with zero wire-format change.
 - Zero-dependency NVIDIA CUDA C ABI runtime (`kernels/cuda/utq_cuda_runtime.{h,cu}`): self-contained safetensors parser/validator, phase-keyed (`execution_mode`) Split-K / CUDA-Graph scratch isolation, zero-requantization `TP` slicing, and native compressed `embedding` lookup.
 - Row-importance Viterbi weighting & block-local Antithetic MLP permutation + Hessian/Fisher calibration pipeline (`python/utq/encode/weighting.py`, `python/utq/calibrate/`, `python/utq/embed_head/`).
-- CPU-only 3-level conformance suite, reference decoder, and framework/evaluation tooling (`conformance/`, `reference/utq_decode_ref.py`, `python/utq/vllm/`, `python/utq/hf/`, `python/utq/eval/`, `python/utq/card/`; excluding `python/utq/mlx/{skeleton,loader,tp}.py` credited to `mlx-lm` in §1).
+- CPU-only 3-level conformance suite, reference decoder, and framework/evaluation tooling (`conformance/`, `reference/utq_decode_ref.py`, `python/utq/vllm/`, `python/utq/hf/`, `python/utq/eval/`, `python/utq/card/`; excluding `python/utq/vllm/qwen4_prefill.py` and `python/utq/mlx/{skeleton,loader,tp}.py` credited to vLLM and `mlx-lm` respectively in §1).
 
 ## 4. Academic & Prior-Art Citations (Non-Code References)
 
-- **FITQ 2.0 (Morrowmake)** — https://github.com/Morrowmake/fitq — Clean-room inspiration (zero code copied): public empirical insights motivating OOM-safe KV-cache + runtime device-memory budgeting (`python/utq/allocate/vram_budget.py`).
-- **CuteAFD (TJ Purtell)** — https://github.com/tpurtell/cuteafd — Clean-room inspiration (zero code copied): architectural and calibration insights around large-corpus LDLQ/Hessian sweeps with error feedback, heterogeneous MoE serving topologies, and multi-format quantization workflows.
+- **FITQ 2.0 (Morrowmake)** — https://github.com/Morrowmake/fitq — Design inspiration: public empirical insights motivating OOM-safe KV-cache + runtime device-memory budgeting (`python/utq/allocate/vram_budget.py`).
+- **CuteAFD (TJ Purtell)** — https://github.com/tpurtell/cuteafd — Design inspiration: architectural and calibration insights around large-corpus LDLQ/Hessian sweeps with error feedback, heterogeneous MoE serving topologies, and multi-format quantization workflows.
 - **QTIP** — Tseng et al., *QTIP: Quantization with Trellises and Incoherence Processing*, NeurIPS 2024.
 - **QuIP# / LDLQ** — Tseng et al., *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks*, ICML 2024.
 - **GPTQ** — Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers*, ICLR 2023 (layer-by-layer Hessian calibration Catcher pattern).
 - **SqueezeLLM** — Kim et al., *SqueezeLLM: Dense-and-Sparse Quantization*, ICML 2024 (Fisher-weighted sensitivity).
 - **PV-Tuning** — Malinovskii et al., *PV-Tuning: Beyond Straight-Through Estimation for Extreme LLM Compression*, NeurIPS 2024 (interleaved continuous and discrete post-quantization tuning).
 - **Acklam Inverse Normal CDF** — Peter J. Acklam, *An algorithm for computing the inverse normal cumulative distribution function* (rational minimax approximation used in `norm_ppf` in `include/utq_v1.h` and `python/utq/pack/lut.py`).
-- **Calibration Corpora (On-Demand Downloads, Not Bundled):** `utq` bundles zero dataset bytes. `utq calibrate --dataset mix` (`python/utq/calibrate/presets.py`) downloads on demand from `HuggingFaceFW/fineweb-edu` (`ODC-By-1.0`), `allenai/c4` (`ODC-By-1.0`), and `OpenAssistant/oasst1` (`Apache-2.0`).
+- **Calibration Corpora (On-Demand Downloads, Not Bundled):** `utq` bundles zero dataset bytes. `utq calibrate --dataset mix` (`python/utq/calibrate/presets.py`) downloads on demand from `HuggingFaceFW/fineweb-edu` (`ODC-By-1.0`), `allenai/c4` (`ODC-By-1.0`), and `OpenAssistant/oasst1` (`Apache-2.0`). `utq calibrate --dataset diverse` (`python/utq/calibrate/diverse_v1_pins.json`) downloads pinned subsets on demand from `HuggingFaceFW/fineweb-edu` (`ODC-By-1.0`), `HuggingFaceFW/finetranslations` (`ODC-By-1.0`), `HuggingFaceTB/finemath` (`ODC-By-1.0`), `epfml/FineWeb2-HQ` (`ODC-By-1.0`), `bigcode/commitpack` (per-row permissive), `common-pile/arxiv_papers_filtered` (per-row permissive), `common-pile/project_gutenberg_filtered` (`Public Domain`), `common-pile/python_enhancement_proposals_filtered` (`Public Domain`), `common-pile/usgpo_filtered` (`Public Domain`), `glaiveai/glaive-function-calling-v2` (`Apache-2.0`), `OpenAssistant/oasst2` (`Apache-2.0`), and `argilla/apigen-function-calling` (`CC-BY-4.0`).
 
 ## 5. Downstream Model Checkpoint Licenses
 

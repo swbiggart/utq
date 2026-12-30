@@ -8,7 +8,9 @@ import pathlib
 import struct
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 from typing import Any
 
 UTQ_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -226,6 +228,77 @@ def _eval_recipe_loss(
 
 
 class TestExactPerExpertPlanner(unittest.TestCase):
+    def test_price_curve_removes_multiple_dominated_tiers(self) -> None:
+        from utq.index._exact_lagrangian import _curve
+
+        curve = _curve([[12.0, 9.0, 7.0, 0.0]], (0, 1, 2, 3), [0, 1, 2, 3], 0)
+        self.assertEqual(curve.events, [(0, 3)])
+        self.assertEqual(curve.prices, [-4.0])
+
+    def test_large_budget_solver_bounds_and_tier_count(self) -> None:
+        tiers = [(3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 1)]
+        idx = _make_synthetic_index(
+            40, 256, tiers, lambda layer, e, role, rx2: (1 + e / 128 + layer / 100 + role / 2) * 2.0 ** -rx2
+        )
+        for shard in idx["sources"][3]["shards"].values():
+            shard["size_bytes"] += 53
+        fixed = 1 << 30
+        target = fixed + 40 * (16384 + 3 * 256 * _UNIT_PER_RX2 * 5) + 30_000_000
+        start = time.perf_counter()
+        rec = plan_exact_per_expert_mix(idx, target_bytes=target, fixed_non_routed_bytes=fixed, max_k=2)
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(rec["planner"], "lagrangian")
+        self.assertTrue(rec["can_fuse_gu"])
+        self.assertTrue(verify_recipe_can_fuse_gu(rec))
+        validate_recipe_doc(rec)
+        self.assertIn("recipe_sha256", rec)
+        used = fixed
+        for layer in rec["layers"].values():
+            active = set()
+            projections = [layer["source"]] * 3 if "source" in layer else layer["projections"].values()
+            for proj in projections:
+                if isinstance(proj, str):
+                    src = rec["sources"][proj]
+                    rates = [src["bpw_x2"]] * 256
+                    codes = [src["codebook_id"]] * 256
+                else:
+                    rates = decode_u8_b64(proj["expert_bpw_x2_b64"], expected_len=256)
+                    codes = decode_u8_b64(proj["expert_codebook_id_b64"], expected_len=256)
+                    used += 2 * 256
+                active.update(zip(rates, codes))
+                used += sum(rates) * _UNIT_PER_RX2
+            self.assertLessEqual(len(active), 2)
+            used += 16384 + (53 if (6, 0) in active else 0)
+        self.assertEqual(used, rec["estimated_total_bytes"])
+        self.assertLessEqual(used, target)
+        self.assertLess(target - used, 3 * _UNIT_PER_RX2)
+
+    def test_lagrangian_discrete_top_off_and_ragged_metadata(self) -> None:
+        from utq.index._exact_lagrangian import solve_lagrangian
+
+        # Identical marginal gains put all experts at the same price breakpoint.
+        for mode, mults in (("gu", [2] * 4 + [1] * 4), ("gud", [3] * 4)):
+            for k in (1, 2, 3):
+                with self.subTest(mode=mode, k=k):
+                    rows = [[4.0 * m, 2.0 * m, 1.0 * m] for m in mults]
+                    subsets = list(itertools.combinations(range(3), k))
+                    cap = 1200 + 7 + 600 + 24 + 7
+                    result, extras = solve_lagrangian(
+                        [rows] * 2, [mults] * 2, 100, [4, 5, 6], [[0, 7, 17]] * 2,
+                        subsets, cap, mode, True,
+                    )
+                    used = sum(extras)
+                    for ts, extra in zip(result, extras):
+                        self.assertLessEqual(len(set(ts)), k)
+                        self.assertEqual(extra, max([0, 7, 17][t] for t in ts))
+                        used += sum(m * t * 100 for m, t in zip(mults, ts))
+                        if mode == "gud":
+                            used += 24 * (len(set(ts)) > 1)
+                        else:
+                            used += 16 * (len(set(ts[:4])) > 1) + 8 * (len(set(ts[4:])) > 1)
+                    self.assertLessEqual(used, cap)
+                    self.assertGreaterEqual(used, 1207 if k == 1 else 1800)
+
     def test_exact_dp_matches_brute_force_gu_and_gud_k2_k3(self) -> None:
         tiers = [(4, 0), (5, 0), (6, 0), (8, 1)]
         # Non-trivial asymmetric per-layer, per-expert, per-role error curves
@@ -258,7 +331,8 @@ class TestExactPerExpertPlanner(unittest.TestCase):
                         tie_mode=tie_mode,
                         max_k=max_k,
                         router_profile=rprof,
-                        rare_prior=0.0,
+                        rare_prior=0.0, protect_early_layers=0,
+                        role_weights=dict.fromkeys(("gate_proj", "up_proj", "down_proj"), 1.0),
                         include_ragged_u8_overhead=False,
                     )
                     self.assertTrue(rec["can_fuse_gu"])
@@ -343,13 +417,28 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         from utq._core.env import temporary_env
 
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
-            self.assertEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "5c606fa222bd")
-            self.assertEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_d471c8442241")
+            cuda = cuda_encoder_source_tag(pkg_dir, UTQ_ROOT)
+            metal = metal_encoder_source_tag(pkg_dir, UTQ_ROOT)
+            self.assertEqual(cuda, "185d710a87e2")
+            self.assertEqual(metal, "metal_5f0a3ee9b97a")
         with temporary_env({"UTQ_SCALE_REFIT": "0"}):
-            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), "5c606fa222bd")
-            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), "metal_d471c8442241")
-        from utq.pack.constants import canonical_equivalent_encoder_tag
+            self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), cuda)
+            self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), metal)
+        from utq.pack.constants import canonical_equivalent_encoder_tag, encoder_tags_equivalent
 
+        for old, current in (("06690f57d415", cuda), ("metal_9c4152df5267", metal)):
+            self.assertTrue(encoder_tags_equivalent([old, current]))
+            self.assertEqual(canonical_equivalent_encoder_tag([old, current]), current)
+        for ctag in ("06690f57d415", cuda):
+            for mtag in ("metal_9c4152df5267", metal):
+                self.assertFalse(encoder_tags_equivalent([ctag, mtag]))
+        for current in ("06690f57d415", "metal_9c4152df5267", cuda, metal):
+            for previous in (
+                "520f0f836785", "metal_ed8e13288bd9",
+                "a0aa7f9dfa69", "metal_6b79057c1f5a",
+                "237a5d4de1e0", "metal_ce31ca634f6a",
+            ):
+                self.assertFalse(encoder_tags_equivalent([current, previous]))
         self.assertEqual(canonical_equivalent_encoder_tag(["5c606fa222bd", "metal_6e11d629bb00"]), "5c606fa222bd")
         self.assertEqual(canonical_equivalent_encoder_tag(["e638ad2e2aa5", "metal_6e11d629bb00"]), "e638ad2e2aa5")
         self.assertEqual(canonical_equivalent_encoder_tag(["e006d5b231b6", "metal_6e11d629bb00"]), "e006d5b231b6")
@@ -358,6 +447,30 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         self.assertEqual(canonical_equivalent_encoder_tag(["4f9c0118c5cd", "metal_6e11d629bb00"]), "4f9c0118c5cd")
         self.assertEqual(canonical_equivalent_encoder_tag(["ccde124368bc", "metal_6e11d629bb00"]), "ccde124368bc")
         self.assertEqual(canonical_equivalent_encoder_tag(["692bc2f7981b", "metal_6e11d629bb00"]), "692bc2f7981b")
+
+    def test_trace_moves_compute_modules_without_dispatching_ple(self) -> None:
+        from utq.index.trace import trace_router_profile
+
+        model, ple, compute = mock.Mock(), mock.Mock(), mock.Mock()
+        model._no_placement_params = ["ngram_embedding.weight"]
+        model.named_modules.return_value = [("", model), ("ngram_embedding", ple), ("compute", compute)]
+        model.named_parameters.return_value = model.named_buffers.return_value = []
+        model.named_children.return_value = [("ngram_embedding", ple), ("compute", compute)]
+        compute.named_modules.return_value = [("", compute)]
+        transformers = mock.Mock()
+        load = transformers.AutoModelForCausalLM.from_pretrained
+        load.return_value = model
+        modules = {"transformers": transformers, "torch": mock.Mock(), "accelerate": None}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, modules):
+            prompts = pathlib.Path(td) / "prompts.txt"
+            prompts.write_text("hello", encoding="utf-8")
+            # This placement-only fixture deliberately has no router to trace.
+            with self.assertRaisesRegex(RuntimeError, "No MoE router modules"):
+                trace_router_profile(td, prompts, device="cuda:1", out_path=pathlib.Path(td) / "stats.json")
+        self.assertNotIn("device_map", load.call_args.kwargs)
+        model.to.assert_not_called()
+        ple.to.assert_not_called()
+        compute.to.assert_called_once_with("cuda:1")
 
     def test_trace_no_silent_64_truncation_tools_chat_and_fp64_g2(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -7,16 +7,18 @@ import importlib.util
 import json
 import pathlib
 import random
-import sys
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from .._core.env import env_int, env_str
 from .._core.shard import sha256_file_short
+from ._chat import render_chat_messages as _render_chat_messages
 from .presets import (
     CALIBRATION_DATASETS,
-    MIX_SOURCES,
+    calibration_limits,
+    validate_preset,
     allocate_corpus_quotas,
-    materialize_mix_preset,
+    resolve_preset,
     parse_mix_weights,
 )
 
@@ -31,19 +33,19 @@ class CalibrationConfig:
     device_id: int = 0
     layers: list[int] | None = None
     layers_per_wave: int = 4
-    cal_docs: int = 64
-    cal_len: int = 1024
+    cal_docs: int | None = None
+    cal_len: int | None = None
     cal_shuffle_seed: int | None = 42
     damp: float = 1e-3
     block_ldl: int = 8
-    warm_steps: int = 64
+    warm_steps: int = 128
     seed: int = 0x55545131
     resume: bool = True
     require_license: bool = True
     finalize: bool = True
     save_hessians_dir: pathlib.Path | None = None
     scope: str = "auto"
-    shrink_alpha: float = 200.0
+    shrink_alpha: float = 50.0
     chunk_experts: int = 32
     hessians_only: bool = False
     stream_layers: bool = False
@@ -51,8 +53,8 @@ class CalibrationConfig:
     trust_remote_code: bool = False
     mix_cal_paths: list[pathlib.Path] = field(default_factory=list)
     mix_weights: list[float] | None = None
-    dataset: str | None = None  # Built-in preset: "mix" (FineWeb-Edu + C4 + OASST1)
-    chat_template: str | None = None  # None -> "auto" when dataset == "mix", else "off"
+    dataset: str | None = None
+    chat_template: str | None = None
     capture_lm_head_fisher: bool = False
     antithetic_mlp: bool = False
     dense_rate: str | float | None = None
@@ -66,22 +68,20 @@ class CalibrationConfig:
     device: str | None = None
     no_tui: bool = False
     progress_jsonl: pathlib.Path | None = None
+    apply_int8_aux_in_student: bool = True
+    deterministic: bool = False
 
     def __post_init__(self) -> None:
+        self.cal_docs, self.cal_len = calibration_limits(self.dataset, self.cal_docs, self.cal_len)
         if self.chat_template is None:
-            self.chat_template = "auto" if self.dataset == "mix" else "off"
+            self.chat_template = "auto" if self.dataset in CALIBRATION_DATASETS else "off"
 
 
 def _validate_calibrate_config(
     cfg: CalibrationConfig, *, allow_mps_inline: bool = False
 ) -> tuple[str, int]:
     """Validate `CalibrationConfig` flags and normalize `(device_kind, primary_gpu_id)`."""
-    if cfg.chat_template not in ("off", "auto"):
-        raise ValueError(f"Unsupported chat_template={cfg.chat_template!r} (expected 'off' or 'auto')")
-    if cfg.dataset == "mix" and cfg.chat_template == "off":
-        raise ValueError(
-            "dataset='mix' includes chat 'messages' rows (OASST1) and cannot be combined with chat_template='off'"
-        )
+    validate_preset(cfg)
     has_lm_target = (cfg.lm_head_rate is not None) or any(":lm_head=" in r for r in cfg.out_dirs)
     if cfg.capture_lm_head_fisher and cfg.save_hessians_dir is None and not has_lm_target:
         raise ValueError("capture_lm_head_fisher=True requires save_hessians_dir (or --lm-head-bpw) to be specified")
@@ -131,42 +131,18 @@ def _validate_calibrate_config(
     raise ValueError(f"Invalid device={cfg.device!r}: expected 'auto', 'cuda[:N]', 'N', 'mps', 'metal', or 'cpu'")
 
 
-def _render_chat_messages(messages: list[Any], tokenizer: Any, warned: list[bool] | None = None) -> str:
-    """Render a JSONL `messages` conversation using the tokenizer's chat template (or warned fallback)."""
-    valid_msgs = [m for m in messages if isinstance(m, dict) and ("content" in m or "role" in m)]
-    if not valid_msgs:
-        return ""
-    apply_fn = getattr(tokenizer, "apply_chat_template", None)
-    if callable(apply_fn) and getattr(tokenizer, "chat_template", None):
-        try:
-            rendered = apply_fn(valid_msgs, tokenize=False, add_generation_prompt=False)
-            if isinstance(rendered, str) and rendered:
-                return rendered
-        except Exception as exc:
-            print(
-                f"utq: warning: tokenizer.apply_chat_template failed ({type(exc).__name__}: {exc}); "
-                "falling back to 'role: content' formatting",
-                file=sys.stderr,
-                flush=True,
-            )
-    elif warned is None or not warned[0]:
-        if warned is not None:
-            warned[0] = True
-        print(
-            "utq: warning: tokenizer has no chat_template; falling back to 'role: content' formatting",
-            file=sys.stderr,
-            flush=True,
-        )
-    return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in valid_msgs)
-
-
 def _extract_jsonl_text(
     obj: dict[str, Any], tokenizer: Any, chat_template: str, warned: list[bool] | None = None
 ) -> str:
-    if chat_template == "auto":
+    if chat_template in ("auto", "on"):
         msgs = obj.get("messages")
         if isinstance(msgs, list) and msgs:
-            rendered = _render_chat_messages(msgs, tokenizer, warned=warned)
+            tools = obj.get("tools")
+            if tools is not None and not isinstance(tools, list):
+                raise ValueError("JSONL 'tools' must be a list of tool definitions")
+            rendered = _render_chat_messages(
+                msgs, tokenizer, warned=warned, tools=tools, strict=(chat_template == "on")
+            )
             if rendered:
                 return rendered
     return str(obj.get("text") or obj.get("prompt") or obj.get("content") or "")
@@ -185,8 +161,8 @@ def load_calibration_tokens(
     """Load tokenized calibration sequences (`[1, L]`) from JSONL (`text`/`prompt`/`content`/`messages`) or text."""
     import torch
 
-    if chat_template not in ("off", "auto"):
-        raise ValueError(f"Unsupported chat_template={chat_template!r} (expected 'off' or 'auto')")
+    if chat_template not in ("off", "auto", "on"):
+        raise ValueError(f"Unsupported chat_template={chat_template!r} (expected 'off', 'auto' or 'on')")
 
     raw_texts: list[str] = []
     warned_no_tpl = _warned_no_tpl if _warned_no_tpl is not None else [False]
@@ -301,24 +277,9 @@ def load_mixed_calibration_tokens(
 def resolve_calibration_paths(cfg: CalibrationConfig) -> tuple[list[pathlib.Path], list[float] | None]:
     """Resolve calibration corpus paths and validated weights from `cal_path`/`mix_cal_paths` or `dataset`."""
     if cfg.dataset is not None:
-        if cfg.dataset not in CALIBRATION_DATASETS:
-            raise ValueError(
-                f"Unsupported calibration dataset={cfg.dataset!r} (expected one of {CALIBRATION_DATASETS})"
-            )
-        if cfg.cal_path is not None or cfg.mix_cal_paths:
-            raise ValueError("dataset preset cannot be combined with cal_path or mix_cal_paths")
-        if cfg.dataset == "mix" and cfg.chat_template == "off":
-            raise ValueError(
-                "dataset='mix' includes chat 'messages' rows (OASST1) and cannot be combined with chat_template='off'"
-            )
-        norm_w = parse_mix_weights(cfg.mix_weights, n_corpora=len(MIX_SOURCES))
-        quotas = allocate_corpus_quotas(cfg.cal_docs, len(MIX_SOURCES), weights=norm_w)
-        docs_each = max(256, max(quotas) + 64)
-        paths, _manifest = materialize_mix_preset(docs_per_corpus=docs_each)
-        return paths, norm_w
-
+        return resolve_preset(cfg)
     if cfg.cal_path is None:
-        raise ValueError("Either cal_path or dataset='mix' must be specified")
+        raise ValueError("Either cal_path or a dataset preset must be specified")
     paths = [cfg.cal_path] + list(cfg.mix_cal_paths)
     norm_w = parse_mix_weights(cfg.mix_weights, n_corpora=len(paths))
     return paths, norm_w
@@ -383,7 +344,7 @@ def build_calibration_provenance(
     return cal_name, cal_sha, cal_hfp, mix_meta
 
 
-def _build_multi_gpu_max_memory(gpus: list[int]) -> dict[int, str]:
+def _build_multi_gpu_max_memory(gpus: list[int], *, hessian_reserve_mib: int = 0) -> dict[int, str]:
     """Build an `accelerate` `max_memory` map restricted strictly to the requested CUDA GPU IDs."""
     import torch
 
@@ -401,10 +362,30 @@ def _build_multi_gpu_max_memory(gpus: list[int]) -> dict[int, str]:
     if bad:
         raise ValueError(f"Requested CUDA GPU index(es) {bad} out of range (visible CUDA GPUs: 0..{n_vis - 1})")
 
+    from .hooks import _MOE_RUNTIME_RESERVE_MIB
+
+    if hessian_reserve_mib < 0:
+        raise ValueError("Hessian reserve must be non-negative")
+    primary = 0 if 0 in gpus else gpus[0]
     max_mem: dict[int, str] = {}
     for gid in gpus:
         free_b, _total_b = torch.cuda.mem_get_info(gid)
-        avail_mib = max(1024, int((free_b * 0.88) // (1024 * 1024)))
+        avail_mib = int((free_b * 0.88) // (1 << 20))
+        if hessian_reserve_mib:
+            if gid == primary:
+                # Match the runtime headroom checked by _select_moe_accum_device.
+                avail_mib = min(avail_mib, (free_b >> 20) - _MOE_RUNTIME_RESERVE_MIB) - hessian_reserve_mib
+            if avail_mib < 1024:
+                hint = (
+                    "Free VRAM, reduce UTQ_CALIBRATE_HESSIAN_RESERVE_MIB or use --stream-layers."
+                    if gid == primary
+                    else "Free VRAM or use --stream-layers."
+                )
+                raise RuntimeError(
+                    f"CUDA GPU {gid} has less than 1 GiB for model weights after reserves. {hint}"
+                )
+        else:
+            avail_mib = max(1024, avail_mib)
         max_mem[int(gid)] = f"{avail_mib}MiB"
     return max_mem
 
@@ -463,6 +444,10 @@ def _resolve_hf_model_class(cfg: Any) -> Any:
             auto_it = getattr(transformers, "AutoModelForImageTextToText", None)
             if auto_it is not None:
                 return auto_it
+        if cls_name.endswith("ForCausalLM"):
+            cls = getattr(transformers, cls_name, None)
+            if getattr(cls, "_no_placement_params", None):
+                return cls
     return AutoModelForCausalLM
 
 
@@ -488,7 +473,9 @@ def _discover_cpu_only_module_paths(model_dir: pathlib.Path, no_place_params: li
         for k in keys:
             for suf in suffixes:
                 marker = f".{suf}."
-                if marker in k:
+                if k.startswith(f"{suf}."):
+                    paths.add(suf)
+                elif marker in k:
                     idx = k.find(marker)
                     paths.add(k[: idx + 1 + len(suf)])
                 elif k == suf or k.endswith(f".{suf}"):
@@ -511,6 +498,9 @@ def _load_hf_model(
 
     from .stream import _extract_cpu_only_suffixes, _move_module_respecting_cpu_only
 
+    mode = env_str("UTQ_CALIBRATE_NO_PLACE_ON_GPU", "auto")
+    if mode not in ("auto", "1", "0"):
+        raise ValueError("UTQ_CALIBRATE_NO_PLACE_ON_GPU must be auto, 1 or 0")
     trc = bool(trust_remote_code)
     has_accelerate = importlib.util.find_spec("accelerate") is not None
     load_kw: dict[str, Any] = {"dtype": torch.bfloat16, "trust_remote_code": trc}
@@ -522,46 +512,46 @@ def _load_hf_model(
     no_place = list(getattr(model_cls, "_no_placement_params", ()) or ())
     cpu_only_paths = _discover_cpu_only_module_paths(model_dir, no_place) if no_place else []
 
+    targets = gpus or [int(device_id)]
+    dev_str = str(device) if device is not None else f"cuda:{targets[0]}"
     if stream_layers:
         if has_accelerate:
             load_kw["device_map"] = {"": "cpu"}
             load_kw["low_cpu_mem_usage"] = True
-    elif gpus is not None and len(gpus) > 1:
-        if not has_accelerate:
+    elif dev_str.split(":")[0] in ("cpu", "mps"):
+        dev_str = dev_str.split(":")[0]
+        if has_accelerate:
+            load_kw["device_map"] = {"": dev_str}
+            if dev_str == "mps":
+                load_kw["device_map"].update(dict.fromkeys(cpu_only_paths, "cpu"))
+        elif dev_str == "mps":
+            move_to_dev_after = "mps"
+    elif not has_accelerate:
+        if len(targets) > 1:
             raise ModuleNotFoundError(
                 "Multi-GPU calibration (--gpus) requires `accelerate` (pip install accelerate).",
                 name="accelerate",
             )
-        load_kw["device_map"] = "auto"
-        load_kw["max_memory"] = _build_multi_gpu_max_memory(gpus)
+        move_to_dev_after = f"cuda:{targets[0]}"
     else:
-        target_gid = int(gpus[0]) if gpus else int(device_id)
-        dev_str = str(device) if device is not None else f"cuda:{target_gid}"
-        if dev_str == "cpu":
-            if has_accelerate:
-                load_kw["device_map"] = {"": "cpu"}
-        elif dev_str == "mps":
-            if has_accelerate:
-                if cpu_only_paths:
-                    dmap: dict[str, Any] = {"": "mps"}
-                    for cp in cpu_only_paths:
-                        dmap[cp] = "cpu"
-                    load_kw["device_map"] = dmap
-                else:
-                    load_kw["device_map"] = {"": "mps"}
-            else:
-                move_to_dev_after = "mps"
+        reserve = 0
+        if len(targets) > 1 or (cpu_only_paths and mode != "0"):
+            reserve = env_int("UTQ_CALIBRATE_HESSIAN_RESERVE_MIB", 0, min_value=0) or 0
+        if len(targets) > 1:
+            load_kw["device_map"] = "balanced" if reserve else "auto"
+            load_kw["max_memory"] = _build_multi_gpu_max_memory(targets, hessian_reserve_mib=reserve)
         else:
-            if has_accelerate:
-                if cpu_only_paths:
-                    dmap = {"": target_gid}
-                    for cp in cpu_only_paths:
-                        dmap[cp] = "cpu"
-                    load_kw["device_map"] = dmap
-                else:
-                    load_kw["device_map"] = {"": target_gid}
-            else:
-                move_to_dev_after = f"cuda:{target_gid}"
+            load_kw["device_map"] = {"": targets[0]}
+        if cpu_only_paths:
+            from ._placement import admit_tables, table_device_map
+
+            admitted = admit_tables(model_dir, cpu_only_paths, mode, targets, reserve)
+            if admitted or len(targets) == 1:
+                placement = table_device_map(
+                    model_cls, cfg, cpu_only_paths, targets, load_kw.get("max_memory"), admitted,
+                )
+                if placement is not None:
+                    load_kw["device_map"] = placement
 
     if used_cfg_fallback:
         load_kw["config"] = cfg

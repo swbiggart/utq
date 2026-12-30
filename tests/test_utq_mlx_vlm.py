@@ -674,14 +674,14 @@ class TestMlxVlmRoutingAndAdapters(unittest.TestCase):
                         "uvicorn": fake_uvicorn,
                     },
                 ),
-                mock.patch("utq.mlx.vlm._pkg", return_value=fake_pkg),
+                mock.patch("utq.mlx._vlm_server._pkg", return_value=fake_pkg),
             ):
                 rc = run_mlx_vlm_server(args, model_ref=str(ckpt), port=18088)
             self.assertEqual(rc, 0)
             self.assertEqual(len(utq_calls), 1)
             self.assertEqual(utq_calls[0]["backend"], "mlx_vlm")
             self.assertIs(fake_gen.load, orig_gen_load)
-            self.assertEqual(cfg_refreshes[0]["trust"], "true")
+            self.assertEqual(cfg_refreshes[0]["trust"], "false")
             self.assertEqual(cfg_refreshes[0]["preload"], str(ckpt))
             self.assertEqual(cfg_refreshes[0]["prefill"], "512")
 

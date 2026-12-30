@@ -497,7 +497,7 @@ class TestUtqHardeningContract(unittest.TestCase):
 
         # 2. Normalized planner footprint fields
         headers = {
-            "model.layers.0.self_attn.q_proj.weight": ("BF16", [256, 256]),
+            "model.layers.0.self_attn.o_proj.weight": ("BF16", [256, 256]),
             "model.layers.0.mlp.down_proj.weight": ("BF16", [256, 512]),
             "model.embed_tokens.weight": ("BF16", [1024, 256]),
         }
