@@ -8,9 +8,11 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 import weakref
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +24,7 @@ from utq.hf import loader
 from utq.index import TuneConfig, TuneUsageError, tune
 from utq.index import _tune_teacher as teacher
 from utq.index._tune_inputs import preflight
+from utq.index._tune_pack import measure_payload
 from utq.index._tune_search import search
 
 
@@ -66,7 +69,7 @@ class WorkerTests(unittest.TestCase):
                 stack.enter_context(patch.object(multi, "plan_placements"))
                 for name in ("base_manifest_sha256", "dense_recipe", "template"):
                     stack.enter_context(patch.object(tune, name))
-                stack.enter_context(patch.object(tune, "measure_payload", return_value=(1, 2)))
+                stack.enter_context(patch.object(tune, "measure_payload_breakdown", return_value=(1, 2, 0)))
                 stack.enter_context(patch.object(teacher, "documents", return_value=[]))
                 prepare = stack.enter_context(patch.object(teacher, "prepare_teacher", return_value=([cfg.xval], {})))
                 stack.enter_context(patch.object(teacher, "available_gib", return_value=ram))
@@ -225,6 +228,42 @@ class FakeCuda:
 
 
 class ScoringTests(unittest.TestCase):
+    def test_concurrent_cached_loads(self):
+        # Hold the first load until the other worker tries to enter it.
+        lock = teacher._LOAD_LOCK
+        contended = threading.Event()
+        evaluating = threading.Barrier(2, timeout=5)
+        initialized = []
+
+        class ContendedLock:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    contended.set()
+                    lock.acquire()
+
+            def __exit__(self, *args):
+                lock.release()
+
+        def load(*args, **kwargs):
+            self.assertTrue(lock.locked())
+            if not initialized:
+                self.assertTrue(contended.wait(5), "second worker did not contend during first load")
+                initialized.append(kwargs["device"])
+            # Blocking here also detects accidentally serializing inference.
+            return SimpleNamespace(eval=evaluating.wait)
+
+        cuda = SimpleNamespace(device=contextlib.nullcontext, empty_cache=lambda: None)
+        torch = SimpleNamespace(cuda=cuda, inference_mode=contextlib.nullcontext, bfloat16="bf16")
+        with patch.dict(sys.modules, torch=torch), patch.object(hf, "load", side_effect=load) as loader, \
+                patch.object(teacher, "_LOAD_LOCK", ContendedLock()), patch.object(teacher.gc, "collect"), \
+                patch("utq.index._tune_search.summarize", return_value={}), ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(teacher.score_checkpoint, Path("cached"), None, g, [], []) for g in (0, 1)]
+            for future in futures:
+                future.result(timeout=10)
+        self.assertEqual(loader.call_count, 2)
+        self.assertEqual(len(initialized), 1)
+        self.assertFalse(lock.locked())
+
     def score(self, gpu, failure=None):
         cuda = FakeCuda()
         torch = SimpleNamespace(cuda=cuda, inference_mode=contextlib.nullcontext, bfloat16="bf16", tensor=Mock())
@@ -404,8 +443,8 @@ class PlacementTests(unittest.TestCase):
                                "model.layers.44.proj.weight": self.torch.zeros(8),
                                "mtp.norm.weight": self.torch.zeros(64), key: self.torch.zeros(64)}, src / shard)
                     sizes = {}
-                    payload = tune.measure_payload(root, base, manifest=manifest, tensor_bytes=sizes)
-                    self.assertEqual(payload, tune.measure_payload(root, base, manifest=manifest))
+                    payload = measure_payload(root, base, manifest=manifest, tensor_bytes=sizes)
+                    self.assertEqual(payload, measure_payload(root, base, manifest=manifest))
                     with patch.object(multi, "cuda_capacity", return_value=96):
                         if index == 45 and count == 1:
                             self.assertEqual(payload, (128, 128))

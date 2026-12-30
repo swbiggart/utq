@@ -186,8 +186,8 @@ int main(int argc, char** argv) {
     }
     const unsigned checked = test_rate<2>() + test_rate<3>() + test_rate<4>() + test_rate<5>() + test_rate<6>()
                            + test_rate<7>() + test_rate<8>() + test_rate<9>() + test_rate<10>() + test_rate<11>()
-                           + test_rate<12>();
-    std::printf("PASS: %u unpacked states, both halves, bpw_x2=2..12, %u bit-exact FP32 lookups\n",
+                           + test_rate<12>() + test_rate<13>() + test_rate<14>() + test_rate<15>() + test_rate<16>();
+    std::printf("PASS: %u unpacked states, both halves, bpw_x2=2..16, %u bit-exact FP32 lookups\n",
                 checked, 2 * 3 * 65536);
     return 0;
 }

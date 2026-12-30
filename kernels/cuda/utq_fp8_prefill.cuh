@@ -128,7 +128,7 @@ void utq_prefill_fp8_bm64_kernel(
     float*          __restrict__ y_out_f32,      // [total_slots, N]
     const uint8_t*  __restrict__ g_lut_e4m3,     // [LUT_SZ]
     int N, int K,
-    const uint8_t*  __restrict__ expert_rate_cb, // nullptr if uniform; else [E] ((cb<<4)|rate_x2)
+    const uint8_t*  __restrict__ expert_rate_cb, // nullptr if uniform; else [E] ((cb<<5)|rate_x2)
     const uint64_t* __restrict__ expert_word_off,// nullptr if uniform; else [E]
     const uint8_t*  __restrict__ g_lut_e4m3_1 = nullptr,
     const uint8_t*  __restrict__ g_lut_e4m3_2 = nullptr
@@ -149,13 +149,13 @@ void utq_prefill_fp8_bm64_kernel(
     if constexpr (RATE_X2 == 0u) {
         if (!expert_rate_cb) return;
         const uint8_t tag = expert_rate_cb[e];
-        active_cb = static_cast<uint32_t>(tag >> 4);
-        active_r  = static_cast<uint32_t>(tag & 0xFu);
-        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+        active_cb = static_cast<uint32_t>(tag >> 5);
+        active_r  = static_cast<uint32_t>(tag & 31u);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 16u) return;
     } else {
         (void)g_lut_e4m3_1;
         (void)g_lut_e4m3_2;
-        constexpr uint8_t MY_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        constexpr uint8_t MY_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
         if (expert_rate_cb && expert_rate_cb[e] != MY_TAG) return;
     }
 

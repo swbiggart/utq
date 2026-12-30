@@ -43,7 +43,7 @@ def admit_tables(root: Path, paths: list[str], mode: str, gpus: list[int], reser
         free = sum(torch.cuda.mem_get_info(gid)[0] for gid in gpus)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
         return False
-    margin = 8 * _GIB if mode == "1" else (reserve_mib << 20) + 24 * _GIB * len(gpus)
+    margin = 8 * _GIB if mode == "1" else ((reserve_mib << 20) + 24 * _GIB) * len(gpus)
     return table_bytes > 0 and free > max(total, resident) + margin
 
 

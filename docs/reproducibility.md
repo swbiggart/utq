@@ -61,8 +61,9 @@ Keep **matched-control BF16 PLE**, **deployed group-64 NF4 PLE (`nf4_ple_gs64`)*
 - **Deterministic encoding:** pass `--deterministic` on `utq convert`, `utq quantize`, `utq calibrate`, or `utq tune run` to enforce fixed seeds and deterministic backend reduction order.
 - **Disjoint PV-Tuning gate:** build corpora with `utq tune build-corpus --dataset pv-mix --eval-scrub ... -o ./pv_corpus.jsonl` so the generated manifest records exact source digests, `corpus_sha256`, and `zero_overlap: true`, then verify candidates with `utq tune gate --corpus-manifest ... --candidate-manifest ...` across `fast_core`, blind `xood`, and `wt2` (exit `1` on `REJECT`).
 - **Encoder provenance** is recorded in `python/utq/pack/equivalent_encoder_tags.json`. The checkout registers
-  source tags by backend. Current CUDA (`185d710a87e2`) and Metal (`metal_5f0a3ee9b97a`) builds can reuse 0.3.0
-  source-build shards from the same backend (`7ee658cfb9d0` for CUDA and `metal_e7fff7fd1eb8` for Metal).
+  CUDA `512dc5aeecf7` and Metal `metal_8af6e58e81e5` for shard pool reuse with 0.3.0 builds on the same backend.
+  These include source tags `185d710a87e2` and `metal_5f0a3ee9b97a` and Linux CUDA wheel tags
+  `c05597651ee3` and `757f9a13464d`.
   Release wheels and the source distribution add that release's two Linux binary tags. The macOS wheel also
   adds its Metal tag. Reusing a shard from an earlier wheel requires that wheel's tag in the same backend group.
   Local resume requires an exact tag. See [encoder tags](verification.md#utq-030-encoder-tags-and-multi-family-verification)

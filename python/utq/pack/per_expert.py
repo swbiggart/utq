@@ -21,7 +21,7 @@ from .constants import (
     UTQ_ALIGN,
     UTQ_BIT_ORDER,
     UTQ_FEATURE_PER_EXPERT,
-    UTQ_FEATURE_RATE_1P0,
+    UTQ_FEATURE_RATE_1P0, UTQ_FEATURE_RATE_HIGH,
     UTQ_MIN_READER_VERSION,
     UTQ_MUL_CONST,
     UTQ_SCALE_FACTOR,
@@ -176,8 +176,8 @@ def pack_per_expert_moe_shard(
 
     for r_raw, p_raw in sorted(source_shards.items()):
         r = parse_strict_int(r_raw)
-        if not (2 <= r <= 12):
-            raise ValueError(f"Invalid source bpw_x2={r} (expected 2..12)")
+        if not (2 <= r <= 16):
+            raise ValueError(f"Invalid source bpw_x2={r} (expected 2..16)")
         p = pathlib.Path(p_raw)
         verify_utq_safetensors(p, strict_utq=True)
         hdr, data_start, _ = read_safetensors_header(p)
@@ -342,6 +342,8 @@ def pack_per_expert_moe_shard(
             req_feats.append(UTQ_FEATURE_PER_EXPERT)
         if 2 in rate_hist:
             req_feats.append(UTQ_FEATURE_RATE_1P0)
+        if any(r >= 13 for r in rate_hist):
+            req_feats.append(UTQ_FEATURE_RATE_HIGH)
         min_ver = UTQ_MIN_READER_VERSION
 
         meta_out: dict[str, str] = {

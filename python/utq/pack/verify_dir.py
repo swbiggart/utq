@@ -18,6 +18,7 @@ from .constants import (
     UTQ_CROSS_SHARD_CORE_KEYS,
     UTQ_CROSS_SHARD_LAYER_KEYS,
     UTQ_FEATURE_PER_EXPERT,
+    UTQ_FEATURE_RATE_HIGH,
     UTQ_MUL_CONST,
     UTQ_SCALE_FACTOR,
     check_cross_shard_metadata_consistency,
@@ -369,6 +370,9 @@ def verify_utq_dir(
                         f"{sname}: SHA-256 mismatch (disk={insp['sha256']}, manifest={shard_sha_map[sname]})"
                     )
 
+    has_rate_high = any(r["has_rate_high"] for r in shard_results)
+    if has_rate_high != (UTQ_FEATURE_RATE_HIGH in cfg_req_features):
+        errors.append("utq_config.json: rate_high must match use of bpw_x2 >= 13")
     has_any_per_expert = any(r.get("n_trellis_flat", 0) > 0 for r in shard_results)
     if has_any_per_expert and UTQ_FEATURE_PER_EXPERT not in cfg_req_features:
         errors.append(
@@ -433,6 +437,8 @@ def verify_utq_dir(
         qcfg_req_feats = _validate_complete_config_json(
             mdir, idx_data, errors, warnings, has_any_per_expert=has_any_per_expert
         )
+        if has_rate_high != (UTQ_FEATURE_RATE_HIGH in (qcfg_req_feats or [])):
+            errors.append("config.json: rate_high must match use of bpw_x2 >= 13")
         if not _has_tokenizer_file(mdir):
             errors.append(
                 "packaging_mode='complete' requires tokenizer.json or tokenizer_config.json in checkpoint directory"

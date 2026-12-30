@@ -264,7 +264,7 @@ class TestPerExpertExtensionConformance(unittest.TestCase):
             for label, rates, cbs in (
                 ("r5_cb2", [4, 5, 6], [0, 2, 0]),
                 ("r8_cb0", [4, 8, 6], [0, 0, 0]),
-                ("r13_cb1", [4, 13, 6], [0, 1, 0]),
+                ("r17_cb1", [4, 17, 6], [0, 1, 0]),
             ):
                 p = root / f"bad_{label}.safetensors"
                 mb, u8 = _flat_proj_specs("model.layers.0.mlp.experts.gate_proj", rates, cbs)

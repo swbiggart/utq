@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Thin re-exports of canonical `1.0-6.0 bpw` geometry and `utq.pack` validation helpers."""
+"""Thin re-exports of canonical `1.0-8.0 bpw` geometry and `utq.pack` validation helpers."""
 from __future__ import annotations
 
 from .._core.geometry import bpw_to_bpw_x2 as parse_mix_bpw_x2

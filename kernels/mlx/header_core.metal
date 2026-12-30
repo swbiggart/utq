@@ -65,35 +65,44 @@ struct UtqUseHalfAcc { static constant constexpr bool value = true; };
 template <>
 struct UtqUseHalfAcc<float> { static constant constexpr bool value = false; };
 
-// Exact LSB-first 16-bit trellis state extraction from 64-bit window (lo32, hi32)
+// Exact LSB-first 16-bit trellis state extraction from a window of up to 72 bits (lo32, hi32)
 template <uint SH, uint MODE = (SH == 0u) ? 3u : ((SH + 16u <= 32u) ? 0u : ((SH >= 32u) ? 1u : 2u))>
 struct UtqExt16;
 
 template <uint SH>
 struct UtqExt16<SH, 3u> {
-    static inline uint run(uint lo32, uint) { return lo32 & 0xFFFFu; }
+    static inline uint run(uint lo32, ulong) { return lo32 & 0xFFFFu; }
 };
 
 template <uint SH>
 struct UtqExt16<SH, 0u> {
-    static inline uint run(uint lo32, uint) { return extract_bits(lo32, SH, 16u); }
+    static inline uint run(uint lo32, ulong) { return extract_bits(lo32, SH, 16u); }
 };
 
 template <uint SH>
 struct UtqExt16<SH, 1u> {
-    static inline uint run(uint, uint hi32) { return extract_bits(hi32, SH - 32u, 16u); }
+    static inline uint run(uint, ulong hi32) { return uint(hi32 >> (SH - 32u)) & 0xffffu; }
 };
 
 template <uint SH>
 struct UtqExt16<SH, 2u> {
-    static inline uint run(uint lo32, uint hi32) {
+    static inline uint run(uint lo32, ulong hi32) {
         return ((lo32 >> SH) | (hi32 << (32u - SH))) & 0xFFFFu;
     }
 };
 
 template <uint SH>
-inline uint utq_ext16(uint lo32, uint hi32) {
+inline uint utq_ext16(uint lo32, ulong hi32) {
     return UtqExt16<SH>::run(lo32, hi32);
+}
+
+// At 7–8 bpw the last state extends past bit 63. Read only words inside this tile.
+template <uint R, typename Ptr>
+inline ulong utq_upper_bits(Ptr tw, uint wi, uint off, uint high) {
+    if (R < 14u) return high;
+    const ulong a = wi + 1u < 4u * R ? tw[wi + 1u] : 0u;
+    const ulong b = wi + 2u < 4u * R ? tw[wi + 2u] : 0u;
+    return ulong(high) | (((a | (b << 32)) >> off) << 32);
 }
 
 // UB-free funnel shift: for all rates except rate_x2==9, off is strictly in [1..31]
@@ -341,7 +350,8 @@ struct UtqC1Loop<CB_ID, RATE_X2, SK_TG, NR, true> {
                         const uint t0 = tw[i0];
                         const uint t1 = v1 ? tw[i1] : 0u;
                         const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-                        const uint hi32 = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                        const uint high = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                        const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
 
                         const half4 w0 = half4(
                             s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
@@ -472,7 +482,8 @@ struct UtqC1Loop<CB_ID, RATE_X2, SK_TG, NR, false> {
                         const uint t0 = tw[i0];
                         const uint t1 = v1 ? tw[i1] : 0u;
                         const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-                        const uint hi32 = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                        const uint high = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                        const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
 
                         const float4 w0 = float4(
                             float(s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT]),

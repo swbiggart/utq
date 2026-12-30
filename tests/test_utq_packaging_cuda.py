@@ -8,6 +8,7 @@ import io
 from itertools import combinations
 import json
 import os
+import pathlib
 from pathlib import Path
 import subprocess
 import sys
@@ -26,6 +27,24 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_wheels.sh"
 
 
 class TestCudaWheelLookup(unittest.TestCase):
+    def test_cuda_abi_version(self):
+        header = SCRIPT.parents[1] / "kernels/cuda/utq_cuda_runtime.h"
+        self.assertRegex(header.read_text(), r"(?m)^#define UTQ_CUDA_ABI_VERSION\s+3u$")
+
+    def test_gate_four_venv_lib64_symlink(self):
+        assertion = next(line for line in SCRIPT.read_text().splitlines() if line.startswith("assert enc == "))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = root / "lib" / "utq" / "_libs" / "libutq_trellis_enc.so"
+            lib.parent.mkdir(parents=True)
+            lib.touch()
+            (root / "lib64").symlink_to("lib", target_is_directory=True)
+            package = SimpleNamespace(__file__=root / "lib64" / "utq" / "__init__.py")
+            scope = dict(utq=package, pathlib=pathlib, enc=lib.resolve())
+            exec(assertion, scope)
+            with self.assertRaises(AssertionError):
+                exec(assertion, dict(scope, enc=root / lib.name))
+
     def test_sm121_runtime_and_encoder_without_compiler(self):
         self.assertIn(121, _native._BUNDLED_CUDA_SMS)
         env = {"UTQ_CUDA_RUNTIME_LIB": "", "UTQ_CUDA_ENCODER_LIB": ""}

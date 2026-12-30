@@ -187,13 +187,16 @@ Regenerate an incompatible plan from the source checkpoint. If encoder tags diff
 the affected shards with the same build. Standalone finalization without source weights can check the shard
 structure and any explicit plan assignments, but cannot establish full source coverage.
 
+On `gauss1024_i8` (`cb=2`), 6.5 and 7.0 bpw give substantial gains in signal-to-noise ratio over 6.0 bpw.
+At 7.5 and 8.0 bpw, gains taper off as distortion approaches the signed-int8 LUT floor.
+
 | Option | Short | Default | Description |
 |---|---|---|---|
 | `MODEL` / `--model-dir DIR` | `-m` | required | Source Hugging Face checkpoint directory |
 | `--output DIR` | `-o` | required | Output directory for finalized `utq.v1` checkpoint |
-| `--bpw SPEC` | `-b` | — | Uniform half-bit bpw (1.0–6.0) or layer range map (e.g. `0-3:3.5,4-39:2.5`) |
+| `--bpw SPEC` | `-b` | — | Uniform half-bit bpw (1.0–8.0) or layer range map (e.g. `0-3:3.5,4-39:2.5`) |
 | `--target-gib GIB` | — | — | Target total resident memory footprint in GiB |
-| `--target-bpw BPW` | — | — | Target average quantized bits per weight (1.0–6.0) |
+| `--target-bpw BPW` | — | — | Target average quantized bits per weight (1.0–8.0) |
 | `--plan FILE` | — | — | Single-target `.json` or `.toml` plan from `utq plan` |
 | `--device-memory-gib GIB` | — | — | Per-device VRAM or unified memory budget in GiB (mutually exclusive with `--bpw`/`--target-gib`/`--target-bpw`/`--plan`) |
 | `--max-model-len INT` | — | `8192` | Maximum sequence length for `--device-memory-gib` KV-cache budgeting |
@@ -202,7 +205,7 @@ structure and any explicit plan assignments, but cannot establish full source co
 | `--gpu-memory-utilization FLOAT` | — | `0.90` | Usable device memory fraction in `[0.10, 0.99]` |
 | `--reserve-gib GIB` | — | auto | Optional per-device runtime/activation reserve override in GiB |
 | `--kv-gib GIB` / `--fixed-overhead-gib GIB` | — | 0.0 / 0.0 | Extra KV-cache and fixed runtime reserves in GiB (for planning modes) |
-| `--min-bpw BPW` / `--max-bpw BPW` | — | 2.0 / 6.0 | Half-bit bounds in 1.0–6.0 bpw when planning |
+| `--min-bpw BPW` / `--max-bpw BPW` | — | 2.0 / 6.0 | Half-bit bounds in 1.0–8.0 bpw when planning |
 | `--offload-pattern REGEX` | — | none | Repeatable regex for tensors offloaded outside the resident budget |
 | `--dataset {mix,diverse}` | — | `mix` | Built-in calibration preset (default when no `--corpus`, `--hessian-dir`, or RTN flag is given) |
 | `--corpus FILE` | — | none | Calibration corpus file (`.jsonl` or `.txt`) |
@@ -215,16 +218,20 @@ structure and any explicit plan assignments, but cannot establish full source co
 | `--shuffle-seed SEED` | — | 42 | Corpus shuffle seed |
 | `--layers-per-batch N` | — | 4 | Decoder layers per forward wave |
 | `--stream-layers` | — | off | Keep BF16 model on CPU and stream waves onto one GPU (conflicts with multi-GPU `--gpus`) |
+| `--stream-from-disk` | — | off | Load one physical decoder layer from safetensors at a time in standard calibration. Mutually exclusive with `--stream-layers` |
+| `--activation-dir DIR` | — | system temporary directory for non-looped decoders | Required for looped decoders with `--stream-from-disk`. Use local NVMe for temporary activation memmaps |
+| `--activation-cap-gib GIB` | — | unset | Positive upper bound on activation memmap bytes in GiB |
+| `--cal-len N` | — | same as `--tokens-per-doc` | Set `tokens_per_doc`, passed to calibration as `cal_len` |
 | `--capture-lm-head-fisher` | — | off | Capture diagonal softmax Fisher weights for `lm_head` |
 | `--no-lm-head-fisher` | — | off | Disable auto-enabled softmax Fisher weighting for `lm_head` |
 | `--preset {fast,balanced,quality,max}` | — | `balanced` | Encoder preset (all presets default to `--mode standard`; `max` defaults `--max-docs 1568` and `--pv-preset thorough`) |
 | `--mode {standard,sequential}` | — | `standard` | `standard` (default across all presets; supports multi-GPU, `--hessian-dir`, and `--shard-pool`) or experimental opt-in error-propagating `sequential` pass (inline sequential supports `--embed-bpw`, `--lm-head-bpw`, and `--capture-lm-head-fisher`, and rejects `--save-hessians-dir` and `--shard-pool`; `--deterministic` uses per-layer seeds derived from the base seed) |
 | `--deterministic` | — | off | Enforce deterministic algorithms, seeds, and reduction order |
 | `--scope {auto,experts,dense,all}` | — | `auto` | Quantization scope |
-| `--dense-bpw BPW` | — | none | Dense projection bpw (1.0–6.0) for `--scope all` or `--scope dense` (supported with budget flags; conflicts with a pre-computed `--plan`) |
+| `--dense-bpw BPW` | — | none | Dense bpw (1.0–8.0) for `all` or `dense`. Allows budgets, excludes `--plan` |
 | `--exclude-proj NAMES` | — | none | Comma-separated dense projection short names to keep BF16 |
-| `--vision-bpw BPW` | — | none | Quantize floating-point 2D visual linear weights in half-bit steps from 1.0 to 6.0 bpw |
-| `--embed-bpw BPW` / `--lm-head-bpw BPW` | — | none | Quantize `embed_tokens` or `lm_head` at half-bit bpw (1.0–6.0) |
+| `--vision-bpw BPW` | — | none | Quantize 2D floating-point vision weights in half-bit steps (1.0–8.0 bpw) |
+| `--embed-bpw BPW` / `--lm-head-bpw BPW` | — | none | Half-bit `embed_tokens` or `lm_head` precision (1–8 bpw) |
 | `--codebook-id {0,1,2}` | — | auto | Override codebook (`0=gauss128_i8`, `1=gauss512_i8`, `2=gauss1024_i8`; 1.0 bpw allows `0` only) |
 | `--gpus GPUS` | — | all visible | Comma-separated CUDA device indices (e.g. `0,1`) |
 | `--device DEVICE` | — | `auto` | Backend: `auto`, `cuda`, `cuda:N`, `metal`, or `mps` |
@@ -271,7 +278,8 @@ utq convert ./model-bf16 -o ./model-utq-16g --device-memory-gib 16 --preset qual
 
 ### `utq plan`
 
-Compute a mixed-precision half-bit (1.0–6.0 bpw) allocation from `.safetensors` headers alone, using greedy allocation with bounded local-swap refinement. No weights are loaded (stdlib only).
+Compute a mixed-precision allocation in half-bit steps (1.0–8.0 bpw) from `.safetensors` headers alone.
+The planner uses greedy allocation with bounded local swaps and loads no weights (stdlib only).
 
 ```text
 utq plan [MODEL] (-m DIR) (--target-gib GIB | --target-bpw BPW | --targets LIST | --device-memory-gib GIB) [options]
@@ -281,7 +289,7 @@ utq plan [MODEL] (-m DIR) (--target-gib GIB | --target-bpw BPW | --targets LIST 
 |---|---|---|---|
 | `MODEL` / `--model-dir DIR` | `-m` | required* | Local source Hugging Face checkpoint directory (*mutually exclusive with `--index`/`--source`) |
 | `--target-gib GIB` | — | — | Single-target total resident memory footprint in GiB |
-| `--target-bpw BPW` | — | — | Single-target average quantized bits per weight (1.0–6.0 bpw; local `--target-bpw 1.0` requires `--min-bpw 1.0`) |
+| `--target-bpw BPW` | — | — | Average bpw (1.0–8.0). Local `--target-bpw 1.0` requires `--min-bpw 1.0` |
 | `--targets LIST` | — | — | Comma-separated multi-target budgets for shard-pool planning (e.g. `16,24,32`) |
 | `--targets-mode {gib,bpw}` | — | `gib` | Units for `--targets` values |
 | `--device-memory-gib GIB` | — | — | Per-device VRAM or Apple Silicon unified memory budget in GiB (mutually exclusive with `--target-gib`, `--target-bpw`, `--targets`); computes exact KV cache + runtime overhead from `config.json`, emits `"memory_budget"`, and fails closed on OOM |
@@ -295,7 +303,7 @@ utq plan [MODEL] (-m DIR) (--target-gib GIB | --target-bpw BPW | --targets LIST 
 | `--scope {auto,experts,dense,all}` | — | `auto` | Quantization scope |
 | `--plan-profile {quality,balanced,speed}` | — | none | Experimental CPU allocation policy for checkpoint headers. Defaults to projection granularity when enabled. |
 | `--granularity {layer,projection,expert}` | — | `layer` | Precision (bpw) allocation granularity (`expert` requires `--index`) |
-| `--min-bpw BPW` / `--max-bpw BPW` | — | 2.0 / 6.0 | Half-bit bounds in 1.0–6.0 bpw |
+| `--min-bpw BPW` / `--max-bpw BPW` | — | 2.0 / 6.0 | Half-bit bounds in 1.0–8.0 bpw |
 | `--index PATH_OR_REPO` | — | none | Plan from a UTQ Index (`utq_index.json` or HF `owner/repo[@rev]`) |
 | `--source PATH_OR_REPO` | — | none | Plan directly from repeatable source checkpoints (zero-index mode) |
 | `--domain BLEND` | — | `general` | Domain profile or weighted blend for `--index` / `--source` planning |
@@ -355,6 +363,7 @@ Stream-quantize decoder layers, one projection at a time, into 16 KiB-aligned `u
 - **NVIDIA CUDA** uses `utq[quant]` on Linux x86_64, WSL2 x86_64 or Linux aarch64. Both Linux wheels bundle the encoder. Only the [source fallback](#utq-build-encoder) needs the CUDA Toolkit. All GPUs in `--gpus` must share an SM architecture. Use WSL2 on Windows.
 - **Apple Silicon (Metal 3.2+):** `utq[quant]` on macOS 15+ arm64 (Xcode Command Line Tools when building from sdist). Without CUDA, `--device auto` selects the native Metal encoder. Capture FP64 Hessians locally with `utq calibrate --hessians-only --device mps`, pass precomputed Hessians via `--hessian-dir`, or use RTN via `--allow-rtn-fallback`. Standard inline `utq calibrate --target` and `utq build-encoder` require NVIDIA CUDA; explicit opt-in inline `--mode sequential` runs on CUDA or Apple Silicon Metal/MPS.
 - **Embeddings and `lm_head`:** pass `--embed-bpw` to quantize `embed_tokens` (`model-utq-embed.safetensors`, identity Hessian / row-wise RMS scaling) and `--lm-head-bpw` to quantize `lm_head` (`model-utq-lm_head.safetensors`, using `--lm-head-hessian` or an auto-discovered `hessian_lm_head*.pt` in `--hessian-dir`). Omit them to keep both as passthrough during `utq finalize --base-dir`.
+  With tied embeddings, `--lm-head-bpw` requires a separate `lm_head.weight`.
 
 ```text
 utq quantize [MODEL] -o DIR (-b SPEC | --plan FILE) [options]
@@ -364,15 +373,15 @@ utq quantize [MODEL] -o DIR (-b SPEC | --plan FILE) [options]
 |---|---|---|---|
 | `MODEL` / `--model-dir DIR` | `-m` | required | Source Hugging Face checkpoint directory |
 | `--output DIR` | `-o` | required | Output directory for quantized shards |
-| `--bpw SPEC` | `-b` | — | Uniform bits per weight (1.0–6.0 bpw) or layer range map (e.g. `0-3:4.5,4-59:3.5,60-63:4.5`) |
+| `--bpw SPEC` | `-b` | — | Uniform bpw (1.0–8.0) or layer range map (e.g. `0-3:4.5,4-59:3.5,60-63:4.5`) |
 | `--plan FILE` | — | — | Single-target `utq.plan.v1` file (`.json` or `.toml`) from `utq plan` |
 | `--hessian-dir DIR` | — | none | Directory containing pre-captured per-layer Hessian caches |
-| `--dense-bpw BPW` | — | `--bpw` | Dense projection bits per weight (1.0–6.0 bpw) for `--scope all` |
+| `--dense-bpw BPW` | — | `--bpw` | Dense projection bits per weight (1.0–8.0 bpw) for `--scope all` |
 | `--dense-hessian-dir DIR` | — | none | Optional pre-captured dense layer Hessian directory for `--scope all` |
 | `--exclude-proj NAMES` | — | none | Comma-separated dense projection short names to keep lossless BF16 (e.g. `linear_attn.out_proj`) |
-| `--vision-bpw BPW` | — | none | Quantize floating-point 2D visual linear weights in half-bit steps from 1.0 to 6.0 bpw |
-| `--embed-bpw BPW` | — | none | Quantize `embed_tokens` at half-bit bpw (1.0–6.0, e.g. 4.0) as `kind="embedding"` into `model-utq-embed.safetensors` |
-| `--lm-head-bpw BPW` | — | none | Quantize `lm_head` at half-bit bpw (1.0–6.0, e.g. 5.0 or 6.0) as `kind="dense"` into `model-utq-lm_head.safetensors` (fails closed when word embeddings are tied and no separate `lm_head.weight` exists) |
+| `--vision-bpw BPW` | — | none | Quantize 2D floating-point vision weights in half-bit steps (1.0–8.0 bpw) |
+| `--embed-bpw BPW` | — | none | Set `embed_tokens` bpw (1.0–8.0) in half-bit steps with `kind="embedding"` |
+| `--lm-head-bpw BPW` | — | none | Set `lm_head` bpw (1.0–8.0) in half-bit steps with `kind="dense"` |
 | `--lm-head-hessian PATH` | — | auto | Optional `.pt` `[D, D]` final-hidden-state Hessian for `lm_head` (from published UTQ Hessian packs or custom pre-`lm_head` calibration; accepts `{"H": ...}` / `hessian` / `lm_head` / `H_lm_head` dicts or a raw `[D, D]` tensor). When omitted with `--lm-head-bpw`, auto-discovers `hessian_lm_head*.pt` (or fallback `lm_head.pt` / `lm_head_hessian.pt`) in `--hessian-dir` before requiring `--allow-rtn-fallback` |
 | `--lm-head-fisher PATH` | — | auto | Optional `.pt` `[V]` diagonal softmax Fisher row weights for Fisher-weighted `lm_head` Viterbi encoding (auto-discovers `lm_head_fisher*.pt` in `--hessian-dir` or beside `--lm-head-hessian`) |
 | `--no-lm-head-fisher` | — | off | Disable auto-discovered `lm_head_fisher*.pt` row weighting |
@@ -424,10 +433,9 @@ source model. See [utq discover](#utq-discover).
 - **NVIDIA CUDA** supports a single GPU, multiple GPUs (`--gpus` via `accelerate`) or CPU-offloaded layer streaming (`--stream-layers`). Inline encoding uses the same [encoder discovery](#utq-build-encoder) as quantization.
 - **Apple Silicon:** `--hessians-only` runs on MPS (auto-selected, or pass `--device mps`), and inline `--mode sequential` runs on MPS + Metal (auto-selected, or pass `--device metal`/`mps`), so calibrate → quantize → finalize runs entirely on a Mac. CPU is also accepted for `--hessians-only`.
 
-For multi-GPU calibration, set `UTQ_CALIBRATE_HESSIAN_RESERVE_MIB=4096` to lower GPU 0's `max_memory`
-budget (or the first requested GPU if `--gpus` excludes GPU 0) by 4 GiB in addition to runtime headroom
-of at least 6 GiB on that device, and switch `device_map` from `"auto"` to `"balanced"`. Note that
-with `--gpus 2,0`, the reserve still applies to GPU 0 while GPU 2 remains the first requested device.
+For multi-GPU calibration, `UTQ_CALIBRATE_HESSIAN_RESERVE_MIB=4096` reserves 4 GiB on each
+requested GPU in addition to at least 6 GiB of runtime headroom. This switches `device_map`
+from `"auto"` to `"balanced"`. Each GPU must retain at least 1 GiB for model weights.
 Choose a positive value in MiB for your workload. Zero or unset keeps automatic placement
 (`device_map="auto"` without the extra reserve). Streamed runs ignore this setting.
 Single-GPU runs use the reserve only when checking whether lookup tables fit in VRAM.
@@ -457,6 +465,12 @@ and fails on operations without deterministic implementations. For multi-GPU cap
 the output head. The final batch captures the head. Routed Hessians transfer to host memory
 one layer at a time before saving when the accumulators fit on the GPUs.
 
+With `--stream-from-disk`, looped decoders require an explicit `--activation-dir`. For a
+`--layers` subset, replay stops at the final visit to the last requested layer. After the
+first visit, the free-space check multiplies its activation bytes by the scheduled visit
+count and adds 25% headroom. A hidden size of 2,048 or more requires another 64 GiB free.
+Temporary files are removed when calibration completes or raises an error.
+
 `--scope dense` on an MoE model selects attention, dense MLP and shared expert projections.
 Use `--exclude-proj linear_attn.out_proj` to leave that projection in its original precision.
 Pair the dense carrier with experts from the same model, weights, seed and compatible encoder.
@@ -475,16 +489,20 @@ data separately.
 | `--target SPEC` | — | required unless `--hessians-only` | Repeatable `BPW=DIR`, `DIR@BPW` (with optional `:dense=BPW` / `:lm_head=BPW`), or `plan:FILE=DIR` target |
 | `--hessians-only` | — | off | Capture per-layer + untied `lm_head` FP64 Hessians (plus optional `lm_head_fisher.pt` with `--capture-lm-head-fisher`, observed pre-final-logit-softcapping), `hessian_meta.json`, and `MANIFEST.sha256` without quantizing shards (requires `--save-hessians-dir`; conflicts with `--target`) |
 | `--stream-layers` | — | off | Keep BF16 model on CPU and stream `--layers-per-batch` decoder layers onto GPU at a time to bound peak VRAM (cannot combine with multi-GPU `--gpus`) |
+| `--stream-from-disk` | — | off | Load one physical decoder layer from safetensors at a time in standard calibration. Mutually exclusive with `--stream-layers` |
+| `--activation-dir DIR` | — | system temporary directory for non-looped decoders | Required for looped decoders with `--stream-from-disk`. Use local NVMe for temporary activation memmaps |
+| `--activation-cap-gib GIB` | — | unset | Positive upper bound on activation memmap bytes in GiB |
+| `--cal-len N` | — | same as `--tokens-per-doc` | Set `tokens_per_doc`, passed to calibration as `cal_len` |
 | `--gpus GPUS` | — | none | Comma-separated CUDA GPU indices for multi-GPU BF16 sharding via `accelerate` (e.g. `0,1`; mutually exclusive with `--device`) |
 | `--preset {fast,balanced,quality}` | — | `balanced` | Encoder preset (all presets default to `--mode standard`) |
 | `--mode {standard,sequential}` | — | `standard` | `standard` or experimental opt-in inline `sequential` (rejected with `--hessians-only`, `--shard-pool`, `--embed-bpw`, `--lm-head-bpw`, `--dense-hessian-dir`, and `--capture-lm-head-fisher`) |
 | `--deterministic` | — | off | Enable deterministic CUDA/Metal/PyTorch execution and fixed seeds |
 | `--scope {auto,experts,dense,all}` | — | `auto` | Quantization scope (`auto`, `experts`, `dense`, or combined MoE+dense `all`) |
-| `--dense-bpw BPW` | — | none | Default dense projection bits per weight (1.0–6.0 bpw) for `--scope all` |
+| `--dense-bpw BPW` | — | none | Default dense projection bits per weight (1.0–8.0 bpw) for `--scope all` |
 | `--dense-hessian-dir DIR` | — | none | Optional pre-captured dense layer Hessian directory for `--scope all` (inline if omitted) |
 | `--exclude-proj NAMES` | — | none | Comma-separated dense projection short names to keep lossless BF16 (e.g. `linear_attn.out_proj`) |
-| `--embed-bpw BPW` | — | none | Default `embed_tokens` bits per weight (1.0–6.0 bpw) quantized inline into `model-utq-embed.safetensors` (rejected with `--hessians-only`) |
-| `--lm-head-bpw BPW` | — | none | Default `lm_head` bits per weight (1.0–6.0 bpw) quantized inline into `model-utq-lm_head.safetensors` |
+| `--embed-bpw BPW` | — | none | Inline `embed_tokens` default (1.0–8.0 bpw). Conflicts with `--hessians-only` |
+| `--lm-head-bpw BPW` | — | none | Inline `lm_head` default (1.0–8.0 bpw) for `model-utq-lm_head.safetensors` |
 | `--lm-head-hessian PATH` | — | inline | Optional pre-captured `.pt` Hessian for `lm_head` |
 | `--lm-head-fisher PATH` | — | inline | Optional pre-captured `.pt` softmax Fisher weights for `lm_head` |
 | `--no-lm-head-fisher` | — | off | Disable softmax Fisher weighting for inline `lm_head` quantization |
@@ -716,6 +734,20 @@ utq search --author swbiggart --json
 For routed weights, standard `utq quantize` measures each expert’s Hessian-weighted error against
 the source weights during encoding. It stores the error ratios and available routing counts
 in the shard headers and assembles `utq_stats.json` from those headers, including resumed layers.
+
+Inline calibration measures each tier against the BF16 source, including the highest tier.
+In `utq.stats.v1`, `ref_mode="source"` identifies source-referenced `H_err` ratios
+(`h_err_f16_b64`) and `moe_hits` counts (`expert_hits_u32_b64`). Saving Hessians is optional.
+Each routed layer in inline calibration has a matching `.stats.json` file beside the output
+and pooled shard. Resume and pool reuse check the shard SHA-256 and merge the measurements
+into `utq_stats.json`. Missing or mismatched measurements trigger a new capture for that
+layer if no valid pool entry is available.
+
+For `utq index plan` or one-step `utq mix`, supply a JSON object such as
+`{"includes_traffic":true,"layers":{"0":[0.3,0.7]}}`. Each layer lists finite nonnegative
+weights in expert order with positive total mass. Weights are normalized to mean one per layer.
+When `includes_traffic` is true, use `--traffic-power 0` and omit routing and domain profiles
+to avoid counting traffic twice. Otherwise the weights multiply the usual routing shares.
 When you use `--layers`, compatible shards already in the output directory contribute their measurements.
 An explicit `--router-profile` takes precedence over calibration counts.
 
@@ -781,7 +813,7 @@ utq index verify ./utq_index.json --remote --json
 Compute per-expert quantization error sidecar (`utq_stats.json`, `utq.stats.v1`) for a local UTQ source checkpoint directory. When `--hessian-dir` is supplied, `--ref-dir` is required and must point to a compatible higher-precision UTQ source checkpoint directory (with like-named UTQ shards, codebooks, trellis, scales, and signs — not an unquantized BF16 base directory). Omitting both `--ref-dir` and `--hessian-dir` computes the no-reference scale-energy proxy.
 
 ```text
-utq index stats SOURCE_DIR [--ref-dir REF_UTQ_DIR] [--hessian-dir HESSIAN_DIR] -o FILE [options]
+utq index stats SOURCE_DIR [--ref-dir REF_UTQ_DIR] [--hessian-dir HESSIAN_DIR] [-o FILE] [--overwrite] [options]
 ```
 
 | Option | Short | Default | Description |
@@ -790,6 +822,7 @@ utq index stats SOURCE_DIR [--ref-dir REF_UTQ_DIR] [--hessian-dir HESSIAN_DIR] -
 | `--ref-dir DIR` | — | optional | Compatible higher-precision UTQ reference checkpoint directory (required with `--hessian-dir`) |
 | `--hessian-dir DIR` | — | none | Optional per-layer Hessian directory for Hessian-weighted error (requires `--ref-dir`) |
 | `--output FILE` | `-o` | `<SOURCE_DIR>/utq_stats.json` | Output `utq_stats.json` path |
+| `--overwrite` | — | off | Allow `scale_energy_proxy` to replace `encoder_measurement` when `--ref-dir` is omitted |
 | `--base-model REPO_ID` | — | none | Optional upstream base model repo ID |
 | `--device SPEC` | — | `cpu` | Diff device (`cpu`, `auto`, `cuda[:N]`, `mps`; falls back to CPU on MPS) |
 | `--no-tui` | — | off | Disable live ANSI Horizon progress TUI on stderr |
@@ -808,9 +841,12 @@ in `utq_index.json` it includes fixed resident bytes (`budget_scope="total_resid
 and reports `budget_scope="routed_shards_only"`. A missing requested domain other than `general` stops planning.
 
 The `planner` field in `utq.recipe.v1` identifies the solver. Small plans use exact dynamic programming
-(`exact_dp`). Large MoE plans use a near-optimal Lagrangian solver (`lagrangian`) that prices upgrades by
-loss reduction per byte and spends the remaining budget on feasible upgrades. Both enforce the byte cap.
-Only the dynamic program guarantees a global optimum for the planning objective.
+(`exact_dp` or `joint_exact_dp`). Large MoE plans use a near-optimal Lagrangian solver (`lagrangian` or
+`joint_lagrangian`) that prices upgrades by loss reduction per byte and spends the remaining budget on
+feasible upgrades. Joint Lagrangian solves fix candidate auxiliary donor pairs over shared per-layer
+curves (evaluating all feasible Pareto pairs up to 24, or a window around the Lagrangian anchor above
+that) before selecting the lowest-loss allocation. All solvers enforce the byte cap. Only the dynamic
+programs guarantee a global optimum for the planning objective.
 
 ```text
 utq index plan (--index PATH_OR_REPO | --source PATH_OR_REPO ...) (--target-bytes BYTES | --target-gib GIB) [options]
@@ -835,6 +871,8 @@ utq index plan (--index PATH_OR_REPO | --source PATH_OR_REPO ...) (--target-byte
 | `--role-weights GATE,UP,DOWN` | — | 0.28,0.32,0.40 | Relative gate, up and down projection weights |
 | `--protect-early-layers N` | — | `auto` | Prioritize the first 15% of layers, rounded to the nearest layer with a minimum of one. Set to zero to disable. |
 | `--traffic-power FLOAT` | — | 0.7 | Exponent applied to captured hit counts when no routing or domain profile is available |
+| `--sensitivity-file FILE` | — | none | Import per-expert sensitivity for exact planning. Set `--traffic-power 0` when the table includes traffic |
+| `--sensitivity-blend FLOAT` | — | 1 | Interpolate from ordinary expert weights (0) to externally weighted values (1) |
 | `--rare-prior FLOAT` | — | 0.10 | Uniform traffic shrinkage in [0.0, 1.0] protecting rare experts |
 | `--domain BLEND` | — | `general` | Domain profile or weighted blend |
 | `--router-profile FILE` | — | none | Optional custom `utq.router_profile.v1` JSON file |
@@ -871,9 +909,19 @@ utq index tune --index ./utq_index.json --base-dir ./base --xval valid.jsonl \
   weights, routing, early-layer protection and tier count. `--min-bpw` sets the expert precision floor.
 - Repeat `--dense-carrier DIR` or use `--branches-dir DIR --carriers NAME,NAME`. Add `--include-bf16-dense`
   to try the base dense weights and `--include-bf16-embed-lm-head` to try base embeddings and output heads.
-- Both `--target-gib` and `--hard-vram-cap-gib` are required. The smaller limit applies to measured text
-  tensor bytes, including overlay base tensors. Reserve space separately for KV cache and runtime buffers.
-  The measurement excludes vision, MTP and offloaded PLE tables.
+  Multiple carriers also enter a joint search that selects a dense donor per layer and chooses quantized
+  embeddings and heads independently. `--include-decoupled-lm-head` adds a quantized embedding with the
+  separate BF16 output head from the base. The report identifies the selected donors and auxiliary precisions.
+- Both limits are required. `--target-gib` caps total text weights (`total_gib`). `--hard-vram-cap-gib` caps
+  GPU-resident text weights (`gpu_gib`, also reported as `vram_gib`). Both include applicable overlay base tensors
+  and exclude vision and MTP. Reserve space separately for KV cache and runtime buffers.
+- `--ple-mode auto` excludes offloaded PLE from both limits, so the smaller limit applies and `ple_gib` is zero.
+  In complete packages, explicit modes count CPU-offloaded PLE weights and scales (`ple_gib`) only toward
+  `--target-gib`. For example, 16 GiB of GPU weights plus 4 GiB of PLE fits
+  `--target-gib 20 --hard-vram-cap-gib 16`. Use `--ple-mode bf16` for base BF16 tables, `--ple-mode fp8`
+  for FP8 tables from the base or `--ple-dir DIR`, or `--ple-mode nf4_gs64` to repack base or donor tables
+  into 4-bit values with a 2-byte scale per 64 weights.
+  Reports use `null` for sizes unavailable during a dry run or when planning finds no feasible assignment.
 - `--packaging-mode` defaults to `complete`. Only complete runs accept `--ple-dir DIR` for FP8 PLE
   or `--passthrough-quant int8_gs64` (default `none`). An `overlay` needs the pinned base when loaded.
 - `--base-dir DIR` and `--xval FILE` (alias `--corpus`) are required. `--tokens-per-doc` defaults to 2048.
@@ -890,6 +938,9 @@ utq index tune --index ./utq_index.json --base-dir ./base --xval valid.jsonl \
 - `--dry-run` lists candidates without writes or model loading. Otherwise `-o` / `--output` must name a new
   directory. `--verify-winner` checks SHA-256 and scans metadata and shard headers before placing the winner.
   `--report FILE` writes the search history and `--json` prints it. Keep all destinations separate from inputs.
+  Pass `--allow-cross-hessian` to mix Hessian-calibrated sources (`used_hessian="true"`) whose
+  `hessian_fingerprint` values differ, recording a deterministic `mixed:<sha16>` fingerprint while keeping all
+  other provenance checks strict.
 
 ### `utq trace-router`
 
@@ -963,12 +1014,15 @@ utq mix (--recipe FILE | (--index PATH_OR_REPO | --source PATH_OR_REPO ...) (--t
 | `--role-weights GATE,UP,DOWN` | — | 0.28,0.32,0.40 | Relative gate, up and down projection weights |
 | `--protect-early-layers N` | — | `auto` | Prioritize the first 15% of layers, rounded to the nearest layer with a minimum of one. Set to zero to disable. |
 | `--traffic-power FLOAT` | — | 0.7 | Exponent applied to captured hit counts when no routing or domain profile is available |
+| `--sensitivity-file FILE` | — | none | Import per-expert sensitivity for exact planning. Set `--traffic-power 0` when the table includes traffic |
+| `--sensitivity-blend FLOAT` | — | 1 | Interpolate from ordinary expert weights (0) to externally weighted values (1) |
 | `--rare-prior FLOAT` | — | 0.10 | Shrink traffic estimates toward a uniform distribution by a fraction in [0, 1] |
 | `--dense-carrier DIR` | — | none | Hybrid dense carrier UTQ dir whose colocated 3D dense, `lm_head`, and `embed` shards are preserved |
 | `--local-checkpoint DIR` | — | none | Local complete `utq.v1` checkpoint dir to delta-shrink, expand, or re-mix into a finalized complete checkpoint without a BF16 base |
 | `--minimize-diff` | — | off | Opt-in bounded sticky-expert planning (<= 0.5% predicted loss budget) to reduce remote delta bytes (requires `--local-checkpoint` and one-shot per-expert planning) |
 | `--expert-hashes FILE` | — | none | Optional pinned `utq_expert_hashes.bin` sidecar proving per-expert byte identity inside mixed local shards (requires `--local-checkpoint`) |
 | `--allow-cross-author` | — | off | Explicitly allow combining sources across multiple authors |
+| `--allow-cross-hessian` | — | off | Allow mixing Hessian-calibrated sources (`used_hessian="true"`) with distinct `hessian_fingerprint` values, recording `mixed:<sha16>` |
 | `--output DIR` | `-o` | none | Output local checkpoint directory |
 | `--to-hf OWNER/REPO` | — | none | Publish directly to HF Hub repo (private by default) |
 | `--base-dir DIR` | — | none | Optional unquantized base checkpoint directory to compute overlay `base_manifest_sha256` |
@@ -1497,8 +1551,8 @@ utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
 | `UTQ_METAL_ENCODER_THREADGROUP_SIZE` | auto | Optional Metal encoder threadgroup size override (32–1024, rounded down to a multiple of 32) |
 | `UTQ_MOE_HESSIAN_FLUSH_DOCS` | 32 | Maximum documents per stacked expert batch. Batching concatenates inputs for FP32 Gram matmuls, which can introduce small FP32 batch-boundary differences versus per-document accumulation. Set `UTQ_MOE_HESSIAN_FLUSH_DOCS=1` for bit-identical per-document Hessians. |
 | `UTQ_MOE_HESSIAN_FLUSH_MIB` | 512 | Input buffer budget in MiB across active MoE layers. Reaching the limit ends a batch early, changing FP32 Gram batch boundaries. Set to 0 to disable buffering. |
-| `UTQ_CALIBRATE_NO_PLACE_ON_GPU` | `auto` | On single-GPU loads, `0` keeps lookup tables on CPU. When `--gpus` selects multiple GPUs, `0` defers to Transformers' native multi-GPU device map. Automatic CUDA placement adds 24 GiB per selected GPU to the configured Hessian reserve. This margin excludes the FP64 MoE Hessian accumulators for each wave. Use `1` for an 8 GiB aggregate margin. Each layer must fit on its assigned GPU. |
-| `UTQ_CALIBRATE_HESSIAN_RESERVE_MIB` | 0 (unset) | Positive integer MiB to subtract from GPU 0's `max_memory` (or the first requested GPU if `--gpus` excludes GPU 0) in addition to 6 GiB runtime headroom during multi-GPU calibration, switching `device_map` from `"auto"` to `"balanced"`; zero or unset keeps `"auto"` without the extra reserve |
+| `UTQ_CALIBRATE_NO_PLACE_ON_GPU` | `auto` | On single-GPU loads, `0` keeps lookup tables on CPU. When `--gpus` selects multiple GPUs, `0` defers to Transformers' native multi-GPU device map. Automatic CUDA placement reserves `(reserve + 24 GiB) × GPUs`, excluding the FP64 MoE Hessian accumulators for each wave. Use `1` for an 8 GiB aggregate margin. Each layer must fit on its assigned GPU. |
+| `UTQ_CALIBRATE_HESSIAN_RESERVE_MIB` | 0 (unset) | Extra MiB reserved per selected GPU during multi-GPU calibration. Positive values select `"balanced"` placement. Zero or unset keeps `"auto"` without the extra reserve. |
 
 ### Advanced overrides
 

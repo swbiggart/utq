@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UTQ checkpoint release",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "model_id", "packaging_mode", "capabilities", "files", "footprint"],
+  "properties": {
+    "schema_version": {"const": "utq.release.v1"},
+    "model_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
+    "packaging_mode": {"enum": ["complete", "overlay"]},
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["cuda_tp", "mlx_standalone", "split_moe_remote", "contiguous_layer_partition", "metal_standalone"]
+      }
+    },
+    "files": {
+      "type": "object",
+      "required": ["utq_config.json", "model.safetensors.index.json"],
+      "minProperties": 3,
+      "propertyNames": {
+        "anyOf": [
+          {"enum": ["utq_config.json", "model.safetensors.index.json"]},
+          {"pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\\.safetensors$"}
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["sha256", "bytes"],
+        "additionalProperties": false,
+        "properties": {
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "bytes": {"$ref": "#/$defs/bytes"}
+        }
+      }
+    },
+    "footprint": {
+      "description": "Sums of all listed file sizes and of the safetensors subset, respectively.",
+      "type": "object",
+      "required": ["total_bytes", "weight_files_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "total_bytes": {"$ref": "#/$defs/bytes"},
+        "weight_files_bytes": {"$ref": "#/$defs/bytes"}
+      }
+    }
+  },
+  "$defs": {"bytes": {"type": "integer", "minimum": 1}}
+}

@@ -395,7 +395,8 @@ class TestUtqCudaEncLiveGpu(unittest.TestCase):
         d_L = L_cpu.to(dev).contiguous()
 
         with UtqCudaEncoder(device_id=0) as enc:
-            for cb_id, rate_x2 in ((0, 2),) + ALL_15_VALID_PAIRS:
+            high_pairs = tuple((c, r) for c in (1, 2) for r in range(13, 17))
+            for cb_id, rate_x2 in ((0, 2),) + ALL_15_VALID_PAIRS + high_pairs:
                 signed_lut, rms = build_signed_i8_lut(cb_id)
                 half = len(signed_lut) // 2
                 cb_sc = DEFAULT_CB_SCALE.get(rate_x2, 0.90)

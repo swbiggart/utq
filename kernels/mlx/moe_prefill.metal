@@ -196,7 +196,9 @@
             const uint t0 = rg.read(widx);
             const uint t1 = rg.read(widx + 1u);
             const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-            const uint hi32 = UtqHi32Shfl<TWO_WORD, NONZERO_OFF>::build(rg, widx, t1, off, rsh);
+            const uint high = UtqHi32Shfl<TWO_WORD, NONZERO_OFF>::build(rg, widx, t1, off, rsh);
+            const ulong tail = RATE_X2 >= 14 ? (ulong(rg.read(widx + 2u)) | (ulong(rg.read(widx + 3u)) << 32)) : 0ul;
+            const ulong hi32 = ulong(high) | ((tail >> off) << 32);
             threadgroup half* dw = sm.u.k.s_W + lane * LD + sg * 8u;
             *reinterpret_cast<threadgroup half4*>(dw) = half4(
                 sm.s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
@@ -231,7 +233,9 @@
             const uint t0 = ru.read(widx);
             const uint t1 = ru.read(widx + 1u);
             const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-            const uint hi32 = UtqHi32Shfl<TWO_WORD, NONZERO_OFF>::build(ru, widx, t1, off, rsh);
+            const uint high = UtqHi32Shfl<TWO_WORD, NONZERO_OFF>::build(ru, widx, t1, off, rsh);
+            const ulong tail = RATE_X2 >= 14 ? (ulong(ru.read(widx + 2u)) | (ulong(ru.read(widx + 3u)) << 32)) : 0ul;
+            const ulong hi32 = ulong(high) | ((tail >> off) << 32);
             threadgroup half* dw = sm.u.k.s_W + lane * LD + sg * 8u;
             *reinterpret_cast<threadgroup half4*>(dw) = half4(
                 sm.s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
@@ -366,7 +370,9 @@
         const uint t0 = ring.read(widx);
         const uint t1 = ring.read(widx + 1u);
         const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-        const uint hi32 = UtqHi32Shfl<TWO_WORD, NONZERO_OFF>::build(ring, widx, t1, off, rsh);
+        const uint high = UtqHi32Shfl<TWO_WORD, NONZERO_OFF>::build(ring, widx, t1, off, rsh);
+        const ulong tail = RATE_X2 >= 14 ? (ulong(ring.read(widx + 2u)) | (ulong(ring.read(widx + 3u)) << 32)) : 0ul;
+        const ulong hi32 = ulong(high) | ((tail >> off) << 32);
         threadgroup half* dw = sm.u.k.s_W + lane * LD + sg * 8u;
         *reinterpret_cast<threadgroup half4*>(dw) = half4(
             sm.s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],

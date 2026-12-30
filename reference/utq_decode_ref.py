@@ -22,7 +22,9 @@ except ImportError:
 
 UTQ_MUL_CONST = 0x6B859E4D
 UTQ_MAX_READER_VERSION = 1
-UTQ_KNOWN_FEATURES = frozenset({"lsb_ring", "packed_1bit_u32_signs", "embedding", "tied_weights", "rate_1p0"})
+UTQ_KNOWN_FEATURES = frozenset({
+    "lsb_ring", "packed_1bit_u32_signs", "embedding", "tied_weights", "rate_1p0", "rate_high",
+})
 UTQ_VALID_KINDS = frozenset({"dense", "moe", "embedding"})
 HAD128_INV = 1.0 / math.sqrt(128.0)
 
@@ -40,7 +42,7 @@ DTYPE_BYTES = {
 
 
 def valid_rate_cb(rate_x2: int, cb_id: int) -> bool:
-    if rate_x2 < 2 or rate_x2 > 12:
+    if rate_x2 < 2 or rate_x2 > 16:
         return False
     return (cb_id == 0) if rate_x2 <= 7 else (cb_id in (1, 2))
 
@@ -94,6 +96,7 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
         mv = _strict_int(meta["min_reader_version"], f"{p}:min_reader_version")
         if mv < 1 or mv > UTQ_MAX_READER_VERSION:
             raise ValueError(f"{p}: unsupported min_reader_version={mv}")
+    feats = []
     if "required_features_json" in meta:
         feats = json.loads(meta["required_features_json"])
         if not isinstance(feats, list) or not all(isinstance(f, str) for f in feats):
@@ -193,8 +196,8 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
     meta_rate: int | None = None
     if "bpw_x2" in meta:
         meta_rate = _strict_int(meta["bpw_x2"], f"{p}:bpw_x2")
-        if meta_rate < 2 or meta_rate > 12:
-            raise ValueError(f"{p}: bpw_x2={meta_rate} out of range 2..12")
+        if meta_rate < 2 or meta_rate > 16:
+            raise ValueError(f"{p}: bpw_x2={meta_rate} out of range 2..16")
 
     rate_map: dict[str, int] | None = None
     if "bpw_x2_map_json" in meta:
@@ -204,8 +207,8 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
         rate_map = {}
         for rk, rv in parsed_rm.items():
             ir = _strict_int(rv, f"{p}:bpw_x2_map_json[{rk!r}]")
-            if ir < 2 or ir > 12:
-                raise ValueError(f"{p}: bpw_x2_map_json[{rk!r}]={ir} out of range 2..12")
+            if ir < 2 or ir > 16:
+                raise ValueError(f"{p}: bpw_x2_map_json[{rk!r}]={ir} out of range 2..16")
             if meta_rate is not None and ir != meta_rate:
                 raise ValueError(f"{p}: bpw_x2={meta_rate} conflicts with bpw_x2_map_json[{rk!r}]={ir}")
             rate_map[str(rk)] = ir
@@ -238,7 +241,7 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
         n_rt, n_cb, nw = int(tsh[-3]), int(tsh[-2]), int(tsh[-1])
         if n_rt <= 0 or n_cb <= 0 or (len(tsh) == 4 and int(tsh[0]) <= 0):
             raise ValueError(f"{p}:{k}: non-positive trellis dimension in {tsh}")
-        if nw % 4 != 0 or not (8 <= nw <= 48) or (n_cb * 8) % 128 != 0:
+        if nw % 4 != 0 or not (8 <= nw <= 64) or (n_cb * 8) % 128 != 0:
             raise ValueError(f"{p}:{k}: invalid trellis rate/K geometry {tsh}")
         rx2 = nw // 4
 
@@ -305,6 +308,9 @@ def validate_and_load_shard(path: str | pathlib.Path) -> tuple[dict[str, Any], d
                 f"{p}:{su_key}: referenced signs has invalid dtype/shape "
                 f"({hdr[su_key]['dtype']}, {hdr[su_key]['shape']}), expected U32 in {valid_su_shapes}"
             )
+    high = any(hdr[k]["shape"][-1] >= 52 for k in tensors if k.endswith(".trellis"))
+    if high != ("rate_high" in feats):
+        raise ValueError(f"{p}: rate_high must match use of bpw_x2 >= 13")
     return hdr, tensors
 
 
@@ -345,14 +351,12 @@ def _decode_codes_and_wrot_np(
     ring = np.concatenate([tw_u64[..., -1:], tw_u64, zeros], axis=-1)
     lanes = np.arange(32, dtype=np.uint64)
     b0 = 16 + 4 * lanes * rx2 + ke
-    widx, off = b0 >> 5, b0 & 31
-    t0, t1, t2 = ring[..., widx], ring[..., widx + 1], ring[..., widx + 2]
-    lo64 = t0 | (t1 << np.uint64(32))
-    bits = np.where(off == 0, lo64, (lo64 >> off) | (t2 << (np.uint64(64) - off)))
     states = np.empty((E, n_rt, n_cb, 32, 8), dtype=np.uint32)
-    for pair in range(4):
-        states[..., 2 * pair] = ((bits >> np.uint64(pair * rx2)) & np.uint64(0xFFFF)).astype(np.uint32)
-        states[..., 2 * pair + 1] = ((bits >> np.uint64(pair * rx2 + ko)) & np.uint64(0xFFFF)).astype(np.uint32)
+    for i in range(8):
+        pos = b0 + (i // 2) * rx2 + (i % 2) * ko
+        wi = pos >> 5
+        window = ring[..., wi] | (ring[..., wi + 1] << np.uint64(32))
+        states[..., i] = (window >> (pos & 31)) & np.uint64(0xFFFF)
     states = states.transpose(0, 1, 3, 2, 4).reshape(E, N, K)
     _, _, shift, _ = CB_LAYOUT[cb_id]
     lut = np.asarray(luts[cb_id], dtype=np.int8)
@@ -398,11 +402,10 @@ def decode_codes_and_wrot_bytes(
         for rt in range(n_rt):
             for cb in range(n_cb):
                 base = ((e * n_rt + rt) * n_cb + cb) * nw
-                ring = [tw[base + nw - 1], *tw[base : base + nw], 0, 0]
+                tile = (int.from_bytes(tw_bytes[4 * base:4 * (base + nw)], "little") << 32) | tw[base + nw - 1]
                 for lane in range(32):
                     b0 = 16 + 4 * lane * rx2 + ke
-                    wi, off = b0 >> 5, b0 & 31
-                    bits = ((ring[wi] | (ring[wi + 1] << 32) | (ring[wi + 2] << 64)) >> off) & 0xFFFFFFFFFFFFFFFF
+                    bits = tile >> b0
                     r = rt * 32 + lane
                     sc = sr[e * N + r] * (1.0 / 128.0)
                     row_off = (e * N + r) * K + cb * 8

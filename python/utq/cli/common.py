@@ -404,3 +404,28 @@ __all__ = [
     "_validate_rate_spec_syntax",
     "resolve_preset_defaults",
 ]
+
+
+def add_disk_stream_args(group: Any) -> None:
+    group.add_argument("--stream-from-disk", action="store_true",
+                       help="Read one physical decoder layer at a time from local safetensors")
+    group.add_argument("--activation-dir", metavar="DIR", type=pathlib.Path,
+                       help="Temporary activation memmaps for --stream-from-disk (required for looped decoders)")
+    group.add_argument("--activation-cap-gib", metavar="GIB", type=float,
+                       help="Maximum space in GiB for activation memmaps")
+
+
+def disk_stream_options(args: Any, mode: str = "standard") -> dict[str, Any]:
+    from ..calibrate.data import validate_disk_options
+
+    disk = getattr(args, "stream_from_disk", False)
+    if disk and mode != "standard":
+        raise CliUsageError("--stream-from-disk requires standard calibration")
+    directory, cap = getattr(args, "activation_dir", None), getattr(args, "activation_cap_gib", None)
+    try:
+        validate_disk_options(getattr(args, "stream_layers", False), disk, directory, cap)
+    except ValueError as exc:
+        raise CliUsageError(str(exc)) from exc
+    if disk and (getattr(args, "hessian_dir", None) or getattr(args, "allow_rtn_fallback", False)):
+        raise CliUsageError("--stream-from-disk requires a calibration pass")
+    return dict(stream_from_disk=disk, activation_dir=directory, activation_cap_gib=cap)

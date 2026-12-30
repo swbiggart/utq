@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Parity tests for `utq_dequant_trellis_to_bf16` (CPU fallback + live CUDA across all 16 pairs)."""
+"""Parity tests for `utq_dequant_trellis_to_bf16` (CPU fallback + live CUDA across all 24 pairs)."""
 from __future__ import annotations
 
 import importlib.util
@@ -13,10 +13,11 @@ if UTQ_PY not in sys.path:
     sys.path.insert(0, UTQ_PY)
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
-ALL_16_PAIRS: tuple[tuple[int, int], ...] = (
+ALL_VALID_PAIRS: tuple[tuple[int, int], ...] = (
     (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7),
     (1, 8), (1, 9), (1, 10), (1, 11), (1, 12),
     (2, 8), (2, 9), (2, 10), (2, 11), (2, 12),
+    *((c, r) for c in (1, 2) for r in range(13, 17)),
 )
 
 
@@ -52,7 +53,7 @@ class TestUtqCudaDequant(unittest.TestCase):
         with self.assertRaises(ValueError):
             cuda_ops.utq_dequant_trellis_to_bf16(tw, sr, su, 1, (64, 256), device="cpu", out_dtype=torch.bfloat16)
 
-    def test_live_cuda_all_16_pairs_and_unaligned_orig_shape(self) -> None:
+    def test_live_cuda_all_valid_pairs_and_unaligned_orig_shape(self) -> None:
         import torch
         from utq._core import cuda_dequant
         from utq.decode import dequantize_utq_tensor
@@ -62,7 +63,7 @@ class TestUtqCudaDequant(unittest.TestCase):
         if cuda_dequant._get_cuda_rt(0) is None:
             self.skipTest("libutq_cuda_runtime.so with utq_cuda_dequant_trellis_to_bf16 not built/cached")
 
-        for idx, (cb, rx2) in enumerate(ALL_16_PAIRS):
+        for idx, (cb, rx2) in enumerate(ALL_VALID_PAIRS):
             for pad_n, pad_k, orig_shape in ((64, 256, (64, 256)), (64, 256, (37, 131))):
                 tw, sr, su = self._make_inputs(cb, rx2, pad_n, pad_k, seed=100 + idx, device="cuda:0")
                 got = cuda_dequant.utq_dequant_trellis_to_bf16(

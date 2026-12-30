@@ -47,14 +47,27 @@
       "3b6aa7e69e72",
       "ed55de902003",
       "7ee658cfb9d0",
-      "185d710a87e2"
+      "185d710a87e2",
+      "c05597651ee3",
+      "757f9a13464d",
+      "d412b4dafd5c",
+      "766eb8b1dd8c",
+      "c57f348b3c70",
+      "137edd42b440",
+      "bb31ea092f72",
+      "512dc5aeecf7"
     ],
     [
       "metal_9c4152df5267",
       "metal_70f617b78418",
       "metal_8aac8fe2d36d",
       "metal_e7fff7fd1eb8",
-      "metal_5f0a3ee9b97a"
+      "metal_5f0a3ee9b97a",
+      "metal_ac3c37db3f10",
+      "metal_f69b13c16f0c",
+      "metal_0ba69d858c6a",
+      "metal_c4473a6e1f7e",
+      "metal_8af6e58e81e5"
     ]
   ],
   "ranks": {
@@ -107,6 +120,19 @@
     "7ee658cfb9d0": 3,
     "metal_e7fff7fd1eb8": 3,
     "185d710a87e2": 4,
-    "metal_5f0a3ee9b97a": 4
+    "metal_5f0a3ee9b97a": 4,
+    "c05597651ee3": 4,
+    "757f9a13464d": 4,
+    "d412b4dafd5c": 5,
+    "metal_ac3c37db3f10": 5,
+    "766eb8b1dd8c": 6,
+    "metal_f69b13c16f0c": 6,
+    "c57f348b3c70": 7,
+    "metal_0ba69d858c6a": 7,
+    "137edd42b440": 8,
+    "bb31ea092f72": 8,
+    "metal_c4473a6e1f7e": 8,
+    "512dc5aeecf7": 9,
+    "metal_8af6e58e81e5": 9
   }
 }

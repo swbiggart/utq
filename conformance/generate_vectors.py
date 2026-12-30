@@ -128,7 +128,9 @@ def _write_unaligned_safetensors(
     path.write_bytes(struct.pack("<Q", len(raw_hdr)) + raw_hdr + b"".join(chunks))
 
 
-def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
+def generate_all(out_root: pathlib.Path | None = None, *, rate_high: bool = False) -> dict[str, Any]:
+    if rate_high and out_root is None:
+        raise ValueError("Extended fixtures require a separate output directory")
     root = out_root or (UTQ_ROOT / "conformance" / "vectors" / "v1")
     if root.exists():
         shutil.rmtree(root)
@@ -145,6 +147,8 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
     # 1..16: All 16 canonical (cb_id, bpw_x2) pairs (dense 32x128, incl. additive 1.0 bpw)
     # ------------------------------------------------------------------
     valid_pairs = [(0, r) for r in range(2, 8)] + [(1, r) for r in range(8, 13)] + [(2, r) for r in range(8, 13)]
+    if rate_high:
+        valid_pairs.extend((c, r) for c in (1, 2) for r in range(13, 17))
     for idx, (cid, rx2) in enumerate(valid_pairs):
         rng = _Lcg(0x10000 + cid * 100 + rx2)
         name = f"pair_cb{cid}_r{rx2:02d}"
@@ -158,6 +162,8 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
 
         shard_name = f"{name}.safetensors"
         pair_feats = ["lsb_ring", "packed_1bit_u32_signs", UTQ_FEATURE_RATE_1P0] if rx2 == 2 else None
+        if rx2 >= 13:
+            pair_feats = ["lsb_ring", "packed_1bit_u32_signs", "rate_high"]
         write_aligned_safetensors_streaming(
             pos_dir / shard_name,
             [
@@ -505,7 +511,7 @@ def generate_all(out_root: pathlib.Path | None = None) -> dict[str, Any]:
     )
     negative_index.append({"id": "neg_bpw_x2_1", "path": f"negative/{n2}", "kind": "shard", "reason": "bpw_x2=1 < 2"})
 
-    # N3: invalid bpw_x2 = 13
+    # N3: frozen negative fixture lacks the mandatory rate_high feature
     n3 = "neg_bpw_x2_13.safetensors"
     write_aligned_safetensors_streaming(
         neg_dir / n3, _small_specs(13), metadata=_base_meta({"proj": 2}, {"proj": 13})

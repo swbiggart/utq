@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .._core.paths import assert_safe_output_file
 from ..pack import (
     UTQ_FEATURE_PER_EXPERT,
+    UTQ_FEATURE_RATE_HIGH,
     TensorWriteSpec,
     decode_u8_b64,
     validate_safe_shard_filename,
@@ -57,6 +58,7 @@ def _open_and_verify_sources(
     strict_partial: bool,
     allow_inline_full_download: bool,
     readers_out: dict[str, _RangeShardSource] | None = None,
+    allow_cross_hessian: bool = False,
 ) -> tuple[
     dict[str, _RangeShardSource],
     dict[str, tuple[dict[str, Any], int]],
@@ -96,7 +98,9 @@ def _open_and_verify_sources(
         )
         readers[dk] = src
         headers[dk] = (dhdr, dstart)
-    shared_prov = _verify_source_provenance_symmetric(lkey, needed_dks, headers, expected_compat_fp, sources=sources)
+    shared_prov = _verify_source_provenance_symmetric(
+        lkey, needed_dks, headers, expected_compat_fp, sources=sources, allow_cross_hessian=allow_cross_hessian,
+    )
     return readers, headers, local_source_shas, shared_prov
 
 
@@ -228,6 +232,7 @@ def _mix_combined_shard(
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None = None,
     expected_carrier_sha: str | None = None,
     transfer_stats: dict[str, int] | None = None,
+    allow_cross_hessian: bool = False,
 ) -> dict[str, Any]:
     """Mix one `per_projection` or `per_expert` shard via coalesced Range reads + optional local delta reuse."""
     mode = str(layer_spec["mode"])
@@ -255,8 +260,11 @@ def _mix_combined_shard(
                 needed_dks, lkey, sources, expected_compat_fp=expected_compat_fp,
                 hf_token=hf_token, url_resolver=url_resolver, api=api, repo_info_cache=repo_info_cache,
                 strict_partial=use_local, allow_inline_full_download=not use_local, readers_out=readers,
+                allow_cross_hessian=allow_cross_hessian,
             )
-        agreed_prov = verify_participating_sources_provenance(lkey, all_dks, sources, headers or None)
+        agreed_prov = verify_participating_sources_provenance(
+            lkey, all_dks, sources, headers or None, allow_cross_hessian=allow_cross_hessian,
+        )
         return _finish_mix_combined_shard(
             layer_spec, lkey, sources, out_path, mode=mode, pmap=pmap, pair_to_dk=pair_to_dk,
             needed_dks=needed_dks, readers=readers, headers=headers,
@@ -264,7 +272,7 @@ def _mix_combined_shard(
             expected_compat_fp=expected_compat_fp, recipe_sha=recipe_sha,
             dense_carrier_dir=dense_carrier_dir, local_info=local_info,
             eff_plan=eff_plan, expert_hashes=expert_hashes, use_local=use_local,
-            expected_carrier_sha=expected_carrier_sha,
+            expected_carrier_sha=expected_carrier_sha, allow_cross_hessian=allow_cross_hessian,
         )
     finally:
         if transfer_stats is not None:
@@ -295,6 +303,7 @@ def _finish_mix_combined_shard(
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None,
     use_local: bool,
     expected_carrier_sha: str | None = None,
+    allow_cross_hessian: bool = False,
 ) -> dict[str, Any]:
     local_hdr: dict[str, Any] | None = None
     local_layouts: dict[str, Any] = {}
@@ -325,7 +334,7 @@ def _finish_mix_combined_shard(
             if val is not None and str(val).strip():
                 shared_prov[pk] = str(val).strip()
     for pk in ("encoder_tag", "hessian_fingerprint"):
-        if pk not in shared_prov and pk in agreed_prov:
+        if pk in agreed_prov and (pk not in shared_prov or pk == "hessian_fingerprint"):
             shared_prov[pk] = agreed_prov[pk]
 
     if set(pmap.keys()) != set(role_to_pfx.keys()):
@@ -338,17 +347,29 @@ def _finish_mix_combined_shard(
             eff_plan = build_local_layer_read_plan(
                 local_info, lkey, layer_spec, sources,
                 expected_compat_fp=expected_compat_fp, role_to_pfx=role_to_pfx,
-                expert_hashes=expert_hashes, source_headers=headers or None,
+                expert_hashes=expert_hashes, source_headers=headers or None, allow_cross_hessian=allow_cross_hessian,
             )
         if not local_layouts:
             local_hdr, _, local_layouts, _ = read_local_projection_layouts(eff_plan.local_shard_path, lkey)
         if local_hdr is not None:
             verify_local_layer_declared_sources(
-                eff_plan.local_shard_path, local_hdr, lkey, sources, expected_compat_fp
+                eff_plan.local_shard_path, local_hdr, lkey, sources, expected_compat_fp,
+                allow_cross_hessian=allow_cross_hessian,
             )
             if headers:
-                verify_local_layer_provenance(eff_plan.local_shard_path, local_hdr, lkey, expected_compat_fp, headers)
+                verify_local_layer_provenance(
+                    eff_plan.local_shard_path, local_hdr, lkey, expected_compat_fp, headers,
+                    allow_cross_hessian=allow_cross_hessian,
+                )
         local_source_shas["__local_checkpoint__"] = eff_plan.local_shard_sha
+
+    if str(shared_prov.get("hessian_fingerprint") or "").startswith("mixed:"):
+        uh_bad = str(shared_prov.get("used_hessian") or "") != "true" or (
+            local_hdr is not None
+            and str((local_hdr.get("__metadata__") or {}).get("used_hessian") or "") != "true"
+        )
+        if uh_bad:
+            raise ValueError(f"Layer {lkey}: mixed hessian_fingerprint requires used_hessian='true'")
 
     specs: list[TensorWriteSpec] = []
     u8_specs: list[TensorWriteSpec] = []
@@ -524,6 +545,10 @@ def _finish_mix_combined_shard(
         from ..pack.constants import UTQ_FEATURE_RATE_1P0
 
         feats.append(UTQ_FEATURE_RATE_1P0)
+    if any(r >= 13 for r in rate_map_out.values()) or any(
+        s.name.endswith(".expert_bpw_x2") and max(bytes(s.source)) >= 13 for s in u8_specs
+    ):
+        feats.append(UTQ_FEATURE_RATE_HIGH)
     out_meta: dict[str, str] = {
         "schema_version": "utq.v1",
         "format": "utq.v1", "format_version": "1",

@@ -149,7 +149,7 @@ utq = ["_libs/*.so", "_libs/*.dylib", "_libs/*.metallib"]
 "utq._native_cuda" = ["*.cu", "*.cuh", "*.h"]
 "utq._native_metal" = ["*.h"]
 "utq._native_mlx" = ["*.metal"]
-"utq._spec" = ["luts.bin", "luts.sha256", "*.md"]
+"utq._spec" = ["luts.bin", "luts.sha256", "*.md", "utq.release.v1.schema.json"]
 
 [tool.setuptools.data-files]
 "share/utq" = ["SPEC.md", "INTEGRATING.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]

@@ -9,17 +9,10 @@ from typing import Any, Callable
 
 from .._core.compat import shard_compat_fingerprint
 from .._core.paths import (
-    assert_safe_output_dir,
-    assert_safe_output_file,
-    read_safetensors_header,
-    require_safe_rel_path,
-    same_dir_path,
-    write_json_atomic,
+    assert_safe_output_dir, assert_safe_output_file, read_safetensors_header,
+    require_safe_rel_path, same_dir_path, write_json_atomic,
 )
-from ..pack import (
-    finalize_utq_dir,
-    validate_safe_shard_filename,
-)
+from ..pack import finalize_utq_dir, validate_safe_shard_filename
 from ..pack.index_schemas import budget_component_warnings
 from ._carrier import (
     _MIX_STATE_FILE, _check_pre_finalize_shards, _copy_aux_shard_file, _copy_dense_carrier_aux_shards,
@@ -31,31 +24,17 @@ from ._rate_compat import (
     verify_shard_compat as verify_utq_safetensors,
 )
 from ._helpers import (
-    _HEX64_RX,
-    _actual_disk_name,
-    _check_all_layer_metadata_consistency,
-    _collect_prior_owned_shas,
-    _contained_shard_path,
-    _needed_sources_for_layer,
-    _plan_unique_layer_destinations,
-    _recipe_canonical_sha,
-    _resolve_required_overlay_base_sha,
-    _sha256_file,
-    _validate_no_source_output_overlap,
-    _verify_base_dir_identity,
-    _verify_whole_layer_shard,
+    _HEX64_RX, _actual_disk_name, _check_all_layer_metadata_consistency, _collect_prior_owned_shas,
+    _contained_shard_path, _needed_sources_for_layer, _plan_unique_layer_destinations, _recipe_canonical_sha,
+    _resolve_required_overlay_base_sha, _sha256_file, _validate_no_source_output_overlap,
+    _verify_base_dir_identity, _verify_whole_layer_shard,
 )
 from ._local_base import LocalCheckpointInfo, inspect_local_checkpoint, validate_local_config_matches_sources
 from ._local_finalize import (
-    assert_disjoint_local_and_output,
-    link_or_copy_file_atomic,
-    stage_and_finalize_local_complete,
+    assert_disjoint_local_and_output, link_or_copy_file_atomic, stage_and_finalize_local_complete,
 )
 from ._local_reuse import (
-    LayerReadPlan,
-    build_local_layer_read_plan,
-    load_expert_hash_sidecar,
-    read_local_projection_layouts,
+    LayerReadPlan, build_local_layer_read_plan, load_expert_hash_sidecar, read_local_projection_layouts,
 )
 from ._mix_shard import _mix_combined_shard  # noqa: F401
 from ._progress import MixHorizonTUI
@@ -68,6 +47,7 @@ def _build_all_local_plans(
     sources: dict[str, dict[str, Any]],
     compat_fp: str,
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None,
+    allow_cross_hessian: bool = False,
 ) -> dict[str, LayerReadPlan]:
     plans: dict[str, LayerReadPlan] = {}
     for lkey in sorted(layers, key=lambda x: int(x) if x.isdigit() else 0):
@@ -82,7 +62,7 @@ def _build_all_local_plans(
         plans[lkey] = build_local_layer_read_plan(
             local_info, lkey, layers[lkey], sources,
             expected_compat_fp=compat_fp, role_to_pfx=role_to_pfx,
-            expert_hashes=expert_hashes, source_headers=None,
+            expert_hashes=expert_hashes, source_headers=None, allow_cross_hessian=allow_cross_hessian,
         )
     return plans
 
@@ -126,6 +106,7 @@ def _shard_matches_recipe_layer(
     expected_carrier_sha: str | None = None,
     local_shard_sha: str | None = None,
     whole_layer_hardlink: bool = False,
+    allow_cross_hessian: bool = False,
 ) -> tuple[bool, dict[str, Any] | None, str | None, dict[str, str]]:
     if not dst_p.is_file():
         return False, None, None, {}
@@ -166,6 +147,8 @@ def _shard_matches_recipe_layer(
             or (st_fn != dst_p.name and not same_dir_path(dst_p.parent / st_fn, dst_p))
             or state_entry.get("sha256") != actual_sha
         ):
+            return False, None, None, {}
+        if not allow_cross_hessian and state_entry.get("allow_cross_hessian") is True:
             return False, None, None, {}
         saved_loc = state_entry.get("local_source_shas")
         if not isinstance(saved_loc, dict):
@@ -212,6 +195,8 @@ def _shard_matches_recipe_layer(
         meta = hdr.get("__metadata__", {}) or {}
         if str(meta.get("mix_recipe_sha256") or "") != recipe_sha:
             return False, None, None, {}
+        if not allow_cross_hessian and str(meta.get("hessian_fingerprint") or "").startswith("mixed:"):
+            return False, None, None, {}
         return True, meta, actual_sha, live_loc
     except Exception:
         return False, None, None, {}
@@ -238,6 +223,7 @@ def mix_from_recipe(
     tui: MixHorizonTUI | None = None,
     progress_stream: Any = None,
     progress_jsonl: pathlib.Path | str | None = None,
+    allow_cross_hessian: bool = False,
 ) -> dict[str, Any]:
     """Assemble a verified UTQ checkpoint (overlay, or complete via `--local-checkpoint`) from `utq.recipe.v1`."""
     if isinstance(recipe_or_path, dict):
@@ -299,7 +285,7 @@ def mix_from_recipe(
         )
         validate_local_config_matches_sources(local_info, sources)
         assert_disjoint_local_and_output(local_info.root, raw_odir)
-        local_plans = _build_all_local_plans(local_info, layers, sources, compat_fp, expert_hashes)
+        local_plans = _build_all_local_plans(local_info, layers, sources, compat_fp, expert_hashes, allow_cross_hessian)
         local_stats = _summarize_local_plans(local_info, local_plans)
         dest_by_layer = {
             lk: validate_safe_shard_filename(local_info.routed_layer_shards[lk].name, f"local_layer_shards[{lk}]")
@@ -391,22 +377,26 @@ def mix_from_recipe(
                 expected_filenames.add(dst_p.name)
 
                 if not force:
+                    prev_state = rec_state.get(lkey)
                     matched, prev_meta, reused_sha, reused_loc = _shard_matches_recipe_layer(
-                        dst_p, lkey, lspec, sources, recipe_sha, compat_fp, rec_state.get(lkey),
+                        dst_p, lkey, lspec, sources, recipe_sha, compat_fp, prev_state,
                         dense_carrier_dir=layer_carrier,
                         expected_carrier_sha=joint_carrier_shas.get(lkey),
                         local_shard_sha=lplan.local_shard_sha if lplan is not None else None,
                         whole_layer_hardlink=bool(lplan and lplan.whole_layer_hardlink),
+                        allow_cross_hessian=allow_cross_hessian,
                     )
                     if matched and prev_meta is not None and reused_sha is not None:
                         disk_fn = _actual_disk_name(odir, dst_p)
                         layer_metas.append((disk_fn, prev_meta))
                         expected_shas[dst_p.name] = reused_sha
+                        keep_xh = isinstance(prev_state, dict) and prev_state.get("allow_cross_hessian") is True
                         rec_state[lkey] = {
                             "filename": disk_fn, "sha256": reused_sha,
                             "source": str(lspec["source"]) if mode == "whole_layer" else mode,
                             "local_source_shas": reused_loc,
                             **({"provenance_verified": True} if lplan is not None else {}),
+                            **({"allow_cross_hessian": True} if keep_xh else {}),
                         }
                         skipped_verified += 1
                         active_tui.layer_done(lkey, mode=mode, bytes_fetched=bytes_fetched, resumed=True)
@@ -468,6 +458,7 @@ def mix_from_recipe(
                                 local_info=local_info, local_plan=lplan, expert_hashes=expert_hashes,
                                 expected_carrier_sha=joint_carrier_shas.get(lkey),
                                 transfer_stats=tstats,
+                                allow_cross_hessian=allow_cross_hessian,
                             )
                             break
                         except RemoteShardChangedError:
@@ -488,6 +479,7 @@ def mix_from_recipe(
                     "source": str(lspec["source"]) if mode == "whole_layer" else mode,
                     "local_source_shas": local_shas,
                     **({"provenance_verified": True} if lplan is not None else {}),
+                    **({"allow_cross_hessian": True} if allow_cross_hessian else {}),
                 }
                 write_json_atomic(odir / _MIX_STATE_FILE, mix_state)
                 mixed_layers += 1

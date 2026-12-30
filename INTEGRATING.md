@@ -19,13 +19,28 @@ Native C/C++ and Objective-C++ engines (for example TensorFold or custom CUDA/Me
     - Use `--encoder-sm80-ptx` with `scripts/build_wheels.sh` for an SM 80 encoder cubin and `compute_80` PTX.
       For x86_64 builds in GitHub Actions, set the `UTQ_ENCODER_SM80_PTX` repository variable to `true` or enable
       the `encoder_sm80_ptx` input for a single `workflow_dispatch` run. The runtime and selector keep their targets.
-  - **Apple Silicon:** link [`kernels/metal/utq_metal_runtime.mm`](kernels/metal/utq_metal_runtime.mm) (routed MoE C ABI; dense, MoE, and embedding on Apple Silicon are served by `utq.mlx`). It targets Metal 3.2 on macOS 15+ and Metal 4 on macOS 26+, falling back automatically from `utq_metal4.metallib` to `utq_metal32.metallib` on hardware without Metal 4.
-- **Zero-copy Metal `mmap` and opt-in lane-major layout:** When a shard's `data_start % 16384 == 0`, the Metal runtime wraps the shard payload directly with `newBufferWithBytesNoCopy` and best-effort `mlock` (`canonical` `utq.v1` layout by default); otherwise it falls back cleanly to a standard buffered Metal allocation. Set `UTQ_METAL_LAYOUT=lane_major` to opt into a 1.000× page-aligned copy (with best-effort `mlock`) transcoded in-place on GPU to the 8-tile lane-major coalesced layout (`utq_transcode_v1_to_lm_r*`, `0-ULP` identical output).
+  - **Apple Silicon** supports dense and routed MoE projections through the
+    [Metal C ABI](kernels/metal/utq_metal_runtime.h) on macOS 15+ with Metal 3.2 and macOS 26+ with Metal 4.
+    If loading `utq_metal4.metallib` fails, the runtime tries `utq_metal32.metallib` in the same directory.
+  - **Metal dense projections** use `utq_metal_load_dense_proj` with the shard path and tensor prefix.
+    The context retains only the selected packed weights, scales and signs. Query padded and logical dimensions
+    with `utq_metal_dense_dims`. Pass zero-padded FP32 input to `utq_metal_dense_forward_f32` and trim the output
+    to the logical width. The runtime applies the row scales, Hadamard-128 transform and signs in FP32, then
+    multiplies in increasing column order. Each call dequantizes the entire projection once and shares each
+    tile across the input tokens. Scratch space holds up to 32 MiB or one 32-row tile, whichever is larger.
+    The runtime discards these tiles after use, so single-token decode pays the full dequantization cost
+    on every call. If the shard omits both `codebook_id` and `codebook_map_json`, pass an explicit codebook ID.
+- **Zero-copy Metal MoE `mmap` and opt-in lane-major layout** use the canonical `utq.v1` layout by default.
+  When `data_start % 16384 == 0`, Metal wraps the shard with `newBufferWithBytesNoCopy` and best-effort `mlock`.
+  Other alignments use a buffered allocation. Set `UTQ_METAL_LAYOUT=lane_major` for a 1.000× page-aligned copy
+  with best-effort `mlock`. The GPU transcodes the copy in place to the 8-tile lane-major coalesced layout
+  (`utq_transcode_v1_to_lm_r*`, `0-ULP` identical output).
 - **Phase-keyed execution (`execution_mode`) and status codes:** Pass one of the published C constants from `utq_cuda_runtime.h` / `utq_metal_runtime.h` as `execution_mode`:
 
   | Entrypoint family | `execution_mode` constant (`uint32_t`) | Behavior |
   |---|---|---|
-  | All decode / verify | `UTQ_EXEC_DECODE` (`0u`) | Deterministic Split-K decode (zero activation quantization) |
+  | Metal dense forward | `UTQ_EXEC_DECODE` (`0u`) | Ordered FP32 projection for any positive token count |
+  | CUDA decode and Metal MoE | `UTQ_EXEC_DECODE` (`0u`) | Deterministic Split-K decode |
   | CUDA dense forward | `UTQ_CUDA_DENSE_PREFILL_BF16` (`1u`) | BF16 Tensor Core prefill |
   | CUDA dense forward | `UTQ_CUDA_DENSE_PREFILL_INT8` (`2u`) | INT8 Tensor Core prefill |
   | CUDA MoE forward | `UTQ_CUDA_MOE_PREFILL_INT8` (`1u`) | INT8 Tensor Core routed MoE prefill |
@@ -104,6 +119,33 @@ For experimental fixed-width replay, set `UTQ_VLLM_DETERMINISTIC_BATCH=1` in a f
   - `UTQ_MLX_DISABLE_NAX=1`: Disable the Apple M5+ Metal 4 NAX fast paths and route `M >= 2` through the MSL 3.2 fallback kernels.
   - `UTQ_MLX_STREAM_LARGE_PROJECTIONS=1`: Enable 1-chunk-lag tile streaming for large vocabulary output heads during prefill.
   - `UTQ_MLX_LAYOUT=lane_major|canonical`: Select resident trellis layout on Apple Silicon MLX (`lane_major` 8-tile lane-major coalesced default, 1.000× resident RAM, `0-ULP` identical output; `canonical` escape hatch).
+
+### 4. Checkpoint release manifests
+
+The [`utq.release.v1` schema](spec/utq.release.v1.schema.json) describes a checkpoint independently of its
+`utq.v1` wire format. Generate a manifest from a local checkpoint and declare the capabilities it supports.
+
+```python
+import json
+from pathlib import Path
+from utq.release import generate_manifest, load_manifest, render_commands
+
+manifest = generate_manifest("model-utq", "example/Demo-UTQ", ["cuda_tp", "mlx_standalone"])
+Path("release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+for command in render_commands(load_manifest("release.json"), tensor_parallel_size=2):
+    print(command)
+```
+
+Generation verifies the shard digests against the checkpoint and records SHA-256 and byte counts for
+`utq_config.json`, `model.safetensors.index.json` and each listed shard. The footprint counts these files
+and the weight subset separately. `validate_manifest` checks the fields and totals in memory.
+Byte counts use positive integer literals. The reader rejects floating-point values such as `5.0`,
+duplicate JSON keys and excessive nesting.
+
+For complete checkpoints, `cuda_tp` supplies tensor-parallel `utq serve` and vLLM examples, and
+`mlx_standalone` supplies an `utq mlx serve` example. The renderer returns an empty list for overlays.
+`split_moe_remote`, `contiguous_layer_partition` and `metal_standalone` describe engine capabilities without
+selecting an executable.
 
 ---
 

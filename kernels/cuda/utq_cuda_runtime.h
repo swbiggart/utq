@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #ifndef UTQ_CUDA_ABI_VERSION
-#define UTQ_CUDA_ABI_VERSION        2u
+#define UTQ_CUDA_ABI_VERSION        3u
 #endif
 
 // Named execution modes (ABI-stable `uint32_t` values).

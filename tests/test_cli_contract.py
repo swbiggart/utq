@@ -74,7 +74,6 @@ BANNED_LEGACY_STRINGS: tuple[str, ...] = (
     "--cal-path",
     "--mix-cal-path",
     "--cal-docs",
-    "--cal-len",
     "--cal-shuffle-seed",
     "--max-len",
     "--damp",
@@ -162,6 +161,35 @@ class TestCliTerminologyContract(unittest.TestCase):
                 rf"(?m)^### `utq mlx {sub_name}`$",
                 f"Nested subcommand 'utq mlx {sub_name}' missing from docs/cli.md",
             )
+
+    def test_disk_calibration_and_expert_statistics(self):
+        from utq.calibrate.data import CalibrationConfig
+
+        parser = build_parser()
+        commands = dict(_iter_subparsers(parser))
+        self.assertEqual({k for k, p in commands.items() if "--cal-len" in p._option_string_actions},
+                         {"calibrate", "convert"})
+        for argv in (["calibrate", "src", "--corpus", "docs"], ["convert", "src", "-b", "4"]):
+            args = parser.parse_args([*argv, "--stream-from-disk", "--activation-dir", "scratch",
+                                      "--activation-cap-gib", "2.5", "--cal-len", "257"])
+            self.assertEqual((args.stream_from_disk, args.activation_dir, args.activation_cap_gib),
+                             (True, pathlib.Path("scratch"), 2.5))
+            self.assertEqual(args.tokens_per_doc, 257)
+            self.assertEqual(parser.parse_args([*argv, "--tokens-per-doc", "257"]).tokens_per_doc, 257)
+        for opts in (dict(stream_layers=True, stream_from_disk=True), dict(activation_dir="tmp"),
+                     dict(stream_from_disk=True, activation_cap_gib=float("nan"))):
+            with self.assertRaises(ValueError):
+                CalibrationConfig(pathlib.Path("src"), **opts)
+        for argv in (["index", "plan"], ["mix"]):
+            args = parser.parse_args([*argv, "--sensitivity-file", "weights.json", "--sensitivity-blend", ".25",
+                                      "--traffic-power", "0"])
+            self.assertEqual((args.sensitivity_file, args.sensitivity_blend, args.traffic_power),
+                             (pathlib.Path("weights.json"), .25, 0))
+        for path in (DOCS_CLI_MD, UTQ_ROOT / "AGENTS.md", pathlib.Path(UTQ_PY) / "utq/cli/agent_guide.md"):
+            for term in ("--stream-from-disk", "--activation-dir", "--activation-cap-gib", "--cal-len",
+                         "--sensitivity-file", "--sensitivity-blend", "--traffic-power 0", 'ref_mode="source"',
+                         "H_err", "moe_hits", "h_err_f16_b64", "expert_hits_u32_b64"):
+                self.assertIn(term, path.read_text(), f"{path.name} missing {term}")
 
     def test_short_o_always_uses_long_output(self) -> None:
         parser = build_parser()

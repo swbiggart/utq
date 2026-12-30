@@ -9,25 +9,22 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from ..encode import math_ops
+from ..encode import math_ops as math_ops
 from .._core.shard import (
     LayerShardAccumulator,
     ShardProvenance,
     copy_model_metadata_files,
-    derive_layer_su_seed,
     parse_bpw_map,
 )
 from ..allocate import bpw_to_bpw_x2, extract_plan_assignments, load_utq_plan
-from ..encode.math_ops import compute_heff_shrinkage, make_rademacher_su, pad_up
 from ..pack import (
     TensorWriteSpec,
     bundle_upstream_notices,
     default_codebook_for_bpw_x2,
     valid_bpw_codebook,
-    verify_utq_safetensors,
 )
 from .data import CalibrationConfig
-from .discovery import _MoeLayerSpec, _extract_moe_proj_weight_f32
+from .discovery import _MoeLayerSpec
 from .hessians import (
     LmHeadHessianAccumulator,
     save_lm_head_fisher,
@@ -36,7 +33,7 @@ from .hessians import (
     validate_moe_layer_hessians,
 )
 from .quant import (
-    _emit_calibrated_layer_shard,
+    _emit_calibrated_layer_shard, _encode_experts, _moe_groups,
     _precompute_dense_group_cache,
     _quantize_dense_precomputed,
     _resolve_proj_rate_cb,
@@ -376,42 +373,19 @@ def quantize_hybrid_wave_layer(
     else:
         validate_moe_layer_hessians(lid, mspec.experts_pfx, h_gu_raw, h_dn_raw, hits_l)
 
-    h_gu_eff = compute_heff_shrinkage(h_gu_raw, hits_l, shrink_alpha=cfg.shrink_alpha)
-    h_dn_eff = compute_heff_shrinkage(h_dn_raw, hits_l, shrink_alpha=cfg.shrink_alpha)
-    del h_gu_raw, h_dn_raw, hits_l
-
-    su_gu = make_rademacher_su(pad_up(mspec.hidden_dim, 128), derive_layer_su_seed(cfg.seed, lid, f"L{lid}_gu"), device=device)
-    su_dn = make_rademacher_su(pad_up(mspec.intermediate_dim, 128), derive_layer_su_seed(cfg.seed, lid, f"L{lid}_dn"), device=device)
-    moe_plan = (
-        (0, f"{mspec.experts_pfx}.{mspec.proj_names[0]}", h_gu_eff, su_gu, f"L{lid}_gu"),
-        (1, f"{mspec.experts_pfx}.{mspec.proj_names[1]}", h_gu_eff, su_gu, f"L{lid}_gu"),
-        (2, f"{mspec.experts_pfx}.{mspec.proj_names[2]}", h_dn_eff, su_dn, f"L{lid}_dn"),
-    )
+    groups = _moe_groups(cfg, lid, mspec, h_gu_raw, h_dn_raw, hits_l, device)
+    del h_gu_raw, h_dn_raw
 
     for rspec, odir in cfg.out_dirs.items():
         t_l = time.time()
         prov = make_prov(rspec, lid, "hybrid_wave")
         strict_p = plan_objs[rspec] is not None and plan_objs[rspec].get("granularity") == "projection"
         sp = odir / f"model-utq-L{lid:03d}.safetensors"
-        if cfg.resume and sp.is_file() and prov.matches_shard(sp, verify_fn=verify_utq_safetensors):
-            continue
 
         acc = LayerShardAccumulator()
-        for pidx, pfx, h_eff, su_dev, sug in moe_plan:
-            p_rx2, p_cid = _resolve_proj_rate_cb(
-                lid=lid, pfx=pfx, rspec=rspec, rx2=prov.expected_rx2, cid=prov.expected_cid,
-                cb_id_override=cfg.cb_id, proj_overrides=proj_ov_maps[rspec],
-                strict_proj=strict_p, exp_pr=prov.expected_proj_rates, exp_pc=prov.expected_proj_cbs,
-            )
-            w_m = _extract_moe_proj_weight_f32(mspec, pidx)
-            qres = math_ops.quantize_weight_utq(
-                enc=enc, W=w_m, H=h_eff, su_f32=su_dev, rate_x2=p_rx2, cb_id=p_cid, damp=cfg.damp,
-                block_ldl=cfg.block_ldl, shared_H=False, chunk_experts=cfg.chunk_experts,
-                warm_steps=cfg.warm_steps, return_wq=False,
-            )
-            del w_m
-            acc.add_target(pfx, qres, rate_x2=p_rx2, cb_id=p_cid, su_group=sug, used_hessian=True, hessian_mode="hybrid_wave", tensor_spec_cls=TensorWriteSpec)
-
+        measurements = _encode_experts(
+            cfg, enc, mspec, groups, lid, rspec, prov, proj_ov_maps[rspec], strict_p, acc, hits_l,
+        )
         for pfx, hkey, sug, mod in l_specs:
             p_rx2, p_cid = _resolve_proj_rate_cb(
                 lid=lid, pfx=pfx, rspec=rspec, rx2=prov.expected_rx2, cid=prov.expected_cid,
@@ -431,11 +405,11 @@ def quantize_hybrid_wave_layer(
             shard_path=sp, lid=lid, rspec=rspec, prov=prov, acc=acc, hessian_mode="hybrid_wave",
             shard_pool_dir=cfg.shard_pool_dir, t_l=t_l, block_ldl=cfg.block_ldl,
             log_tag=f" [Hybrid E={mspec.num_experts}+{len(l_specs)}D]",
-            progress=progress,
+            progress=progress, measurements=measurements,
         )
 
     grp_cache.clear()
-    del h_gu_eff, h_dn_eff, su_gu, su_dn
+    del groups
     if getattr(device, "type", "") == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
 

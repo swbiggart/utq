@@ -278,7 +278,7 @@ class PlacementTests(unittest.TestCase):
         cuda.is_available.return_value = True
         with patch.dict(sys.modules, torch=SimpleNamespace(cuda=cuda)):
             for mode, gpus, reserve, margin in (
-                ("auto", [3], 0, 24), ("auto", [1, 3], 4096, 52), ("1", [1, 3], 4096, 8),
+                ("auto", [3], 0, 24), ("auto", [1, 3], 4096, 56), ("1", [1, 3], 4096, 8),
             ):
                 for extra in (-1, 0, 1):
                     free = dict.fromkeys(gpus, 2 * GIB)

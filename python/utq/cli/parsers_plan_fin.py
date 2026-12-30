@@ -64,7 +64,7 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         type=float,
         default=None,
         metavar="BPW",
-        help="Target average quantized bits per weight in bpw (1.0-6.0)",
+        help="Target average quantized bits per weight in bpw (1.0-8.0)",
     )
     budget_grp.add_argument(
         "--targets",
@@ -121,14 +121,16 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         type=float,
         default=None,
         metavar="BPW",
-        help="Minimum half-bit bits per weight in 1.0-6.0 bpw (default: 2.0 for local models; unconstrained for --index)",
+        help="Minimum precision in half-bit steps from 1.0-8.0 bpw "
+             "(default: 2.0 for local models; unconstrained for --index)",
     )
     s_pl.add_argument(
         "--max-bpw",
         type=float,
         default=None,
         metavar="BPW",
-        help="Maximum half-bit bits per weight in 1.0-6.0 bpw (default: 6.0 for local models; unconstrained for --index)",
+        help="Maximum precision in half-bit steps from 1.0-8.0 bpw "
+             "(default: 6.0 for local models; unconstrained for --index)",
     )
     s_pl.add_argument(
         "-o",
@@ -193,14 +195,14 @@ def register_plan_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Argum
         dest="embed_bpw",
         default=None,
         metavar="BPW",
-        help="Account for quantized embed_tokens at BPW bpw (1.0-6.0) when budgeting --target-gib",
+        help="Account for quantized embed_tokens at BPW bpw (1.0-8.0) when budgeting --target-gib",
     )
     pl_adv.add_argument(
         "--lm-head-bpw",
         dest="lm_head_bpw",
         default=None,
         metavar="BPW",
-        help="Account for quantized lm_head at BPW bpw (1.0-6.0) when budgeting --target-gib (reinvests saved bytes)",
+        help="Account for quantized lm_head at BPW bpw (1.0-8.0) when budgeting --target-gib (reinvests saved bytes)",
     )
     pl_adv.add_argument(
         "--pin",

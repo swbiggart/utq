@@ -8,6 +8,7 @@ from typing import Any
 from .._cli_util import add_discovery_approval_args, add_debug_flag, add_tui_flags, add_vram_budget_flags
 from ..vision.cli_hooks import add_vision_option
 from .cmd_convert import _cmd_convert
+from .common import add_disk_stream_args
 from .parsers_tune import add_pv_tune_flags
 
 
@@ -25,6 +26,8 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
             "Examples:\n"
             "  utq convert ./model -b 4 -o ./out --dry-run "
             "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
+            "  utq convert ./source -b 4 -o ./out --stream-from-disk "
+            "--activation-dir ./scratch --activation-cap-gib 128 --cal-len 2048\n"
             "  utq convert ./vlm -o ./vlm-utq -b 3 --vision-bpw 4 --hessian-dir ./hessians\n"
             "  utq convert org/Model -o ./tiers --tiers 12,16,24 --shard-pool ./pool --dry-run --encode-mweights-s 20\n"
             "  utq convert ./model-fp8 -o ./overlay -b 4 --source-format fp8 --hessian-dir ./h --low-disk\n"
@@ -51,11 +54,11 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
     p.add_argument("--encode-mweights-s", type=float, default=20.0,
                    help="Assumed million weights per second per GPU for estimates (default: 20)")
     bgrp.add_argument("-b", "--bpw", dest="bpw", default=None, metavar="SPEC",
-                      help="Uniform half-bit bpw (1.0-6.0) or layer range map (e.g. 0-3:3.5,4-39:2.5)")
+                      help="Uniform half-bit bpw (1.0-8.0) or layer range map (e.g. 0-3:3.5,4-39:2.5)")
     bgrp.add_argument("--target-gib", type=float, default=None, metavar="GIB",
                       help="Target total resident memory footprint in GiB")
     bgrp.add_argument("--target-bpw", type=float, default=None, metavar="BPW",
-                      help="Target average quantized bits per weight in bpw (1.0-6.0)")
+                      help="Target average quantized bits per weight in bpw (1.0-8.0)")
     bgrp.add_argument("--plan", default=None, metavar="FILE", help="Existing JSON or TOML plan from `utq plan`")
     add_vram_budget_flags(
         p,
@@ -69,9 +72,9 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
     pgrp.add_argument("--fixed-overhead-gib", type=float, default=None, metavar="GIB",
                       help="Extra fixed runtime overhead in GiB (for --target-gib)")
     pgrp.add_argument("--min-bpw", type=float, default=None, metavar="BPW",
-                      help="Minimum half-bit bpw floor in 1.0-6.0 (default: 2.0 when planning)")
+                      help="Minimum half-bit bpw floor in 1.0-8.0 (default: 2.0 when planning)")
     pgrp.add_argument("--max-bpw", type=float, default=None, metavar="BPW",
-                      help="Maximum half-bit bpw cap in 1.0-6.0 (default: 6.0 when planning)")
+                      help="Maximum half-bit bpw cap in 1.0-8.0 (default: 6.0 when planning)")
     pgrp.add_argument("--offload-pattern", action="append", default=None, metavar="REGEX",
                       help="Regex for tensors offloaded outside the resident budget (repeatable)")
 
@@ -92,10 +95,11 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
                       help="Persist captured FP64 Hessians to DIR (forces two-step mode)")
     cgrp.add_argument("--max-docs", type=int, default=None,
                       help="Documents to sample (default: 2048 for diverse, else 1568 on --preset max or 64)")
-    cgrp.add_argument("--tokens-per-doc", type=int, default=None,
+    cgrp.add_argument("--tokens-per-doc", "--cal-len", type=int, default=None,
                       help="Tokens per document (default: 2048 for diverse, 1024 otherwise)")
     cgrp.add_argument("--shuffle-seed", type=int, default=42, help="Corpus shuffle seed (default: 42)")
     cgrp.add_argument("--layers-per-batch", type=int, default=4, help="Decoder layers per forward wave (default: 4)")
+    add_disk_stream_args(cgrp)
     cgrp.add_argument("--stream-layers", action="store_true", default=False,
                       help="Keep BF16 model on CPU and stream layers onto GPU wave-by-wave")
     cgrp.add_argument("--capture-lm-head-fisher", action="store_true", default=False,
@@ -115,16 +119,16 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
     qgrp.add_argument("--scope", choices=["auto", "experts", "dense", "all"], default="auto",
                       help="Quantization scope (default: auto)")
     qgrp.add_argument("--dense-bpw", default=None, metavar="BPW",
-                      help="Dense projection bpw in 1.0-6.0 for --scope all")
+                      help="Dense projection bpw in 1.0-8.0 for --scope all")
     qgrp.add_argument("--exclude-proj", default=None, metavar="NAMES",
                       help="Keep whole matrices in BF16, e.g. self_attn.qkv_proj,mlp.gate_up_proj. "
                            "Shared experts accept mlp.shared_experts.gate_proj. Fused targets require "
                            "standard mode without PV-Tuning. With --plan, only saved exclusions apply.")
     add_vision_option(qgrp)
     qgrp.add_argument("--embed-bpw", default=None, metavar="BPW",
-                      help="Quantize embed_tokens at half-bit bpw in 1.0-6.0")
+                      help="Quantize embed_tokens at half-bit bpw in 1.0-8.0")
     qgrp.add_argument("--lm-head-bpw", default=None, metavar="BPW",
-                      help="Quantize lm_head at half-bit bpw in 1.0-6.0")
+                      help="Quantize lm_head at half-bit bpw in 1.0-8.0")
     qgrp.add_argument("--codebook-id", type=int, default=None, choices=[0, 1, 2],
                       help="Override codebook ID (0=gauss128_i8, 1=gauss512_i8, 2=gauss1024_i8)")
     qgrp.add_argument("--gpus", default=None, metavar="GPUS", help="Comma-separated CUDA device indices (e.g. 0,1)")

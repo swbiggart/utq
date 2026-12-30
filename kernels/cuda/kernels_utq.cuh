@@ -10,7 +10,7 @@
 // utq.v1 — Production NVIDIA CUDA (sm_80/86/89/90/120) Kernels
 // Unified MoE + Dense Linear, exact same on-disk 16 KB-aligned safetensors bytes as Metal 4!
 //   - Codebooks: cb=0 (gauss128_i8, 128B/256B), cb=1 (gauss512_i8, 512B/1KB), cb=2 (gauss1024_i8, 1KB/2KB)
-//   - Rates: rate_x2 = 2..12 (1.0..6.0 bpw), pure 32-bit warp-shuffle + SHF.R LSB-ring unpack
+//   - Rates: rate_x2 = 2..16 (1.0..8.0 bpw), pure 32-bit warp-shuffle + SHF.R LSB-ring unpack
 //   - Phase-keyed (keyed strictly on explicit `is_prefill`, NOT row count!):
 //       * Decode / Spec-Verify: deterministic 4-warp pipelined Split-K GEMV (`W = m_i8 * 2^-7`, `X_rot` in BF16!)
 //       * Prefill (BF16 TC): zero-drift `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (exact BF16 LUT!)
@@ -50,10 +50,10 @@ static constexpr float UTQ_I8_SC_INV = 1.0f / (127.0f * 128.0f); // folds 2^-7 i
 // Universal 8-Tile Group Lane-Major Coalesced Layout (0-ULP Bit-Exact utq.v1!)
 //   - Exact 1.000x byte count: 8 tiles * (4*R) u32 = R coalesced 128B planes [R][32].
 //   - Zero wire break: transcoded in-place on GPU at load time by utq_transcode_v1_to_lm_kernel.
-//   - 4-tile half-group loader (`UtqLmHalf<RATE_X2>`): 2..6 coalesced __ldg regs, 0B spills!
+//   - 4-tile half-group loader (`UtqLmHalf<RATE_X2>`): 1..8 coalesced __ldg registers.
 // ============================================================================
 template <uint32_t SH>
-__device__ __forceinline__ uint32_t utq_ext16(uint32_t lo32, uint32_t hi32) {
+__device__ __forceinline__ uint32_t utq_ext16(uint32_t lo32, uint64_t hi32) {
     if constexpr (SH + 16u <= 32u) {
         (void)hi32;
         return (lo32 >> SH) & 0xFFFFu;
@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(128) utq_transcode_v1_to_lm_kernel(
 ) {
     constexpr uint32_t nwords     = 4u * RATE_X2;
     constexpr uint32_t B          = 4u * RATE_X2;
-    constexpr uint64_t BMASK      = (1ull << B) - 1ull;
+    constexpr uint64_t BMASK      = ~0ull >> (64u - B);
     constexpr uint32_t GRP_STRIDE = 32u * RATE_X2;
 
     const uint32_t warp_in_blk = static_cast<uint32_t>(threadIdx.x) >> 5;
@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(128) utq_transcode_v1_to_lm_kernel(
             }
         } else {
             constexpr uint32_t S     = 4u * (RATE_X2 - 8u);
-            constexpr uint32_t SMASK = (1u << S) - 1u;
+            constexpr uint32_t SMASK = ~0u >> (32u - S);
             #pragma unroll
             for (uint32_t p = 8u; p < RATE_X2; ++p) out_w[p] = 0u;
             #pragma unroll
@@ -207,7 +207,7 @@ struct UtqLmHalf {
     }
 
     template <uint32_t LT>
-    __device__ __forceinline__ void unpack_lo_hi(uint32_t half, uint32_t lane, uint32_t& lo32, uint32_t& hi32) const {
+    __device__ __forceinline__ void unpack_lo_hi(uint32_t half, uint32_t lane, uint32_t& lo32, uint64_t& hi32) const {
         const int src_m1 = static_cast<int>((lane + 31u) & 31u);
         if constexpr (!HIGH) {
             uint32_t own;
@@ -247,8 +247,8 @@ struct UtqLmHalf {
             } else {
                 pre = (half == 0u) ? extract_rel<S, LT, 0u>(v + 4u) : extract_rel<S, 4u + LT, PRE1_START>(v + 4u);
             }
-            lo32 = prev | (pre << P) | (hi << PS);
-            hi32 = hi >> (32u - PS);
+            lo32 = prev | (pre << P) | uint32_t(uint64_t(hi) << PS);
+            hi32 = (uint64_t(pre) | (uint64_t(hi) << S)) >> (32u - P);
         }
     }
 
@@ -269,7 +269,7 @@ struct UtqLmHalf {
             s[5] = __byte_perm(own, 0u, 0x4421);
             s[6] = (own >> 12) & 0xffffu;
             s[7] = own >> 16;
-        } else if constexpr (HIGH) {
+        } else if constexpr (HIGH && RATE_X2 <= 12u) {
             const uint32_t own = v[LT];
             const uint32_t prev = __shfl_sync(0xffffffffu, own, (lane + 31u) & 31u);
             const uint32_t pre = half == 0u ? extract_rel<S, LT, 0u>(v + 4u)
@@ -286,7 +286,7 @@ struct UtqLmHalf {
                 s[j] = shift == 8u ? __byte_perm(word, 0u, 0x4421) : (word >> shift) & 0xffffu;
             }
         } else {
-            uint32_t lo32, hi32;
+            uint32_t lo32; uint64_t hi32;
             unpack_lo_hi<LT>(half, lane, lo32, hi32);
             s[0] = utq_ext16<0u>(lo32, hi32);
             s[1] = utq_ext16<k_odd>(lo32, hi32);
@@ -304,7 +304,7 @@ struct UtqLmHalf {
 template <uint32_t RATE_X2>
 __device__ __forceinline__ void utq_lm_tile_lo_hi(
     const uint32_t* __restrict__ w_base, int cb_idx, uint32_t lane,
-    uint32_t& lo32, uint32_t& hi32
+    uint32_t& lo32, uint64_t& hi32
 ) {
     constexpr uint32_t B          = 4u * RATE_X2;
     constexpr uint32_t k_even     = RATE_X2 >> 1;
@@ -351,7 +351,7 @@ __device__ __forceinline__ void utq_lm_tile_lo_hi(
         }
     } else {
         constexpr uint32_t S     = 4u * (RATE_X2 - 8u);
-        constexpr uint32_t SMASK = (1u << S) - 1u;
+        constexpr uint32_t SMASK = ~0u >> (32u - S);
         constexpr uint32_t PS    = P + S;
         const uint32_t hi   = __ldg(gp + t * 32u);
         const uint32_t prev = __shfl_sync(0xFFFFFFFFu, hi, src_m1) >> (32u - P);
@@ -368,8 +368,8 @@ __device__ __forceinline__ void utq_lm_tile_lo_hi(
             const uint32_t w1 = __ldg(gp + (wi + 1u) * 32u);
             pre = __funnelshift_r(w0, w1, sh) & SMASK;
         }
-        lo32 = prev | (pre << P) | (hi << PS);
-        hi32 = hi >> (32u - PS);
+        lo32 = prev | (pre << P) | uint32_t(uint64_t(hi) << PS);
+        hi32 = (uint64_t(pre) | (uint64_t(hi) << S)) >> (32u - P);
     }
 }
 
@@ -378,7 +378,7 @@ __device__ __forceinline__ void utq_lm_tile_unpack(
     const uint32_t* __restrict__ w_base, int cb_idx, uint32_t lane, uint32_t (&s)[8]
 ) {
     constexpr uint32_t k_odd = (RATE_X2 + 1u) >> 1;
-    uint32_t lo32, hi32;
+    uint32_t lo32; uint64_t hi32;
     utq_lm_tile_lo_hi<RATE_X2>(w_base, cb_idx, lane, lo32, hi32);
     s[0] = utq_ext16<0u>(lo32, hi32);
     s[1] = utq_ext16<k_odd>(lo32, hi32);
@@ -392,7 +392,7 @@ __device__ __forceinline__ void utq_lm_tile_unpack(
 
 template <uint32_t RATE_X2>
 __device__ __forceinline__ void utq_lm_row_lo_hi(
-    const uint32_t* __restrict__ gp, uint32_t t, uint32_t local_r, uint32_t& lo32, uint32_t& hi32
+    const uint32_t* __restrict__ gp, uint32_t t, uint32_t local_r, uint32_t& lo32, uint64_t& hi32
 ) {
     constexpr uint32_t B      = 4u * RATE_X2;
     constexpr uint32_t k_even = RATE_X2 >> 1;
@@ -426,7 +426,7 @@ __device__ __forceinline__ void utq_lm_row_lo_hi(
     } else {
         constexpr uint32_t S     = 4u * (RATE_X2 - 8u);
         constexpr uint32_t PS    = P + S;
-        constexpr uint32_t SMASK = (1u << S) - 1u;
+        constexpr uint32_t SMASK = ~0u >> (32u - S);
         const uint32_t hi   = __ldg(gp + t * 32u + local_r);
         const uint32_t prev = __ldg(gp + t * 32u + r_m1) >> (32u - P);
         const uint32_t bp   = t * S;
@@ -435,8 +435,8 @@ __device__ __forceinline__ void utq_lm_row_lo_hi(
         const uint32_t a    = __ldg(gp + wi * 32u + local_r);
         const uint32_t b    = (sh + S > 32u) ? __ldg(gp + (wi + 1u) * 32u + local_r) : 0u;
         const uint32_t pre  = __funnelshift_r(a, b, sh) & SMASK;
-        lo32 = prev | (pre << P) | (hi << PS);
-        hi32 = hi >> (32u - PS);
+        lo32 = prev | (pre << P) | uint32_t(uint64_t(hi) << PS);
+        hi32 = (uint64_t(pre) | (uint64_t(hi) << S)) >> (32u - P);
     }
 }
 
@@ -612,7 +612,7 @@ __device__ __forceinline__ T& utq_decode_shared() {
 template <uint32_t CB_MASK = 7u, typename Fn>
 __device__ __forceinline__ void utq_route_pair(uint32_t expert, uint32_t count, const uint8_t* tags, Fn run) {
     constexpr uint32_t EFF_MASK = (CB_MASK == 0u) ? 7u : CB_MASK;
-    constexpr uint8_t FALLBACK_TAG = (EFF_MASK & 1u) ? 0x03u : ((EFF_MASK & 2u) ? 0x18u : 0x28u);
+    constexpr uint8_t FALLBACK_TAG = (EFF_MASK & 1u) ? 0x03u : ((EFF_MASK & 2u) ? 0x28u : 0x48u);
     const uint8_t tag = (expert < count) ? tags[expert] : FALLBACK_TAG;
     switch (tag) {
         case 0x02: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x02>{}); } return;
@@ -621,16 +621,24 @@ __device__ __forceinline__ void utq_route_pair(uint32_t expert, uint32_t count, 
         case 0x05: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x05>{}); } return;
         case 0x06: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x06>{}); } return;
         case 0x07: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x07>{}); } return;
-        case 0x18: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x18>{}); } return;
-        case 0x19: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x19>{}); } return;
-        case 0x1a: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x1a>{}); } return;
-        case 0x1b: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x1b>{}); } return;
-        case 0x1c: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x1c>{}); } return;
-        case 0x28: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x28>{}); } return;
-        case 0x29: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x29>{}); } return;
-        case 0x2a: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2a>{}); } return;
-        case 0x2b: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2b>{}); } return;
-        case 0x2c: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2c>{}); } return;
+        case 0x28: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x28>{}); } return;
+        case 0x29: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x29>{}); } return;
+        case 0x2a: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x2a>{}); } return;
+        case 0x2b: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x2b>{}); } return;
+        case 0x2c: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x2c>{}); } return;
+        case 0x2d: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x2d>{}); } return;
+        case 0x2e: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x2e>{}); } return;
+        case 0x2f: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x2f>{}); } return;
+        case 0x30: if constexpr ((EFF_MASK & 2u) != 0u) { run(std::integral_constant<uint32_t, 0x30>{}); } return;
+        case 0x48: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x48>{}); } return;
+        case 0x49: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x49>{}); } return;
+        case 0x4a: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x4a>{}); } return;
+        case 0x4b: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x4b>{}); } return;
+        case 0x4c: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x4c>{}); } return;
+        case 0x4d: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x4d>{}); } return;
+        case 0x4e: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x4e>{}); } return;
+        case 0x4f: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x4f>{}); } return;
+        case 0x50: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x50>{}); } return;
         default: return;
     }
 }
@@ -647,7 +655,7 @@ __device__ __forceinline__ T utq_select_lut(uint32_t cb, T cb0, T cb1, T cb2) {
 }
 
 // CTA-uniform rate-only router for prefill/dequant kernels where codebook shift/LUT is
-// resolved once outside the K-loop (6 cases for cb0, 5 for cb1/cb2, 11 for all codebooks).
+// resolved once outside the K-loop (6 cases for cb0, 9 for cb1/cb2, 15 for all codebooks).
 template <uint32_t CB_MASK = 7u, typename Fn>
 __device__ __forceinline__ void utq_route_rate(uint32_t rate_x2, Fn run) {
     constexpr uint32_t EFF_MASK = (CB_MASK == 0u) ? 7u : CB_MASK;
@@ -665,6 +673,10 @@ __device__ __forceinline__ void utq_route_rate(uint32_t rate_x2, Fn run) {
         case 10u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 10u>{}); } return;
         case 11u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 11u>{}); } return;
         case 12u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 12u>{}); } return;
+        case 13u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 13u>{}); } return;
+        case 14u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 14u>{}); } return;
+        case 15u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 15u>{}); } return;
+        case 16u: if constexpr (HAS_HIGH) { run(std::integral_constant<uint32_t, 16u>{}); } return;
         default: return;
     }
 }
@@ -714,7 +726,7 @@ __device__ __forceinline__ void utq_decode_sk_cta(
         }
         return;
     }
-    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
     if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
 
     #pragma unroll
@@ -864,16 +876,16 @@ __global__ void __launch_bounds__(128, (B_TOK >= 8 || RATE_X2 == 0) ? 6 : 8) utq
     constexpr uint32_t LUT_CAP  = (EFF_MASK & 4u) ? 1024u : ((EFF_MASK & 2u) ? 512u : 128u);
     auto run = [&](auto pair) {
         constexpr uint32_t tag = decltype(pair)::value;
-        constexpr uint32_t cb = tag >> 4;
+        constexpr uint32_t cb = tag >> 5;
         const auto* lut = (RATE_X2 != 0 || cb == 0) ? d_lut_f16 : (cb == 1 ? lut1 : lut2);
-        utq_decode_sk_cta<cb, tag & 15u, B_TOK, LUT_CAP>(
+        utq_decode_sk_cta<cb, tag & 31u, B_TOK, LUT_CAP>(
             words_all, s_row_all, X_rot_bf16, expert_ids, Y_out_or_partial, lut,
             N, K, n_groups, B_actual, split_k, E, expert_rate_cb, expert_word_off, write_oob_zero);
     };
     if constexpr (RATE_X2 == 0) {
         utq_route_pair<EFF_MASK>(expert_ids[blockIdx.y], E, expert_rate_cb, run);
     } else {
-        run(std::integral_constant<uint32_t, (CB_ID << 4) | RATE_X2>{});
+        run(std::integral_constant<uint32_t, (CB_ID << 5) | RATE_X2>{});
     }
 }
 
@@ -940,13 +952,13 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
     if constexpr (RATE_X2 == 0u) {
         if (!expert_rate_cb) return;
         const uint8_t tag = expert_rate_cb[et.expert];
-        active_cb = static_cast<uint32_t>(tag >> 4);
-        active_r  = static_cast<uint32_t>(tag & 0xFu);
-        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+        active_cb = static_cast<uint32_t>(tag >> 5);
+        active_r  = static_cast<uint32_t>(tag & 31u);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 16u) return;
     } else {
         (void)d_lut_bf16_1;
         (void)d_lut_bf16_2;
-        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
         if (expert_rate_cb && expert_rate_cb[et.expert] != WANT_TAG) return;
     }
 
@@ -1149,13 +1161,13 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_i8_tc_kernel(
     if constexpr (RATE_X2 == 0u) {
         if (!expert_rate_cb) return;
         const uint8_t tag = expert_rate_cb[et.expert];
-        active_cb = static_cast<uint32_t>(tag >> 4);
-        active_r  = static_cast<uint32_t>(tag & 0xFu);
-        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+        active_cb = static_cast<uint32_t>(tag >> 5);
+        active_r  = static_cast<uint32_t>(tag & 31u);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 16u) return;
     } else {
         (void)d_lut_i8_1;
         (void)d_lut_i8_2;
-        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
         if (expert_rate_cb && expert_rate_cb[et.expert] != WANT_TAG) return;
     }
 
@@ -1952,13 +1964,13 @@ __global__ void __launch_bounds__(128) utq_dequant_moe_bf16_kernel(
     if constexpr (RATE_X2 == 0u) {
         if (!expert_rate_cb) return;
         const uint8_t tag = expert_rate_cb[e];
-        active_cb = static_cast<uint32_t>(tag >> 4);
-        active_r  = static_cast<uint32_t>(tag & 0xFu);
-        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 12u) return;
+        active_cb = static_cast<uint32_t>(tag >> 5);
+        active_r  = static_cast<uint32_t>(tag & 31u);
+        if (active_cb > 2u || ((EFF_MASK & (1u << active_cb)) == 0u) || active_r < 2u || active_r > 16u) return;
     } else {
         (void)d_lut_bf16_1;
         (void)d_lut_bf16_2;
-        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+        constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
         if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
     }
 
@@ -2347,7 +2359,7 @@ utq_dense_decode_bf16_kernel(
                     a_ev[b] = 0.0f;
                     a_od[b] = 0.0f;
                 }
-                auto dot_tile = [&](int cb_idx, uint32_t lo32, uint32_t hi32) {
+                auto dot_tile = [&](int cb_idx, uint32_t lo32, uint64_t hi32) {
                     const float w0 = s_lut.lookup_i8_f32(utq_ext16<0u>(lo32, hi32));
                     const float w1 = s_lut.lookup_i8_f32(utq_ext16<k_odd>(lo32, hi32));
                     const float w2 = s_lut.lookup_i8_f32(utq_ext16<RATE_X2>(lo32, hi32));
@@ -2376,7 +2388,7 @@ utq_dense_decode_bf16_kernel(
                 auto accum_half = [&](int h_idx, const UtqLmHalf<RATE_X2>& hd) {
                     const uint32_t half = static_cast<uint32_t>(h_idx) & 1u;
                     const int cb_base   = h_idx << 2;
-                    uint32_t lo32, hi32;
+                    uint32_t lo32; uint64_t hi32;
                     if (cb_base >= w_cb0 && cb_base + 4 <= w_cb1) {
                         hd.template unpack_lo_hi<0u>(half, lane, lo32, hi32); dot_tile(cb_base + 0, lo32, hi32);
                         hd.template unpack_lo_hi<1u>(half, lane, lo32, hi32); dot_tile(cb_base + 1, lo32, hi32);
@@ -2554,7 +2566,7 @@ __global__ void __launch_bounds__(128, (B_MMA == 32) ? 5 : 6) utq_dense_tc_decod
         const size_t n_grp     = static_cast<size_t>(K >> 6);
         const uint32_t* w_base = proj_words + static_cast<size_t>(local_rt) * n_grp * UtqLmHalf<RATE_X2>::GRP_STRIDE;
 
-        auto dec_u4 = [&](uint32_t lo32, uint32_t hi32) -> uint4 {
+        auto dec_u4 = [&](uint32_t lo32, uint64_t hi32) -> uint4 {
             constexpr uint32_t k_odd = (RATE_X2 + 1u) >> 1;
             const uint32_t p0 = static_cast<uint32_t>(s_lut.lookup_bf16(utq_ext16<0u>(lo32, hi32))) |
                                 (static_cast<uint32_t>(s_lut.lookup_bf16(utq_ext16<k_odd>(lo32, hi32))) << 16);
@@ -2567,7 +2579,7 @@ __global__ void __launch_bounds__(128, (B_MMA == 32) ? 5 : 6) utq_dense_tc_decod
             return make_uint4(p0, p1, p2, p3);
         };
 
-        auto step_k16 = [&](int k16, uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1) {
+        auto step_k16 = [&](int k16, uint32_t lo0, uint64_t hi0, uint32_t lo1, uint64_t hi1) {
             *reinterpret_cast<uint4*>(&smem.s_w[warp][lane][0]) = dec_u4(lo0, hi0);
             *reinterpret_cast<uint4*>(&smem.s_w[warp][lane][4]) = dec_u4(lo1, hi1);
             __syncwarp();
@@ -2645,7 +2657,7 @@ __global__ void __launch_bounds__(128, (B_MMA == 32) ? 5 : 6) utq_dense_tc_decod
         auto step_half = [&](int h_idx, const UtqLmHalf<RATE_X2>& hd) {
             const uint32_t half = static_cast<uint32_t>(h_idx) & 1u;
             const int k16_base  = h_idx << 1;
-            uint32_t lo0, hi0, lo1, hi1;
+            uint32_t lo0, lo1; uint64_t hi0, hi1;
             if (k16_base >= w_k0 && k16_base + 2 <= w_k1) {
                 hd.template unpack_lo_hi<0u>(half, lane, lo0, hi0);
                 hd.template unpack_lo_hi<1u>(half, lane, lo1, hi1);
@@ -2678,7 +2690,7 @@ __global__ void __launch_bounds__(128, (B_MMA == 32) ? 5 : 6) utq_dense_tc_decod
         } else {
             // B_MMA == 32: zero-carryover coalesced per-tile lane-major loads keep <= 96 regs (0B spills across sm_80..sm_120!)
             for (int k16 = w_k0; k16 < w_k1; ++k16) {
-                uint32_t lo0, hi0, lo1, hi1;
+                uint32_t lo0, lo1; uint64_t hi0, hi1;
                 utq_lm_tile_lo_hi<RATE_X2>(w_base, k16 * 2,     lane, lo0, hi0);
                 utq_lm_tile_lo_hi<RATE_X2>(w_base, k16 * 2 + 1, lane, lo1, hi1);
                 step_k16(k16, lo0, hi0, lo1, hi1);
@@ -2888,7 +2900,7 @@ utq_moe128_kernel(
     const auto* weights = (!DOWN && z >= 2) ? up : w;
     auto run = [&](auto pair) {
         constexpr unsigned tag = decltype(pair)::value;
-        constexpr unsigned cb = tag >> 4, rate = tag & 15u;
+        constexpr unsigned cb = tag >> 5, rate = tag & 31u;
         constexpr size_t stride_rt = (K / 64) * UtqLmHalf<rate>::GRP_STRIDE;
         const size_t base = R == 0u ? size_t(expert_word_off[e]) : size_t(e) * (N / 32) * stride_rt;
         const auto* src = weights + base + rt * stride_rt;
@@ -2903,7 +2915,7 @@ utq_moe128_kernel(
     if constexpr (R == 0u) {
         utq_route_pair<5u>(e, experts, expert_rate_cb, run);
     } else {
-        constexpr unsigned tag = R < 8u ? R : (0x20u | R);
+        constexpr unsigned tag = R < 8u ? R : (0x40u | R);
         run(std::integral_constant<uint32_t, tag>{});
     }
     __syncthreads();
@@ -3033,7 +3045,7 @@ __global__ void __launch_bounds__(128) utq_embed_lookup_bf16_kernel(
     const uint32_t t       = c_in_b & 7u;
 
     const uint32_t* gp = words_all + (static_cast<size_t>(rt) * n_grp + grp) * UtqLmHalf<RATE_X2>::GRP_STRIDE;
-    uint32_t lo32, hi32;
+    uint32_t lo32; uint64_t hi32;
     utq_lm_row_lo_hi<RATE_X2>(gp, t, local_r, lo32, hi32);
 
     uint32_t s0, s1, s2, s3;
@@ -3093,8 +3105,7 @@ __global__ void __launch_bounds__(128) utq_dequant_canonical_bf16_kernel(
     constexpr uint32_t nwords = 4u * RATE_X2;
     constexpr uint32_t k_even = RATE_X2 >> 1;
     constexpr uint32_t k_odd  = (RATE_X2 + 1u) >> 1;
-    constexpr bool TWO_WORD = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u ||
-                               RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
+    constexpr bool TWO_WORD = (RATE_X2 <= 6u);
 
     __shared__ UtqLutSmem<CB_ID, true> s_lut;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -3122,7 +3133,8 @@ __global__ void __launch_bounds__(128) utq_dequant_canonical_bf16_kernel(
         return (idx <= nwords) ? __ldg(tw + (idx - 1u)) : 0u;
     };
 
-    const uint32_t b0   = 16u + 4u * local_r * RATE_X2 + k_even;
+    // Decode a four-state half at a time so even an 8 bpw lane fits the window.
+    const uint32_t b0 = 16u + 4u * local_r * RATE_X2 + k_even + 2u * half_c * RATE_X2;
     const uint32_t widx = b0 >> 5;
     const uint32_t off  = b0 & 31u;
     const uint32_t t0   = ring_w(widx);
@@ -3138,18 +3150,10 @@ __global__ void __launch_bounds__(128) utq_dequant_canonical_bf16_kernel(
         bits = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
     }
 
-    uint32_t s0, s1, s2, s3;
-    if (half_c == 0u) {
-        s0 = static_cast<uint32_t>((bits >> (0u * RATE_X2)) & 0xFFFFu);
-        s1 = static_cast<uint32_t>((bits >> (0u * RATE_X2 + k_odd)) & 0xFFFFu);
-        s2 = static_cast<uint32_t>((bits >> (1u * RATE_X2)) & 0xFFFFu);
-        s3 = static_cast<uint32_t>((bits >> (1u * RATE_X2 + k_odd)) & 0xFFFFu);
-    } else {
-        s0 = static_cast<uint32_t>((bits >> (2u * RATE_X2)) & 0xFFFFu);
-        s1 = static_cast<uint32_t>((bits >> (2u * RATE_X2 + k_odd)) & 0xFFFFu);
-        s2 = static_cast<uint32_t>((bits >> (3u * RATE_X2)) & 0xFFFFu);
-        s3 = static_cast<uint32_t>((bits >> (3u * RATE_X2 + k_odd)) & 0xFFFFu);
-    }
+    const uint32_t s0 = uint32_t(bits) & 0xffffu;
+    const uint32_t s1 = uint32_t(bits >> k_odd) & 0xffffu;
+    const uint32_t s2 = uint32_t(bits >> RATE_X2) & 0xffffu;
+    const uint32_t s3 = uint32_t(bits >> (RATE_X2 + k_odd)) & 0xffffu;
 
     const float sc = __ldg(s_row_all + row) * LUT_UNIT_SCALE;
     float4 v;
@@ -3241,7 +3245,7 @@ __device__ __forceinline__ void utq_moe_decode_gu_swiglu_cta(
         }
         return;
     }
-    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
     if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
 
     s_lut.load(d_lut_i8, tid);
@@ -3277,58 +3281,122 @@ __device__ __forceinline__ void utq_moe_decode_gu_swiglu_cta(
         const int x_row         = (x_div > 1) ? (g / x_div) : g;
         const __nv_bfloat16* x_g = X_rot_bf16 + static_cast<size_t>(x_row) * H;
 
-        auto accum_subtile = [&](int cb_idx, const uint32_t (&sg)[8], const uint32_t (&su)[8]) {
-            const size_t k0 = static_cast<size_t>(cb_idx) << 3;
-            uint4 xp;
-            if constexpr (FUSE_PREP) {
-                xp = *reinterpret_cast<const uint4*>(smem.s_xrot + k0);
-            } else {
-                xp = __ldg(reinterpret_cast<const uint4*>(x_g + k0));
-            }
-            const float x0 = __uint_as_float(xp.x << 16);
-            const float x1 = __uint_as_float(xp.x & 0xFFFF0000u);
-            const float x2 = __uint_as_float(xp.y << 16);
-            const float x3 = __uint_as_float(xp.y & 0xFFFF0000u);
-            const float x4 = __uint_as_float(xp.z << 16);
-            const float x5 = __uint_as_float(xp.z & 0xFFFF0000u);
-            const float x6 = __uint_as_float(xp.w << 16);
-            const float x7 = __uint_as_float(xp.w & 0xFFFF0000u);
-
-            g0 = fmaf(s_lut.lookup_i8_f32(sg[0]), x0, g0);
-            g1 = fmaf(s_lut.lookup_i8_f32(sg[1]), x1, g1);
-            g0 = fmaf(s_lut.lookup_i8_f32(sg[2]), x2, g0);
-            g1 = fmaf(s_lut.lookup_i8_f32(sg[3]), x3, g1);
-            g0 = fmaf(s_lut.lookup_i8_f32(sg[4]), x4, g0);
-            g1 = fmaf(s_lut.lookup_i8_f32(sg[5]), x5, g1);
-            g0 = fmaf(s_lut.lookup_i8_f32(sg[6]), x6, g0);
-            g1 = fmaf(s_lut.lookup_i8_f32(sg[7]), x7, g1);
-
-            u0 = fmaf(s_lut.lookup_i8_f32(su[0]), x0, u0);
-            u1 = fmaf(s_lut.lookup_i8_f32(su[1]), x1, u1);
-            u0 = fmaf(s_lut.lookup_i8_f32(su[2]), x2, u0);
-            u1 = fmaf(s_lut.lookup_i8_f32(su[3]), x3, u1);
-            u0 = fmaf(s_lut.lookup_i8_f32(su[4]), x4, u0);
-            u1 = fmaf(s_lut.lookup_i8_f32(su[5]), x5, u1);
-            u0 = fmaf(s_lut.lookup_i8_f32(su[6]), x6, u0);
-            u1 = fmaf(s_lut.lookup_i8_f32(su[7]), x7, u1);
-        };
-
         auto accum_half_pair = [&](int h_idx,
                                    const UtqLmHalf<RATE_X2>& hg,
                                    const UtqLmHalf<RATE_X2>& hu) {
             const uint32_t half = static_cast<uint32_t>(h_idx) & 1u;
             const int cb_base   = h_idx << 2;
-            uint32_t sg[8], su[8];
-            if (cb_base >= w_cb0 && cb_base + 4 <= w_cb1) {
-                hg.template unpack<0u>(half, lane, sg); hu.template unpack<0u>(half, lane, su); accum_subtile(cb_base + 0, sg, su);
-                hg.template unpack<1u>(half, lane, sg); hu.template unpack<1u>(half, lane, su); accum_subtile(cb_base + 1, sg, su);
-                hg.template unpack<2u>(half, lane, sg); hu.template unpack<2u>(half, lane, su); accum_subtile(cb_base + 2, sg, su);
-                hg.template unpack<3u>(half, lane, sg); hu.template unpack<3u>(half, lane, su); accum_subtile(cb_base + 3, sg, su);
+            if constexpr (FUSE_PREP) {
+                auto accum_subtile = [&](auto tile) {
+                    constexpr uint32_t LT = decltype(tile)::value;
+                    const int cb_idx = cb_base + static_cast<int>(LT);
+                    const size_t k0 = static_cast<size_t>(cb_idx) << 3;
+                    const uint4 xp = *reinterpret_cast<const uint4*>(smem.s_xrot + k0);
+                    const float x0 = __uint_as_float(xp.x << 16);
+                    const float x1 = __uint_as_float(xp.x & 0xFFFF0000u);
+                    const float x2 = __uint_as_float(xp.y << 16);
+                    const float x3 = __uint_as_float(xp.y & 0xFFFF0000u);
+                    const float x4 = __uint_as_float(xp.z << 16);
+                    const float x5 = __uint_as_float(xp.z & 0xFFFF0000u);
+                    const float x6 = __uint_as_float(xp.w << 16);
+                    const float x7 = __uint_as_float(xp.w & 0xFFFF0000u);
+
+                    // Reuse activations and keep only one projection's unpacked states live.
+                    uint32_t st[8];
+                    hg.template unpack<LT>(half, lane, st);
+                    g0 = fmaf(s_lut.lookup_i8_f32(st[0]), x0, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(st[1]), x1, g1);
+                    g0 = fmaf(s_lut.lookup_i8_f32(st[2]), x2, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(st[3]), x3, g1);
+                    g0 = fmaf(s_lut.lookup_i8_f32(st[4]), x4, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(st[5]), x5, g1);
+                    g0 = fmaf(s_lut.lookup_i8_f32(st[6]), x6, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(st[7]), x7, g1);
+
+                    hu.template unpack<LT>(half, lane, st);
+                    u0 = fmaf(s_lut.lookup_i8_f32(st[0]), x0, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(st[1]), x1, u1);
+                    u0 = fmaf(s_lut.lookup_i8_f32(st[2]), x2, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(st[3]), x3, u1);
+                    u0 = fmaf(s_lut.lookup_i8_f32(st[4]), x4, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(st[5]), x5, u1);
+                    u0 = fmaf(s_lut.lookup_i8_f32(st[6]), x6, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(st[7]), x7, u1);
+                };
+                if (cb_base >= w_cb0 && cb_base + 4 <= w_cb1) {
+                    accum_subtile(std::integral_constant<uint32_t, 0u>{});
+                    accum_subtile(std::integral_constant<uint32_t, 1u>{});
+                    accum_subtile(std::integral_constant<uint32_t, 2u>{});
+                    accum_subtile(std::integral_constant<uint32_t, 3u>{});
+                } else {
+                    if (cb_base + 0 >= w_cb0 && cb_base + 0 < w_cb1)
+                        accum_subtile(std::integral_constant<uint32_t, 0u>{});
+                    if (cb_base + 1 >= w_cb0 && cb_base + 1 < w_cb1)
+                        accum_subtile(std::integral_constant<uint32_t, 1u>{});
+                    if (cb_base + 2 >= w_cb0 && cb_base + 2 < w_cb1)
+                        accum_subtile(std::integral_constant<uint32_t, 2u>{});
+                    if (cb_base + 3 >= w_cb0 && cb_base + 3 < w_cb1)
+                        accum_subtile(std::integral_constant<uint32_t, 3u>{});
+                }
             } else {
-                if (cb_base + 0 >= w_cb0 && cb_base + 0 < w_cb1) { hg.template unpack<0u>(half, lane, sg); hu.template unpack<0u>(half, lane, su); accum_subtile(cb_base + 0, sg, su); }
-                if (cb_base + 1 >= w_cb0 && cb_base + 1 < w_cb1) { hg.template unpack<1u>(half, lane, sg); hu.template unpack<1u>(half, lane, su); accum_subtile(cb_base + 1, sg, su); }
-                if (cb_base + 2 >= w_cb0 && cb_base + 2 < w_cb1) { hg.template unpack<2u>(half, lane, sg); hu.template unpack<2u>(half, lane, su); accum_subtile(cb_base + 2, sg, su); }
-                if (cb_base + 3 >= w_cb0 && cb_base + 3 < w_cb1) { hg.template unpack<3u>(half, lane, sg); hu.template unpack<3u>(half, lane, su); accum_subtile(cb_base + 3, sg, su); }
+                auto accum_subtile = [&](int cb_idx, const uint32_t (&sg)[8], const uint32_t (&su)[8]) {
+                    const size_t k0 = static_cast<size_t>(cb_idx) << 3;
+                    const uint4 xp = __ldg(reinterpret_cast<const uint4*>(x_g + k0));
+                    const float x0 = __uint_as_float(xp.x << 16);
+                    const float x1 = __uint_as_float(xp.x & 0xFFFF0000u);
+                    const float x2 = __uint_as_float(xp.y << 16);
+                    const float x3 = __uint_as_float(xp.y & 0xFFFF0000u);
+                    const float x4 = __uint_as_float(xp.z << 16);
+                    const float x5 = __uint_as_float(xp.z & 0xFFFF0000u);
+                    const float x6 = __uint_as_float(xp.w << 16);
+                    const float x7 = __uint_as_float(xp.w & 0xFFFF0000u);
+
+                    g0 = fmaf(s_lut.lookup_i8_f32(sg[0]), x0, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(sg[1]), x1, g1);
+                    g0 = fmaf(s_lut.lookup_i8_f32(sg[2]), x2, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(sg[3]), x3, g1);
+                    g0 = fmaf(s_lut.lookup_i8_f32(sg[4]), x4, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(sg[5]), x5, g1);
+                    g0 = fmaf(s_lut.lookup_i8_f32(sg[6]), x6, g0);
+                    g1 = fmaf(s_lut.lookup_i8_f32(sg[7]), x7, g1);
+
+                    u0 = fmaf(s_lut.lookup_i8_f32(su[0]), x0, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(su[1]), x1, u1);
+                    u0 = fmaf(s_lut.lookup_i8_f32(su[2]), x2, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(su[3]), x3, u1);
+                    u0 = fmaf(s_lut.lookup_i8_f32(su[4]), x4, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(su[5]), x5, u1);
+                    u0 = fmaf(s_lut.lookup_i8_f32(su[6]), x6, u0);
+                    u1 = fmaf(s_lut.lookup_i8_f32(su[7]), x7, u1);
+                };
+                uint32_t sg[8], su[8];
+                if (cb_base >= w_cb0 && cb_base + 4 <= w_cb1) {
+                    hg.template unpack<0u>(half, lane, sg); hu.template unpack<0u>(half, lane, su);
+                    accum_subtile(cb_base + 0, sg, su);
+                    hg.template unpack<1u>(half, lane, sg); hu.template unpack<1u>(half, lane, su);
+                    accum_subtile(cb_base + 1, sg, su);
+                    hg.template unpack<2u>(half, lane, sg); hu.template unpack<2u>(half, lane, su);
+                    accum_subtile(cb_base + 2, sg, su);
+                    hg.template unpack<3u>(half, lane, sg); hu.template unpack<3u>(half, lane, su);
+                    accum_subtile(cb_base + 3, sg, su);
+                } else {
+                    if (cb_base + 0 >= w_cb0 && cb_base + 0 < w_cb1) {
+                        hg.template unpack<0u>(half, lane, sg); hu.template unpack<0u>(half, lane, su);
+                        accum_subtile(cb_base + 0, sg, su);
+                    }
+                    if (cb_base + 1 >= w_cb0 && cb_base + 1 < w_cb1) {
+                        hg.template unpack<1u>(half, lane, sg); hu.template unpack<1u>(half, lane, su);
+                        accum_subtile(cb_base + 1, sg, su);
+                    }
+                    if (cb_base + 2 >= w_cb0 && cb_base + 2 < w_cb1) {
+                        hg.template unpack<2u>(half, lane, sg); hu.template unpack<2u>(half, lane, su);
+                        accum_subtile(cb_base + 2, sg, su);
+                    }
+                    if (cb_base + 3 >= w_cb0 && cb_base + 3 < w_cb1) {
+                        hg.template unpack<3u>(half, lane, sg); hu.template unpack<3u>(half, lane, su);
+                        accum_subtile(cb_base + 3, sg, su);
+                    }
+                }
             }
         };
 
@@ -3384,7 +3452,7 @@ __device__ __forceinline__ void utq_moe_decode_gu_swiglu_cta(
 }
 
 template <uint32_t CB_ID, uint32_t RATE_X2, bool FUSE_PREP = false>
-__global__ void __launch_bounds__(256, RATE_X2 == 0 ? 3 : utq_decode_min_blocks<RATE_X2>)
+__global__ void __launch_bounds__(256, RATE_X2 == 0 ? (FUSE_PREP ? 2 : 3) : utq_decode_min_blocks<RATE_X2>)
 utq_moe_decode_gu_swiglu_kernel(
     const uint32_t*      __restrict__ words_gate, // [E, I/32, H/8, ...] or flat per-expert
     const float*         __restrict__ srow_gate,  // [E, I]
@@ -3406,9 +3474,9 @@ utq_moe_decode_gu_swiglu_kernel(
 ) {
     auto run = [&](auto pair) {
         constexpr uint32_t tag = decltype(pair)::value;
-        constexpr uint32_t cb = tag >> 4;
+        constexpr uint32_t cb = tag >> 5;
         const auto* lut = (RATE_X2 != 0 || cb == 0) ? d_lut_i8 : (cb == 1 ? lut1 : lut2);
-        utq_moe_decode_gu_swiglu_cta<cb, tag & 15u, FUSE_PREP>(
+        utq_moe_decode_gu_swiglu_cta<cb, tag & 31u, FUSE_PREP>(
             words_gate, srow_gate, words_up, srow_up, X_rot_bf16, expert_ids, d_part, d_act, lut,
             I, H, E, n_slots, x_div, split_k, act_mode, swiglu_limit, linear_beta, X_raw_bf16, su_bits,
             expert_rate_cb, expert_word_off, write_oob_zero);
@@ -3416,7 +3484,7 @@ utq_moe_decode_gu_swiglu_kernel(
     if constexpr (RATE_X2 == 0) {
         utq_route_pair<CB_ID>(expert_ids[blockIdx.y], E, expert_rate_cb, run);
     } else {
-        run(std::integral_constant<uint32_t, (CB_ID << 4) | RATE_X2>{});
+        run(std::integral_constant<uint32_t, (CB_ID << 5) | RATE_X2>{});
     }
 }
 
@@ -3501,7 +3569,7 @@ __device__ __forceinline__ void utq_moe_decode_down_cta(
         }
         return;
     }
-    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 4) | RATE_X2);
+    constexpr uint8_t WANT_TAG = static_cast<uint8_t>((CB_ID << 5) | RATE_X2);
     if (expert_rate_cb && expert_rate_cb[e] != WANT_TAG) return;
 
     s_lut.load(d_lut_i8, tid);
@@ -3659,16 +3727,16 @@ __global__ void __launch_bounds__(128, 6) utq_moe_decode_down_kernel(
 ) {
     auto run = [&](auto pair) {
         constexpr uint32_t tag = decltype(pair)::value;
-        constexpr uint32_t cb = tag >> 4;
+        constexpr uint32_t cb = tag >> 5;
         const auto* lut = (RATE_X2 != 0 || cb == 0) ? d_lut_i8 : (cb == 1 ? lut1 : lut2);
-        utq_moe_decode_down_cta<cb, tag & 15u, FUSE_PREP>(
+        utq_moe_decode_down_cta<cb, tag & 31u, FUSE_PREP>(
             words_all, s_row_all, X_rot_bf16, expert_ids, d_part, d_sout, lut, H, I, E, n_slots, split_k,
             d_act_f32, su_down, expert_rate_cb, expert_word_off, write_oob_zero);
     };
     if constexpr (RATE_X2 == 0) {
         utq_route_pair<CB_ID>(expert_ids[blockIdx.y], E, expert_rate_cb, run);
     } else {
-        run(std::integral_constant<uint32_t, (CB_ID << 4) | RATE_X2>{});
+        run(std::integral_constant<uint32_t, (CB_ID << 5) | RATE_X2>{});
     }
 }
 

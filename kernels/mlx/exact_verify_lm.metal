@@ -94,7 +94,7 @@ struct UtqLmStreamGrpBatch<CB_ID, RATE_X2, B_TOK, true> {
         constexpr bool PADV = (T < 7u) && (PW0_NEXT > PW0), PLD = PADV && (8u + PW0_NEXT + 1u < RATE_X2);
         const uint hi   = hi_cur;
         const uint pre  = UtqLmWinExtract<S, PSH>::run(pa, pb);
-        const uint lo32 = (simd_shuffle_rotate_up(hi, 1) >> (32u - P)) | (pre << P) | (hi << PS);
+        const uint lo32 = (simd_shuffle_rotate_up(hi, 1) >> (32u - P)) | (pre << P) | uint(ulong(hi) << PS);
         hi_cur = hi_nxt;
         if (T + 2u < 8u) hi_nxt = gp[(T + 2u) * 32u + lane];
         UtqLmPreStep<PADV, PLD, 8u + PW0_NEXT + 1u>::run(gp, lane, pa, pb);

@@ -136,12 +136,7 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
         rt.ensure_dequant_workspace(min_elems=64 * 512)
         fused_op = ensure_utq_fused_custom_op()
 
-        # Test all 15 valid (cb_id, rate_x2) pairs across aligned & non-aligned shapes, shared & distinct s_u!
-        valid_pairs = [
-            *[(0, r) for r in (3, 4, 5, 6, 7)],
-            *[(1, r) for r in (8, 9, 10, 11, 12)],
-            *[(2, r) for r in (8, 9, 10, 11, 12)],
-        ]
+        valid_pairs = [(0, r) for r in range(2, 8)] + [(cb, r) for cb in (1, 2) for r in range(8, 17)]
 
         with tempfile.TemporaryDirectory() as td:
             shard_p = pathlib.Path(td) / "roofline_parity.safetensors"
@@ -202,7 +197,7 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
             _add_proj("fused.c_diff_rate", 32, 190, 0, 5, su_256, su_alias_key="fused.a.signs")
             _add_proj("fused.d_diff_su", 32, 190, 2, 9, su_256_b)
 
-            # B. All 15 valid (cb_id, rate_x2) pairs at aligned (N=128, K=256)
+            # B. All 24 valid (cb_id, rate_x2) pairs at aligned (N=128, K=256)
             for cb_id, rate_x2 in valid_pairs:
                 _add_proj(f"pair.cb{cb_id}.r{rate_x2}", 128, 256, cb_id, rate_x2, su_256)
 
@@ -214,6 +209,9 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
                     "min_reader_version": "1",
                     "mul_const": f"0x{UTQ_MUL_CONST:08X}",
                     "bit_order": UTQ_BIT_ORDER,
+                    "required_features_json": json.dumps(
+                        ["lsb_ring", "packed_1bit_u32_signs", "rate_1p0", "rate_high"]
+                    ),
                     "codebook_map_json": json.dumps(cb_map),
                     "bpw_x2_map_json": json.dumps(rate_map),
                     "orig_shapes_json": json.dumps(orig_shapes),
@@ -274,15 +272,35 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
                             rel = float((got_t - ref_t).norm() / ref_t.norm().clamp(min=1e-6))
                             self.assertLess(rel, 1.5e-2, f"M={m_tok} row={r_idx} proj={pfx} rel={rel}")
 
-                # 2. All 15 valid (cb_id, rate_x2) pairs in both decode (M=8) and prefill (M=64)
+                def check_graph(static_x, args, label):
+                    # Warm up on a different stream from capture and replay.
+                    s = torch.cuda.Stream()
+                    s.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(s):
+                        y_eager = fused_op(static_x, 0, *args)
+                    torch.cuda.current_stream().wait_stream(s)
+
+                    cg = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(cg):
+                        static_y = fused_op(static_x, 0, *args)
+                    cg.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(static_y, y_eager), f"CUDAGraph {label} mismatch vs eager!")
+                    y_first = static_y.clone()
+                    cg.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(static_y, y_first), f"CUDAGraph {label} replay drift")
+
+                # 2. All 24 valid (cb_id, rate_x2) pairs in both decode (M=8) and prefill (M=64)
                 for cb_id, rate_x2 in valid_pairs:
                     pfx = f"pair.cb{cb_id}.r{rate_x2}"
                     tw_b, tw_sh, sr_b, su_b, su_sh, cid, osh = ref_data[pfx]
+                    args = ([handles[pfx]], [0], [128], [128], [0], 256, 128, 48, 4)
                     for m_tok in (1, 8, 64):
                         x_bf16 = torch.randn((m_tok, 256), generator=g, dtype=torch.float32).to(
                             device="cuda:0", dtype=torch.bfloat16
                         )
-                        y_got = fused_op(x_bf16, 0, [handles[pfx]], [0], [128], [128], [0], 256, 128, 48, 4)
+                        y_got = fused_op(x_bf16, 0, *args)
                         row_x = x_bf16[0].float().cpu().tolist()
                         ref_y = uref.ref_matvec_f64(
                             tw_b, tw_sh, sr_b, su_b, su_sh, cid, row_x, orig_shape=osh, luts=luts, use_numpy=False
@@ -290,29 +308,15 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
                         ref_t = torch.tensor(ref_y, dtype=torch.float32)
                         rel = float((y_got[0].float().cpu() - ref_t).norm() / ref_t.norm().clamp(min=1e-6))
                         self.assertLess(rel, 1.5e-2, f"pair=({cb_id},{rate_x2}) M={m_tok} rel={rel}")
+                        check_graph(x_bf16, args, f"{pfx} M={m_tok}")
 
                 # 3. Real CUDA Graph capture + 0-ULP replay across BOTH decode (M=1,4,8,16) and prefill (M=64)!
                 for m_graph in (1, 4, 8, 16, 64):
                     static_x = torch.randn((m_graph, 190), generator=g, dtype=torch.float32).to(
                         device="cuda:0", dtype=torch.bfloat16
                     )
-                    # Warm up on a different stream from capture and replay.
-                    s = torch.cuda.Stream()
-                    s.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(s):
-                        y_eager = fused_op(static_x, 0, f_handles, f_cols, f_pads, f_origs, f_sugs, 256, exp_out, 48, 4)
-                    torch.cuda.current_stream().wait_stream(s)
-
-                    cg = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(cg):
-                        static_y = fused_op(static_x, 0, f_handles, f_cols, f_pads, f_origs, f_sugs, 256, exp_out, 48, 4)
-                    cg.replay()
-                    torch.cuda.synchronize()
-                    self.assertTrue(torch.equal(static_y, y_eager), f"CUDAGraph M={m_graph} mismatch vs eager!")
-                    y_first = static_y.clone()
-                    cg.replay()
-                    torch.cuda.synchronize()
-                    self.assertTrue(torch.equal(static_y, y_first), f"CUDAGraph M={m_graph} non-deterministic replay!")
+                    args = (f_handles, f_cols, f_pads, f_origs, f_sugs, 256, exp_out, 48, 4)
+                    check_graph(static_x, args, f"fused M={m_graph}")
             finally:
                 if prev_rt is None:
                     _CUDA_RUNTIMES.pop(0, None)

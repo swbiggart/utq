@@ -134,7 +134,7 @@
     const uint t      = (lane >> 1) & 7u;
     const device uint* gp = words + (ulong(rt) * ulong(n_grp) + ulong(grp)) * ulong(grp_stride);
 
-    uint lo32, hi32;
+    uint lo32; ulong hi32;
     UtqLmRowLoHi<R>::run(gp, t, r_lane, lo32, hi32);
 
     uint s0, s1, s2, s3;

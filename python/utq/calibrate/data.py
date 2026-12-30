@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import pathlib
 import random
 from dataclasses import dataclass, field
@@ -70,11 +71,24 @@ class CalibrationConfig:
     progress_jsonl: pathlib.Path | None = None
     apply_int8_aux_in_student: bool = True
     deterministic: bool = False
+    stream_from_disk: bool = False
+    activation_dir: pathlib.Path | None = None
+    activation_cap_gib: float | None = None
 
     def __post_init__(self) -> None:
+        validate_disk_options(self.stream_layers, self.stream_from_disk, self.activation_dir, self.activation_cap_gib)
         self.cal_docs, self.cal_len = calibration_limits(self.dataset, self.cal_docs, self.cal_len)
         if self.chat_template is None:
             self.chat_template = "auto" if self.dataset in CALIBRATION_DATASETS else "off"
+
+
+def validate_disk_options(stream_layers, stream_from_disk, activation_dir, cap):
+    if stream_layers and stream_from_disk:
+        raise ValueError("--stream-layers and --stream-from-disk are mutually exclusive")
+    if not stream_from_disk and (activation_dir is not None or cap is not None):
+        raise ValueError("Activation storage options require --stream-from-disk")
+    if cap is not None and (not math.isfinite(cap) or cap <= 0):
+        raise ValueError("--activation-cap-gib must be finite and positive")
 
 
 def _validate_calibrate_config(
@@ -366,23 +380,18 @@ def _build_multi_gpu_max_memory(gpus: list[int], *, hessian_reserve_mib: int = 0
 
     if hessian_reserve_mib < 0:
         raise ValueError("Hessian reserve must be non-negative")
-    primary = 0 if 0 in gpus else gpus[0]
     max_mem: dict[int, str] = {}
     for gid in gpus:
         free_b, _total_b = torch.cuda.mem_get_info(gid)
         avail_mib = int((free_b * 0.88) // (1 << 20))
         if hessian_reserve_mib:
-            if gid == primary:
-                # Match the runtime headroom checked by _select_moe_accum_device.
-                avail_mib = min(avail_mib, (free_b >> 20) - _MOE_RUNTIME_RESERVE_MIB) - hessian_reserve_mib
+            # Any selected GPU can host accumulators. Apply the same headroom
+            # as _select_moe_accum_device before balanced weight placement.
+            avail_mib = min(avail_mib, (free_b >> 20) - _MOE_RUNTIME_RESERVE_MIB) - hessian_reserve_mib
             if avail_mib < 1024:
-                hint = (
-                    "Free VRAM, reduce UTQ_CALIBRATE_HESSIAN_RESERVE_MIB or use --stream-layers."
-                    if gid == primary
-                    else "Free VRAM or use --stream-layers."
-                )
                 raise RuntimeError(
-                    f"CUDA GPU {gid} has less than 1 GiB for model weights after reserves. {hint}"
+                    f"CUDA GPU {gid} has less than 1 GiB for model weights after reserves. "
+                    "Free VRAM, reduce UTQ_CALIBRATE_HESSIAN_RESERVE_MIB or use --stream-layers."
                 )
         else:
             avail_mib = max(1024, avail_mib)
@@ -508,6 +517,9 @@ def _load_hf_model(
 
     tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc)
     cfg, used_cfg_fallback = _load_hf_config_with_fallback(model_dir, trust_remote_code=trc)
+    if stream_layers:
+        from .stream import refuse_looped
+        refuse_looped(cfg)
     model_cls = _resolve_hf_model_class(cfg)
     no_place = list(getattr(model_cls, "_no_placement_params", ()) or ())
     cpu_only_paths = _discover_cpu_only_module_paths(model_dir, no_place) if no_place else []

@@ -25,6 +25,10 @@ def _add_joint_mix_args(parser: argparse.ArgumentParser) -> None:
                         help="Relative projection weights (default: 0.28,0.32,0.40)")
     parser.add_argument("--protect-early-layers", metavar="N|auto",
                         help="Prioritize the first N layers (auto: 15%%, at least one)")
+    parser.add_argument("--sensitivity-file", metavar="FILE", type=Path,
+                        help="External expert sensitivity JSON (use --traffic-power 0 if traffic is included)")
+    parser.add_argument("--sensitivity-blend", type=float, metavar="FLOAT",
+                        help="Fraction of external sensitivity in expert weights, 0 to 1 (default 1)")
     parser.add_argument("--traffic-power", type=float, help="Exponent for captured expert hits (default: 0.7)")
     parser.add_argument(
         "--joint-dense",
@@ -173,7 +177,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         description="Compute utq_stats.json for an existing source checkpoint dir.",
         epilog=(
             "Examples:\n"
-            "  utq index stats ./model-utq-3.5bpw -o ./model-utq-3.5bpw/utq_stats.json\n"
+            "  utq index stats ./model-utq-3.5bpw --overwrite\n"
             "  utq index stats ./model-utq-3.5bpw --ref-dir ./model-utq-5.0bpw --hessian-dir ./hessians --device auto"
         ),
     )
@@ -187,6 +191,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         default=None,
         help="Output utq_stats.json path (default: <source_dir>/utq_stats.json)",
     )
+    si_st.add_argument("--overwrite", action="store_true",
+                       help="Allow a scale-energy proxy to replace existing encoder measurements")
     si_st.add_argument("--base-model", default=None, help="Optional base model ID")
     si_st.add_argument(
         "--device",
@@ -205,6 +211,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         description="Plan a per-expert mix with exact byte accounting. Large plans use a Lagrangian solver.",
         epilog=(
             "Examples:\n"
+            "  utq index plan --index index.json --target-gib 16 --sensitivity-file weights.json "
+            "--sensitivity-blend 0.5 --traffic-power 0 -o ./recipe.json\n"
             "  utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --traffic-power 0.7 -o ./recipe.json\n"
             "  utq index plan --index ./utq_index.json --target-gib 12 --joint-dense --dense-donor ./d35 -o ./r12.json"
         ),
@@ -251,7 +259,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         epilog=(
             "Examples:\n"
             "  utq index tune --index index.json --base-dir base --xval valid.jsonl "
-            "--target-gib 16 --hard-vram-cap-gib 16 --dry-run --json\n"
+            "--dense-carrier low --dense-carrier high --include-decoupled-lm-head "
+            "--ple-mode nf4_gs64 --target-gib 20 --hard-vram-cap-gib 16 --dry-run --json\n"
             "  utq index tune --source low --source high --base-dir base --xval valid.jsonl "
             "--target-gib 12 --hard-vram-cap-gib 12 --gpus 0,1 --gpus-per-worker 2 -o winner --verify-winner"
         ),
@@ -261,13 +270,20 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     inputs.add_argument("--source", type=Path, action="append", help="Uniform dense source directory (repeatable)")
     tune.add_argument("--base-dir", type=Path, required=True, help="Local unquantized teacher checkpoint")
     tune.add_argument("--xval", "--corpus", type=Path, required=True, help="Held-out JSONL or JSONL.gz file")
-    tune.add_argument("--target-gib", type=float, required=True, help="Text-weight target in GiB")
-    tune.add_argument("--hard-vram-cap-gib", type=float, required=True, help="Hard resident text-weight limit in GiB")
-    tune.add_argument("--dense-carrier", type=Path, action="append", help="Dense carrier directory (repeatable)")
+    tune.add_argument("--target-gib", type=float, required=True,
+                      help="Total text-weight limit in GiB, including PLE weights and scales in explicit modes")
+    tune.add_argument("--hard-vram-cap-gib", type=float, required=True,
+                      help="GPU text-weight limit in GiB, excluding CPU-offloaded PLE")
+    tune.add_argument("--dense-carrier", type=Path, action="append",
+                      help="Repeat to compare uniform and per-layer dense mixes")
     tune.add_argument("--branches-dir", type=Path, help="Parent directory of named carriers")
     tune.add_argument("--carriers", help="Comma-separated directory names under --branches-dir")
     tune.add_argument("--include-bf16-dense", action="store_true", help="Also evaluate without a dense carrier")
     tune.add_argument("--include-bf16-embed-lm-head", action="store_true", help="Also try base embeddings and head")
+    tune.add_argument("--include-decoupled-lm-head", action="store_true",
+                      help="Also try quantized embeddings with the exact BF16 output head")
+    tune.add_argument("--ple-mode", choices=("auto", "fp8", "bf16", "nf4_gs64"), default="auto",
+                      help="Count PLE only toward --target-gib. The default auto excludes PLE from both limits")
     tune.add_argument("--min-bpw", type=float, help="Minimum expert precision")
     tune.add_argument("--packaging-mode", choices=("complete", "overlay"), default="complete", help="Default: complete")
     tune.add_argument("--ple-dir", type=Path, help="Optional FP8 PLE donor for complete packaging")
@@ -284,6 +300,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     tune.add_argument("-o", "--output", type=Path, help="New winner directory (required unless --dry-run)")
     tune.add_argument("--report", type=Path, help="Write a JSON search report")
     tune.add_argument("--verify-winner", action="store_true", help="Check winner hashes and scan metadata and headers")
+    tune.add_argument("--allow-cross-hessian", action="store_true",
+                      help="Allow mixing Hessian-calibrated sources with distinct hessian_fingerprint values")
     tune.add_argument("--dry-run", action="store_true", help="List candidates without loading models or writing files")
     tune.add_argument("--json", action="store_true", help="Print the JSON report")
     add_debug_flag(tune)
@@ -329,6 +347,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
             "Examples:\n"
             "  utq mix --recipe ./utq_recipe.json -o ./model-utq-custom\n"
             "  utq mix --recipe ./utq_recipe.json --to-hf owner/Model-UTQ-3.6bpw-20G\n"
+            "  utq mix --index index.json --target-gib 16 --sensitivity-file weights.json "
+            "--sensitivity-blend 0.5 --traffic-power 0 -o ./out\n"
             "  utq mix --index ./utq_index.json --target-gib 20 --domain 0.7:code,0.3:tools -o ./custom\n"
             "  utq mix --index owner/Model-UTQ-Sources --target-gib 20 --to-hf owner/Model-UTQ-20G"
         ),
@@ -377,6 +397,11 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         help="Optional pinned utq_expert_hashes.bin sidecar proving per-expert byte identity in mixed local shards",
     )
     s_mix.add_argument("--allow-cross-author", action="store_true", help="Explicitly allow combining source checkpoints across multiple authors")
+    s_mix.add_argument(
+        "--allow-cross-hessian",
+        action="store_true",
+        help="Allow mixing Hessian-calibrated sources with distinct hessian_fingerprint values",
+    )
     s_mix.add_argument("-o", "--output", dest="output", default=None, help="Output local checkpoint directory (mutually exclusive with --to-hf)")
     s_mix.add_argument("--to-hf", default=None, help="Publish directly to HF Hub repo (owner/repo, private by default; mutually exclusive with -o/--output)")
     s_mix.add_argument("--base-dir", default=None, help="Optional unquantized base checkpoint dir to compute overlay base_manifest_sha256")

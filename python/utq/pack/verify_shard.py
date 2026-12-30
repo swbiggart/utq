@@ -14,6 +14,7 @@ from .constants import (
     UTQ_ALIGN,
     UTQ_BIT_ORDER,
     UTQ_KNOWN_FEATURES,
+    UTQ_FEATURE_RATE_HIGH,
     UTQ_MAX_READER_VERSION,
     UTQ_MUL_CONST,
     UTQ_SCALE_FACTOR,
@@ -235,8 +236,8 @@ def verify_utq_safetensors_header(
                     errors.append(
                         f"{tname}: n_cb={n_cb} exceeds max representable col tiles ({0x7FFFFFFF // 8})"
                     )
-                if nw % 4 != 0 or not (8 <= nw <= 48):
-                    errors.append(f"{tname}: invalid trellis nwords={nw} (bpw_x2 must be 2..12)")
+                if nw % 4 != 0 or not (8 <= nw <= 64):
+                    errors.append(f"{tname}: invalid trellis nwords={nw} (bpw_x2 must be 2..16)")
                 if (n_cb * 8) % 128 != 0:
                     errors.append(f"{tname}: K={n_cb * 8} not multiple of 128")
                 trellis_info[tname.removesuffix(".trellis")] = (shape, nw // 4)
@@ -310,8 +311,8 @@ def verify_utq_safetensors_header(
     if "bpw_x2" in meta:
         try:
             meta_rate = parse_strict_int(meta["bpw_x2"])
-            if meta_rate < 2 or meta_rate > 12:
-                errors.append(f"bpw_x2={meta_rate} out of range (expected 2..12)")
+            if meta_rate < 2 or meta_rate > 16:
+                errors.append(f"bpw_x2={meta_rate} out of range (expected 2..16)")
         except Exception as exc:
             errors.append(f"invalid bpw_x2: {exc}")
 
@@ -325,8 +326,8 @@ def verify_utq_safetensors_header(
                 rate_map_meta = {}
                 for k, v in parsed_rm.items():
                     rv = parse_strict_int(v)
-                    if rv < 2 or rv > 12:
-                        errors.append(f"bpw_x2_map_json[{k!r}]={rv} out of range (expected 2..12)")
+                    if rv < 2 or rv > 16:
+                        errors.append(f"bpw_x2_map_json[{k!r}]={rv} out of range (expected 2..16)")
                     if meta_rate is not None and rv != meta_rate:
                         errors.append(
                             f"bpw_x2={meta_rate} conflicts with bpw_x2_map_json[{k!r}]={rv} "
@@ -466,6 +467,11 @@ def verify_utq_safetensors_header(
         if has_any_flat:
             errors.append(f"{name}: header-only verification does not permit .trellis_flat without shard payload")
 
+    has_rate_high = any(r >= 13 for _, r in trellis_info.values()) or any(
+        r >= 13 for info in flat_info.values() for r in info["bpw_x2_set"]
+    )
+    if has_rate_high != (UTQ_FEATURE_RATE_HIGH in req_features):
+        errors.append(f"{name}: rate_high in required_features_json must match use of bpw_x2 >= 13")
     if errors:
         raise ValueError(f"UTQ shard verification failed for {path or name}:\n  - " + "\n  - ".join(errors))
 
@@ -480,6 +486,7 @@ def verify_utq_safetensors_header(
         "n_trellis": len(trellis_info) + len(flat_info),
         "n_trellis_flat": len(flat_info),
         "flat_info": flat_info,
+        "has_rate_high": has_rate_high,
         "metadata": meta,
     }
 

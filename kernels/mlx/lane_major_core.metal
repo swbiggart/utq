@@ -6,7 +6,7 @@
 //   - Exact 1.000x byte count: 8 tiles * (4*R) u32 = R coalesced 128B planes [R][32].
 //   - Zero wire/disk break: transcoded on GPU at load time from canonical utq.v1.
 //   - R in 2..8:  LSB-packed lane slices `own[0..7]` across planes 0..R-1 (streaming 3-reg window).
-//   - R in 9..12: Suffix-plane layout: planes 0..7 = top 32b of own[0..7], 8..R-1 = low (4R-32)b.
+//   - R in 9..16: Suffix-plane layout: planes 0..7 = top 32b of own[0..7], 8..R-1 = low (4R-32)b.
 template <uint BITS> struct UtqMask32 { static constant constexpr uint value = (1u << BITS) - 1u; };
 template <> struct UtqMask32<32u> { static constant constexpr uint value = 0xFFFFFFFFu; };
 
@@ -91,7 +91,7 @@ template <uint P> struct UtqLmHiLow<P, true>  { static inline uint run(uint own)
 
 // Zero-hi32 / zero-mid32 1-cycle state extractor directly from (lo32, raw, pre):
 //   R in 3..8:  raw = own (B=4R bits starting at bit P); every state j=0..7 is 1 hardware op!
-//   R in 9..12: raw = hi  (32 bits starting at bit PS=P+S), pre = low S bits at bit P.
+//   R in 9..16: raw = hi  (32 bits starting at bit PS=P+S), pre = low S bits at bit P.
 template <
     uint RATE_X2, uint J,
     uint K_ODD = ((RATE_X2 + 1u) >> 1),
@@ -129,7 +129,7 @@ struct UtqLmState<R, J, KO, POS, P, OFF, BR, 4u> {
 
 template <uint RATE_X2, uint T, bool HIGH = (RATE_X2 >= 9u)> struct UtqLmLoHi;
 template <uint RATE_X2, uint T> struct UtqLmLoHi<RATE_X2, T, false> {
-    static inline void run(thread const uint* W, uint, thread uint& lo32, thread uint& hi32) {
+    static inline void run(thread const uint* W, uint, thread uint& lo32, thread ulong& hi32) {
         constexpr uint B = 4u * RATE_X2;
         constexpr uint P = 16u - (RATE_X2 >> 1);
         const uint own  = UtqLmBitExtract<B, T>::run(W);
@@ -138,33 +138,34 @@ template <uint RATE_X2, uint T> struct UtqLmLoHi<RATE_X2, T, false> {
     }
 };
 template <uint RATE_X2, uint T> struct UtqLmLoHi<RATE_X2, T, true> {
-    static inline void run(thread const uint* W, uint, thread uint& lo32, thread uint& hi32) {
+    static inline void run(thread const uint* W, uint, thread uint& lo32, thread ulong& hi32) {
         constexpr uint S  = 4u * (RATE_X2 - 8u);
         constexpr uint P  = 16u - (RATE_X2 >> 1);
         constexpr uint PS = P + S;
         const uint hi   = W[T];
         const uint pre  = UtqLmBitExtract<S, T>::run(W + 8u);
         const uint prev = simd_shuffle_rotate_up(hi, 1) >> (32u - P);
-        lo32 = prev | (pre << P) | (hi << PS);
-        hi32 = hi >> (32u - PS);
+        lo32 = prev | (pre << P) | uint(ulong(hi) << PS);
+        hi32 = (ulong(pre) >> (32u - P)) | ((ulong(hi) << S) >> (32u - P));
     }
 };
 
 template <uint RATE_X2>
-inline void utq_lm_lohi_to_s8(uint lo32, uint hi32, thread uint (&s)[8]) {
+inline void utq_lm_lohi_to_s8(uint lo32, ulong hi32, thread uint (&s)[8]) {
     constexpr uint k_odd  = (RATE_X2 + 1u) >> 1;
-    constexpr uint mid_sh = 2u * RATE_X2;
-    const uint mid32  = (lo32 >> mid_sh) | (hi32 << (32u - mid_sh));
-    const uint hi_top = hi32 >> mid_sh;
-    s[0] = utq_ext16<0u>(lo32, hi32);           s[1] = utq_ext16<k_odd>(lo32, hi32);
-    s[2] = utq_ext16<RATE_X2>(lo32, hi32);      s[3] = utq_ext16<RATE_X2 + k_odd>(lo32, hi32);
-    s[4] = utq_ext16<0u>(mid32, hi_top);        s[5] = utq_ext16<k_odd>(mid32, hi_top);
-    s[6] = utq_ext16<RATE_X2>(mid32, hi_top);   s[7] = utq_ext16<RATE_X2 + k_odd>(mid32, hi_top);
+    s[0] = utq_ext16<0u>(lo32, hi32);
+    s[1] = utq_ext16<k_odd>(lo32, hi32);
+    s[2] = utq_ext16<RATE_X2>(lo32, hi32);
+    s[3] = utq_ext16<RATE_X2 + k_odd>(lo32, hi32);
+    s[4] = utq_ext16<2u * RATE_X2>(lo32, hi32);
+    s[5] = utq_ext16<2u * RATE_X2 + k_odd>(lo32, hi32);
+    s[6] = utq_ext16<3u * RATE_X2>(lo32, hi32);
+    s[7] = utq_ext16<3u * RATE_X2 + k_odd>(lo32, hi32);
 }
 
 template <uint RATE_X2, uint T>
 inline void utq_lm_tile_states(thread const uint* W, uint lane, thread uint (&s)[8]) {
-    uint lo32, hi32;
+    uint lo32; ulong hi32;
     UtqLmLoHi<RATE_X2, T>::run(W, lane, lo32, hi32);
     utq_lm_lohi_to_s8<RATE_X2>(lo32, hi32, s);
 }
@@ -180,7 +181,7 @@ inline uint utq_lm_read_slice_dev(PtrT gp, uint wi, uint sh, uint row) {
 template <uint RATE_X2, bool HIGH = (RATE_X2 >= 9u)> struct UtqLmTileLoHiDev;
 template <uint RATE_X2> struct UtqLmTileLoHiDev<RATE_X2, false> {
     template <typename PtrT>
-    static inline void run(PtrT gp, uint t, uint lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(PtrT gp, uint t, uint lane, thread uint& lo32, thread ulong& hi32) {
         constexpr uint B = 4u * RATE_X2, P = 16u - (RATE_X2 >> 1);
         const uint bp = t * B, own = utq_lm_read_slice_dev<B>(gp, bp >> 5, bp & 31u, lane);
         lo32 = UtqLmPrevLow<RATE_X2>::run(own) | (own << P);
@@ -189,19 +190,19 @@ template <uint RATE_X2> struct UtqLmTileLoHiDev<RATE_X2, false> {
 };
 template <uint RATE_X2> struct UtqLmTileLoHiDev<RATE_X2, true> {
     template <typename PtrT>
-    static inline void run(PtrT gp, uint t, uint lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(PtrT gp, uint t, uint lane, thread uint& lo32, thread ulong& hi32) {
         constexpr uint S = 4u * (RATE_X2 - 8u), P = 16u - (RATE_X2 >> 1), PS = P + S;
         const uint hi = gp[t * 32u + lane], prev = simd_shuffle_rotate_up(hi, 1) >> (32u - P);
         const uint bp = t * S, pre = utq_lm_read_slice_dev<S>(gp, 8u + (bp >> 5), bp & 31u, lane);
-        lo32 = prev | (pre << P) | (hi << PS);
-        hi32 = hi >> (32u - PS);
+        lo32 = prev | (pre << P) | uint(ulong(hi) << PS);
+        hi32 = (ulong(pre) >> (32u - P)) | ((ulong(hi) << S) >> (32u - P));
     }
 };
 
 template <uint RATE_X2, bool HIGH = (RATE_X2 >= 9u)> struct UtqLmRowLoHi;
 template <uint RATE_X2> struct UtqLmRowLoHi<RATE_X2, false> {
     template <typename PtrT>
-    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread ulong& hi32) {
         constexpr uint B = 4u * RATE_X2, P = 16u - (RATE_X2 >> 1);
         const uint bp = t * B, wi = bp >> 5, sh = bp & 31u;
         const uint own = utq_lm_read_slice_dev<B>(gp, wi, sh, r_lane);
@@ -212,7 +213,7 @@ template <uint RATE_X2> struct UtqLmRowLoHi<RATE_X2, false> {
 };
 template <> struct UtqLmRowLoHi<2u, false> {
     template <typename PtrT>
-    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread ulong& hi32) {
         const uint bp = t * 8u, wi = bp >> 5, sh = bp & 31u;
         const uint own = utq_lm_read_slice_dev<8u>(gp, wi, sh, r_lane);
         const uint p1  = utq_lm_read_slice_dev<8u>(gp, wi, sh, (r_lane + 31u) & 31u);
@@ -223,7 +224,7 @@ template <> struct UtqLmRowLoHi<2u, false> {
 };
 template <> struct UtqLmRowLoHi<3u, false> {
     template <typename PtrT>
-    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread ulong& hi32) {
         const uint bp = t * 12u, wi = bp >> 5, sh = bp & 31u;
         const uint own = utq_lm_read_slice_dev<12u>(gp, wi, sh, r_lane);
         const uint p1  = utq_lm_read_slice_dev<12u>(gp, wi, sh, (r_lane + 31u) & 31u);
@@ -234,13 +235,13 @@ template <> struct UtqLmRowLoHi<3u, false> {
 };
 template <uint RATE_X2> struct UtqLmRowLoHi<RATE_X2, true> {
     template <typename PtrT>
-    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(PtrT gp, uint t, uint r_lane, thread uint& lo32, thread ulong& hi32) {
         constexpr uint S = 4u * (RATE_X2 - 8u), P = 16u - (RATE_X2 >> 1), PS = P + S;
         const uint hi   = gp[t * 32u + r_lane];
         const uint prev = gp[t * 32u + ((r_lane + 31u) & 31u)] >> (32u - P);
         const uint bp   = t * S, pre = utq_lm_read_slice_dev<S>(gp, 8u + (bp >> 5), bp & 31u, r_lane);
-        lo32 = prev | (pre << P) | (hi << PS);
-        hi32 = hi >> (32u - PS);
+        lo32 = prev | (pre << P) | uint(ulong(hi) << PS);
+        hi32 = (ulong(pre) >> (32u - P)) | ((ulong(hi) << S) >> (32u - P));
     }
 };
 
@@ -258,7 +259,7 @@ template <uint RATE_X2> struct UtqLmPackGroup<RATE_X2, false> {
 };
 template <uint RATE_X2> struct UtqLmPackGroup<RATE_X2, true> {
     static inline void run(const thread ulong (&own)[8], thread uint (&out_w)[RATE_X2]) {
-        constexpr uint S = 4u * (RATE_X2 - 8u), SMASK = (1u << S) - 1u;
+        constexpr uint S = 4u * (RATE_X2 - 8u), SMASK = ~0u >> (32u - S);
         for (uint p = 8u; p < RATE_X2; ++p) out_w[p] = 0u;
         for (uint t = 0u; t < 8u; ++t) {
             out_w[t] = uint(own[t] >> S);
@@ -359,7 +360,7 @@ struct UtqLmStreamGrp<CB_ID, RATE_X2, true> {
         constexpr bool PADV = (T < 7u) && (PW0_NEXT > PW0), PLD = PADV && (8u + PW0_NEXT + 1u < RATE_X2);
         const uint hi   = hi_cur;
         const uint pre  = UtqLmWinExtract<S, PSH>::run(pa, pb);
-        const uint lo32 = (simd_shuffle_rotate_up(hi, 1) >> (32u - P)) | (pre << P) | (hi << PS);
+        const uint lo32 = (simd_shuffle_rotate_up(hi, 1) >> (32u - P)) | (pre << P) | uint(ulong(hi) << PS);
         hi_cur = hi_nxt;
         if (T + 2u < 8u) hi_nxt = gp[(T + 2u) * 32u + lane];
         UtqLmPreStep<PADV, PLD, 8u + PW0_NEXT + 1u>::run(gp, lane, pa, pb);

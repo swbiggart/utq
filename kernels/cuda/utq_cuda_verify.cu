@@ -247,9 +247,7 @@ static void run_parity_case(
     double rr_dq  = sqrt(er_dq / en);
     const uint64_t dec_bf16_hash = fnv1a_bf16_digest(ydec, N);
     const uint64_t sk_bf16_hash  = fnv1a_bf16_digest(ysk1.data(), N);
-    bool golden_ok = (expected_golden == 0ull)
-        ? (dec_bf16_hash == sk_bf16_hash)
-        : (dec_bf16_hash == expected_golden && sk_bf16_hash == expected_golden);
+    bool golden_ok = dec_bf16_hash == expected_golden && sk_bf16_hash == expected_golden;
     bool ok = (rdec < 5e-3 && rsk < 5e-3 && rpre_bf16 < 5e-3 && rpre_bf16_dec < 5e-4 &&
                rpre_i8 < 1.2e-2 && rr_b1 < 3e-3 && rr_sk4 < 3e-3 && rr_b8 < 3e-3 && rr_b16 < 3e-3 &&
                rr_dq < 5e-3 && det_ok && golden_ok);
@@ -2001,6 +1999,21 @@ int main(int argc, char** argv) {
     run_parity_case<0, 3>("cb0_wrl128  1.5b", 0x117a4c844490320aull, h_X.data(), h_sr.data(), h_su.data(), h_li8[0], d_lf16[0], d_lbf16[0], d_li8[0], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng);
     run_parity_case<0, 2>("cb0_wrl128  1.0b", 0x2bc750e308c66693ull, h_X.data(), h_sr.data(), h_su.data(), h_li8[0], d_lf16[0], d_lbf16[0], d_li8[0], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng);
 
+    // Compare both decode paths against the reference for the extended precisions.
+#define CHECK_HIGH(C, R, GOLDEN) \
+    run_parity_case<C, R>("cb" #C " bpw_x2=" #R, GOLDEN, h_X.data(), h_sr.data(), h_su.data(), h_li8[C], \
+        d_lf16[C], d_lbf16[C], d_li8[C], d_Xrot, d_Qi8, d_Sblk, d_sr, d_eids_zero, d_tile, d_Ydec_all, \
+        d_Part, d_Ysk1, d_Ysk2, d_Ypre_i8, d_Ypre_bf16, rng)
+    CHECK_HIGH(1, 13, 0xc088d21e360f5efdull);
+    CHECK_HIGH(1, 14, 0xababaa054046cd42ull);
+    CHECK_HIGH(1, 15, 0xaf76b2b23ba305beull);
+    CHECK_HIGH(1, 16, 0xd9577537e01df005ull);
+    CHECK_HIGH(2, 13, 0x81242d39a4be1388ull);
+    CHECK_HIGH(2, 14, 0x4cee078cc577a22bull);
+    CHECK_HIGH(2, 15, 0x2a5b65d77944f31eull);
+    CHECK_HIGH(2, 16, 0x051f5880bc6e5728ull);
+#undef CHECK_HIGH
+
     CK(cudaFree(d_X)); CK(cudaFree(d_sr)); CK(cudaFree(d_su)); CK(cudaFree(d_eids_zero));
     CK(cudaFree(d_Xrot)); CK(cudaFree(d_Qi8)); CK(cudaFree(d_Sblk));
     CK(cudaFree(d_Ydec_all)); CK(cudaFree(d_Part)); CK(cudaFree(d_Ysk1)); CK(cudaFree(d_Ysk2));
@@ -2015,6 +2028,10 @@ int main(int argc, char** argv) {
     run_large_k_splitk_and_partial_m<2, 9>("cb2_wrl1024 4.5b", h_li8[2], d_li8[2], d_lbf16[2], rng);
     run_large_k_splitk_and_partial_m<2,10>("gauss1024_i8 5 bpw", h_li8[2], d_li8[2], d_lbf16[2], rng);
     run_large_k_splitk_and_partial_m<2,12>("cb2_wrl1024 6.0b", h_li8[2], d_li8[2], d_lbf16[2], rng);
+    run_large_k_splitk_and_partial_m<2,13>("cb2 6.5b", h_li8[2], d_li8[2], d_lbf16[2], rng);
+    run_large_k_splitk_and_partial_m<2,14>("cb2 7.0b", h_li8[2], d_li8[2], d_lbf16[2], rng);
+    run_large_k_splitk_and_partial_m<2,15>("cb2 7.5b", h_li8[2], d_li8[2], d_lbf16[2], rng);
+    run_large_k_splitk_and_partial_m<2,16>("cb2 8.0b", h_li8[2], d_li8[2], d_lbf16[2], rng);
 
     // Part 1c: Native CUDA-Graph Capture-Safe Embedding Lookup (all 3 codebooks, i32/i64, padded, OOB->qNaN, Graph)
     printf("\n--- Part 1c: Native UTQ Embedding Lookup Parity, OOB qNaN Guard & CUDA Graph Replay ---\n");
@@ -2024,6 +2041,10 @@ int main(int argc, char** argv) {
     run_embed_lookup_verify<1, 8>("cb1_wrl512  4.0b", h_li8[1], d_li8[1], rng);
     run_embed_lookup_verify<2, 9>("cb2_wrl1024 4.5b", h_li8[2], d_li8[2], rng);
     run_embed_lookup_verify<2,12>("cb2_wrl1024 6.0b", h_li8[2], d_li8[2], rng);
+    run_embed_lookup_verify<2,13>("cb2 6.5b", h_li8[2], d_li8[2], rng);
+    run_embed_lookup_verify<2,14>("cb2 7.0b", h_li8[2], d_li8[2], rng);
+    run_embed_lookup_verify<2,15>("cb2 7.5b", h_li8[2], d_li8[2], rng);
+    run_embed_lookup_verify<2,16>("cb2 8.0b", h_li8[2], d_li8[2], rng);
 
     // Part 2: Model-Accurate SwiGLU / SiTU-GLU Parity (act_mode = 0, 1, 2, 3)
     printf("\n--- Part 2: Model-Accurate SwiGLU / SiTU-GLU Parity (act_mode 0, 1, 2, 3) ---\n");

@@ -12,7 +12,14 @@ The conformance kit runs on CPU with no GPU or ML framework dependencies:
 python3 conformance/run.py
 ```
 
-- **21 positive vectors (L1 + L2):** cover all 16 valid `(codebook_id, bpw_x2)` pairs (1.0–6.0 bpw in 0.5-bit steps across `gauss128_i8`, `gauss512_i8`, and `gauss1024_i8`, including additive 1.0 bpw `bpw_x2=2`, `cb=0` with feature `rate_1p0`), `dense`, `moe`, and `embedding` kinds, `orig_shape` trimming, and `signs_alias` resolution. Verifies bit-exact `q` (`int8`) and +0.0-canonicalized little-endian `float32` `W_rot` SHA-256 digests (L1) plus numerical matvec and embedding lookup agreement against the FP64 reference oracle (L2).
+- **21 positive vectors (L1 + L2)** cover the 16 original `(codebook_id, bpw_x2)` pairs (1.0–6.0 bpw in
+  0.5-bit steps across `gauss128_i8`, `gauss512_i8`, and `gauss1024_i8`, including additive 1.0 bpw
+  `bpw_x2=2`, `cb=0` with feature `rate_1p0`), `dense`, `moe`, and `embedding` kinds, `orig_shape` trimming,
+  and `signs_alias` resolution. L1 verifies bit-exact SHA-256 digests of `q` (`int8`) and +0.0-canonicalized
+  little-endian `float32` `W_rot`. L2 checks matvec and embedding lookup against the FP64 reference oracle.
+- **Eight additional high-precision pairs** use generated vectors in a temporary directory. The
+  `test_utq_rate_high` suite checks both codebooks at 6.5–8.0 bpw against the scalar reference and
+  verifies feature declarations and expert payloads. The original fixtures remain byte-identical.
 - **18 negative vectors (L3):** verify fail-closed rejection of invalid `(codebook_id, bpw_x2)` pairs (including invalid 1.0 bpw `cb1`/`cb2`), unsupported `min_reader_version > 1`, unknown `required_features`, truncated payloads, broken `signs_alias`, out-of-bounds `orig_shape`, metadata conflicts, and path traversal.
 - **Cross-implementation parity:** identical results on x86_64 Linux and arm64 macOS against both the C++17 exact-FP64 header oracle (`include/utq_v1.h`, compiled with `-O2 -std=c++17 -Wall -Wextra -Werror`, verified within strict FP64 L2 tolerance ≤ 1e-11 across all 16 dense vectors) and the Python 3.9+ stdlib reference decoder (`reference/utq_decode_ref.py`), with pinned LUT SHA-256 parity enforced by `utq codebooks` and `bash scripts/lint.sh --ci`.
 
@@ -77,7 +84,10 @@ in `SHA256SUMS.txt` on the GitHub release.
 
 | Build | CUDA tag | Metal tag |
 |---|---|---|
-| Current source tree, compatible with 0.3.0 source builds by backend | `185d710a87e2` | `metal_5f0a3ee9b97a` |
+| Current source tree, compatible with 0.3.0 builds by backend | `512dc5aeecf7` | `metal_8af6e58e81e5` |
+| Prior compatible source tree | `d412b4dafd5c` | `metal_ac3c37db3f10` |
+| 0.3.0 Linux wheels | `c05597651ee3`, `757f9a13464d` | — |
+| 0.3.0 integrated source tree | `185d710a87e2` | `metal_5f0a3ee9b97a` |
 | 0.3.0 source tree | `7ee658cfb9d0` | `metal_e7fff7fd1eb8` |
 | Earlier 0.3.0 sources in the same backend groups | `06690f57d415`, `3b6aa7e69e72`, `ed55de902003` | `metal_9c4152df5267`, `metal_70f617b78418`, `metal_8aac8fe2d36d` |
 | Earlier validation checkpoints | `0a854a541a89` | `metal_22ff14744ddd` |
@@ -132,12 +142,28 @@ Canonical 0.2.0 wheel SHA-256 digests are in the GitHub Release `SHA256SUMS.txt`
 
 - **NVIDIA CUDA compile & runtime verification (sm_80, sm_86, sm_89, sm_90, sm_100, sm_120a, `-Wall -Wextra -Werror`):**
   - Full 6-SM runtime (`utq_cuda_verify.cu` + `utq_cuda_runtime.cu`, `dequant_canonical=16`), trellis encoder (`utq_trellis_enc.cu`), and `test_per_expert_cuda` passed 0 warnings, 0 bytes stack frame, and 0 bytes register spill stores/loads across sm_80, sm_86, sm_89, sm_90, sm_100, and sm_120a.
-  - `utq_cuda_verify --skip-bench` (sm_120a, RTX PRO 6000 Blackwell Max-Q, 188 SMs): all 16 `(cb, bpw)` pairs PASS, including `gauss128_i8` 1.0 bpw golden `0x2bc750e308c66693`. Live `utq_cuda_load_moe_shard` + `utq_cuda_moe_forward_f32` smoke on a synthetic `rate_1p0` shard PASS (0-ULP repeat exact). Large-K forced Split-K `{1,2,3,5,7} × M={1..33}` (`B2==B1` 0-ULP) and native UTQ embedding lookup (`i32_eq=1`, `cg_eq=1`, `oob_qnan_bad=0`) PASS across 1.0–6.0 bpw.
-  - `test_per_expert_cuda --self-test`: ALL PASS, including 3-rate and 4-rate (1.0/1.5/2.0/2.5 bpw) single-launch Graph node checks (`dec=3`, `pre=8`), FP8 0-ULP parity, CUDA Graph replay (`CG_eq_Eager` 256/256), and negative fail-closed rejection of invalid 1.0 bpw `cb1` (`rc=-5`). The multirate FP8 relative-error tolerance in `utq_cuda_verify.cu` is set to 0.10 (up from 0.06) to accommodate mixed 1.0–2.5 bpw E4M3 quantization noise on small-norm outputs, while FP8 0-ULP repeat parity and all 16 golden digests remain bit-exact.
-  - `test_utq_cuda_enc.py`: 10/10 OK (including `bpw_x2=2` ring unpack & deterministic helpers, all 15 earlier pairs + large-grid dynamic queue).
-  - `test_utq_cuda_dequant.py`: 2/2 OK (canonical `utq_cuda_dequant_trellis_to_bf16` verified live across all 16 pairs and unaligned `(37, 131)` `orig_shape`).
+  - `utq_cuda_verify --skip-bench` (sm_120a, RTX PRO 6000 Blackwell Max-Q, 188 SMs): all 24 `(cb, bpw)` pairs
+    and all 24 pinned Metal==CUDA golden digests across 1.0–8.0 bpw PASS under `compute-sanitizer --tool memcheck`
+    (`0 errors`), including `gauss128_i8` 1.0 bpw golden `0x2bc750e308c66693`. Live `utq_cuda_load_moe_shard` +
+    `utq_cuda_moe_forward_f32` smoke on a synthetic `rate_1p0` shard PASS (0-ULP repeat exact). Large-K forced
+    Split-K `{1,2,3,5,7} × M={1..33}` (`B2==B1` 0-ULP) and native UTQ embedding lookup (`i32_eq=1`, `cg_eq=1`,
+    `oob_qnan_bad=0`) PASS across 1.0–8.0 bpw.
+  - `test_per_expert_cuda --self-test`: ALL PASS, including 3-rate and 4-rate (1.0/1.5/2.0/2.5 bpw) single-launch
+    Graph node checks (`dec=3`, `pre=8`), FP8 0-ULP parity, CUDA Graph replay (`CG_eq_Eager` 256/256), and negative
+    fail-closed rejection of invalid 1.0 bpw `cb1` (`rc=-5`). The multirate FP8 relative-error tolerance in
+    `utq_cuda_verify.cu` is set to 0.10 (up from 0.06) to accommodate mixed 1.0–2.5 bpw E4M3 quantization noise on
+    small-norm outputs, while FP8 0-ULP repeat parity and all 24 golden digests remain bit-exact.
+  - `test_utq_cuda_enc.py`: 10/10 OK (including `bpw_x2=2` ring unpack & deterministic helpers, all 24 valid
+    `(cb, bpw)` pairs + large-grid dynamic queue).
+  - `test_utq_cuda_dequant.py`: 3/3 OK (canonical `utq_cuda_dequant_trellis_to_bf16` verified live across all 24
+    pairs and unaligned `(37, 131)` `orig_shape`).
+  - `test_utq_vllm_cuda.py`: 7/7 OK (live roofline decode/prefill/embed/MoE parity and CUDA Graph replay across
+    all 24 `(cb, bpw)` pairs).
 - **Apple Silicon Metal 4 verification (M5 Ultra, `utq_kernels.metal -std=metal4.0 -mmacosx-version-min=26.0 -O3 -Wall -Wextra -Werror`, `utq_metal_verify --metallib utq_metal4.metallib`):**
-  - `=== ALL METAL 4 UTQ v1 CHECKS PASSED ===`: all 16 `(cb, bpw)` pairs PASS including `gauss128_i8` 1.0 bpw golden `0x2bc750e308c66693` (bit-exact with CUDA sm_120a), `lm0ulp=1/1/1`, `det=1`, plus live `utq_metal_load_moe_shard` + `utq_metal_moe_forward_f32` on a synthetic `rate_1p0` shard (0-ULP repeat exact, 39.0 us).
+  - All 24 `(cb, bpw)` pairs pass the pinned BF16 checks for direct and split-K decode with
+    `lm0ulp=1/1/1` and `det=1`. The `gauss128_i8` 1.0 bpw golden `0x2bc750e308c66693` matches CUDA sm_120a.
+    The synthetic `rate_1p0` shard check with `utq_metal_load_moe_shard` and `utq_metal_moe_forward_f32`
+    shows 0-ULP repeat parity (39.0 us).
   - Metal 4 NAX `t64-vs-t32` parity (`cb0` 2.5 bpw, `cb2` 4.0 bpw, `M=373, N=288`): `max_abs=0.00e+00`, `bit_diff=0`, `non_fin=0`.
   - SwiGLU / Clamped SwiGLU / GPT-OSS / SiTU-GLU (`bf16_diff>1ulp=0`) and mixed-projection MoE (2.5 bpw `cb0` + 3.0 bpw `cb0` + 4.0 bpw `cb2`: `dec=3.07e-03`, `pre_I8=1.15e-02`) PASS.
 - **Qwen4-35B-A3B 8/12/16 GB 3-way gate (`fast_core` / blind `X_ood` / WikiText-2, `deployed_nf4_ple`):**

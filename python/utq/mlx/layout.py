@@ -158,8 +158,8 @@ def transcode_to_lane_major(trellis: Any, *, rate_x2: int | None = None) -> Any:
     r = nwords // 4
     if rate_x2 is not None and int(rate_x2) != r:
         raise ValueError(f"bpw_x2={rate_x2} disagrees with trellis last dim {nwords}")
-    if not (2 <= r <= 12):
-        raise ValueError(f"Unsupported bpw_x2={r} (expected 2..12)")
+    if not (2 <= r <= 16):
+        raise ValueError(f"Unsupported bpw_x2={r} (expected 2..16)")
     pad_k = n_cb * 8
     if n_cb <= 0 or pad_k % 128 != 0:
         raise ValueError(

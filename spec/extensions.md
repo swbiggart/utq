@@ -40,7 +40,7 @@ For a mixed-`bpw` MoE projection `<pfx>` with padded logical shape `[E, N, K]` (
 | `<pfx>.trellis_flat` | `U32` | `[total_words]` | Contiguous concatenation of experts `0..E-1` in canonical expert index order with zero inter-expert padding. Expert `e` occupies `n_rt * n_cb * 4 * bpw_x2[e]` `U32` words (`128 B` aligned). Max `< 2^32` words (`16 GiB`) per projection. |
 | `<pfx>.scales` | `F32` | `[E, N]` | Identical `2^-7`-folded row scales to `utq.v1`. |
 | `<pfx>.signs` (or `signs_alias_json`) | `U32` | `[K // 32]` or `[E, K // 32]` | Identical 1-bit packed FWHT input signs to `utq.v1`. |
-| `<pfx>.expert_bpw_x2` | `U8` | `[E]` | Per-expert half-bit `bpw` (`2..12` = `1.0..6.0 bpw`; `2` emits `"rate_1p0"`). |
+| `<pfx>.expert_bpw_x2` | `U8` | `[E]` | Twice the bpw (2–16). Use `rate_1p0` for 2 and `rate_high` for 13–16. |
 | `<pfx>.expert_codebook_id` | `U8` | `[E]` | Per-expert codebook ID (`0..2`); every `(bpw_x2[e], codebook_id[e])` **MUST** satisfy `valid_bpw_codebook`. |
 
 ### 1.3 Alignment & Ordering Rules
@@ -86,3 +86,8 @@ All newly frozen UTQ JSON sidecars identify their schema via `"schema_version"` 
 - **`utq_router_profile.json` (`schema_version: "utq.router_profile.v1"`):** Optional domain routing trace holding `profile_name`, `tokens_traced`, and per-layer `num_experts`, `routing_weight_sq_share_f16_b64`, and `expert_hits_u32_b64`.
 - **`utq_index.json` (`schema_version: "utq.index.v1"`):** Versioned, permissionless UTQ Index (design target `<2 MB`) stored in any HF repo (recommended: `<Model>-UTQ-Index`) or locally. Pins every HF source checkpoint to an immutable 40-char Git `revision`, per-shard `size_bytes` and optional `sha256`, `index_sha256`, optional `stats_metric_source`, optional selectable `base_components` (`dense`, `per_layer_embed`, `drafter`), and optional `domain_profiles`. Remote `utq index verify --remote` checks revision, file presence, size, and available LFS SHA-256 separately (`revision_checked`, `size_checked`, `sha256_checked`).
 - **`utq_recipe.json` (`schema_version: "utq.recipe.v1"`):** Deterministic, shareable output (design target `<200 KB`) of `utq plan --index/--source ...` pinning every source `(repo_id, revision, shards[*].sha256)`, `metric_source`, `target_gib`, `weights_budget_gib`, `kv_reserve_gib`, `fixed_overhead_gib`, `weights_gib`, `estimated_resident_gib`, `headroom_gib`, parameter-weighted `avg_quant_bpw`, `selected_components`, `layers` (`whole_layer`, `per_projection`, or `per_expert` with `num_experts`), and canonical `recipe_sha256`.
+
+## High precision (`rate_high`)
+
+The additive 6.5–8.0 bpw tiers keep version 1 and the same circular ring, LUTs and signs.
+[The format specification](../SPEC.md) defines the per-shard and checkpoint feature checks and pair extraction.

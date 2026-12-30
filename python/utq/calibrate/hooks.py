@@ -9,6 +9,7 @@ from typing import Any, Callable
 from .._core.env import env_int
 from .discovery import (
     _MoeLayerSpec,
+    is_looped,
     _apply_moe_activation_torch,
     _iter_layer_linear_groups,
     _iter_layer_non_moe_linear_groups,
@@ -48,6 +49,7 @@ def _select_moe_accum_device(
     mspec: _MoeLayerSpec,
     free_vram_by_dev: dict[int, int],
     *,
+    gpus: list[int] | None = None,
     reserve_bytes: int = _MOE_RUNTIME_RESERVE_MIB << 20,
 ) -> Any:
     """Keep FP64 MoE Hessian accumulators on CUDA when VRAM headroom allows; otherwise fall back to CPU."""
@@ -63,20 +65,36 @@ def _select_moe_accum_device(
     if getattr(dev, "type", "") != "cuda" or not torch.cuda.is_available():
         return torch.device("cpu")
     gid = int(dev.index if dev.index is not None else torch.cuda.current_device())
-    if gid not in free_vram_by_dev:
-        torch.cuda.empty_cache()
-        free_b, _total_b = torch.cuda.mem_get_info(gid)
-        free_vram_by_dev[gid] = int(free_b)
     need_b = (
         int(mspec.num_experts)
         * (int(mspec.hidden_dim) * int(mspec.hidden_dim) + int(mspec.intermediate_dim) * int(mspec.intermediate_dim))
         * 8
         + int(mspec.num_experts) * 8
     )
-    if free_vram_by_dev[gid] >= need_b + reserve_bytes:
-        free_vram_by_dev[gid] -= need_b
-        return torch.device("cuda", gid)
+    candidates = list(gpus) if gpus else [gid]
+    if gid in candidates:
+        candidates.remove(gid)
+        candidates.insert(0, gid)
+    for candidate in candidates:
+        if candidate not in free_vram_by_dev:
+            # The ledger is shared across this wave. Never spend the runtime reserve.
+            torch.cuda.empty_cache()
+            free_vram_by_dev[candidate] = int(torch.cuda.mem_get_info(candidate)[0])
+        if free_vram_by_dev[candidate] >= need_b + reserve_bytes:
+            free_vram_by_dev[candidate] -= need_b
+            return torch.device("cuda", candidate)
     return torch.device("cpu")
+
+
+def _accumulate_gram(target: Any, activations: Any) -> None:
+    """Form borrowed Grams on the owning device. Keep the original CPU fallback arithmetic."""
+    import torch
+
+    if target.device.type == "cuda" and activations.device != target.device:
+        activations = activations.to(device=target.device)
+    x = activations.float()
+    gram = torch.matmul(x.T, x)
+    target.add_(gram.to(device=target.device).to(dtype=torch.float64))
 
 
 def finalize_moe_wave_hessians(
@@ -113,6 +131,7 @@ def register_wave_hessian_hooks(
     lm_head_mod: Any | None = None,
     lm_head_acc: LmHeadHessianAccumulator | None = None,
     capture_hybrid_dense: bool = False,
+    gpus: list[int] | None = None,
     moe_flush_docs: int = 1,
     moe_flush_max_bytes: int = 0,
     moe_flush_callbacks: list[Callable[[], None]] | None = None,
@@ -160,15 +179,8 @@ def register_wave_hessian_hooks(
             x = inp[0].detach().reshape(-1, int(inp[0].shape[-1]))
             if int(x.shape[0]) == 0:
                 return
-            xf = x.float()
             target_buf = moe_H_dn[li] if is_down else moe_H_gu[li]
-            gram = torch.matmul(xf.T, xf)
-            gram_f64 = (
-                gram.to(dtype=torch.float64)
-                if gram.device == target_buf.device
-                else gram.to(device=target_buf.device).to(dtype=torch.float64)
-            )
-            target_buf[e_idx].add_(gram_f64)
+            _accumulate_gram(target_buf[e_idx], x)
             if not is_down:
                 moe_hits[li][e_idx] += float(x.shape[0])
 
@@ -194,7 +206,6 @@ def register_wave_hessian_hooks(
 
             gu_obj = getattr(spec.experts_mod, "gate_up_proj")
             gu_w = getattr(gu_obj, "weight", gu_obj).detach()
-            acc_dev = moe_H_gu[li].device
             off = 0
             for e_i, cnt in enumerate(counts):
                 if cnt <= 0:
@@ -202,24 +213,14 @@ def register_wave_hessian_hooks(
                 idx_e = tok_sorted[off : off + cnt]
                 x_e = x_cat.index_select(0, idx_e).float()
                 off += cnt
-                g_gu = torch.matmul(x_e.T, x_e)
-                moe_H_gu[li][e_i].add_(
-                    g_gu.to(dtype=torch.float64)
-                    if g_gu.device == acc_dev
-                    else g_gu.to(device=acc_dev).to(dtype=torch.float64)
-                )
+                _accumulate_gram(moe_H_gu[li][e_i], x_e)
                 moe_hits[li][e_i] += float(cnt)
                 gu_e = gu_w[e_i].to(device=x_e.device, dtype=torch.float32)
                 gu_out = torch.matmul(x_e, gu_e.T)
                 g_e = gu_out[:, : spec.intermediate_dim]
                 u_e = gu_out[:, spec.intermediate_dim :]
                 act_e = _apply_moe_activation_torch(g_e, u_e, moe_act_mode, moe_swiglu_limit, moe_linear_beta)
-                g_dn = torch.matmul(act_e.T, act_e)
-                moe_H_dn[li][e_i].add_(
-                    g_dn.to(dtype=torch.float64)
-                    if g_dn.device == acc_dev
-                    else g_dn.to(device=acc_dev).to(dtype=torch.float64)
-                )
+                _accumulate_gram(moe_H_dn[li][e_i], act_e)
 
         def flush() -> None:
             nonlocal buffered_bytes
@@ -302,7 +303,7 @@ def register_wave_hessian_hooks(
         want_dense = bool(use_dense_on_layer[lid]) if use_dense_on_layer is not None else (not want_moe)
         if want_moe:
             mspec = moe_specs[lid]
-            acc_dev = _select_moe_accum_device(layers_mod[lid], mspec, free_vram_by_dev)
+            acc_dev = _select_moe_accum_device(layers_mod[lid], mspec, free_vram_by_dev, gpus=gpus)
             moe_H_gu[lid] = torch.zeros(
                 (mspec.num_experts, mspec.hidden_dim, mspec.hidden_dim), dtype=torch.float64, device=acc_dev
             )
@@ -417,6 +418,7 @@ def capture_wave_hessians(
     lm_head_mod: Any | None = None,
     lm_head_acc: LmHeadHessianAccumulator | None = None,
     capture_hybrid_dense: bool = False,
+    gpus: list[int] | None = None,
     progress: Any | None = None,
 ) -> tuple[
     dict[tuple[int, str], Any],
@@ -437,7 +439,7 @@ def capture_wave_hessians(
     flush_callbacks: list[Callable[[], None]] = []
     flush_docs, flush_bytes = 1, 0
     n_moe = sum(bool(use_moe_on_layer[lid]) for lid in wave)
-    if n_moe and len(cal_docs) > 1:
+    if n_moe and len(cal_docs) > 1 and not is_looped(getattr(model, "config", None)):
         budget = (env_int("UTQ_MOE_HESSIAN_FLUSH_MIB", 512, min_value=0) or 0) << 20
         docs = env_int("UTQ_MOE_HESSIAN_FLUSH_DOCS", 32, min_value=1) or 1
         if budget and docs > 1:
@@ -460,7 +462,7 @@ def capture_wave_hessians(
         exclude_proj=exclude_proj,
         lm_head_mod=lm_head_mod,
         lm_head_acc=lm_head_acc,
-        capture_hybrid_dense=capture_hybrid_dense,
+        capture_hybrid_dense=capture_hybrid_dense, gpus=gpus,
         moe_flush_docs=flush_docs,
         moe_flush_max_bytes=flush_bytes,
         moe_flush_callbacks=flush_callbacks,

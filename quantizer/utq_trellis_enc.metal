@@ -8,15 +8,15 @@
 // See utq/NOTICE.
 //
 // utq.v1 — Native Apple Silicon Metal 3.2+ L=16 Right-Shift WVA + Block-8 LDLQ Encoder
-//   - All 16 valid (cb_id, rate_x2) pairs:
+//   - All 24 valid (cb_id, rate_x2) pairs:
 //       * cb=0 (gauss128_i8,  HALF=64,  SHIFT=25): rate_x2 in {2, 3, 4, 5, 6, 7} (1.0..3.5 bpw)
-//       * cb=1 (gauss512_i8,  HALF=256, SHIFT=23): rate_x2 in {8, 9, 10, 11, 12} (4.0..6.0 bpw)
-//       * cb=2 (gauss1024_i8, HALF=512, SHIFT=22): rate_x2 in {8, 9, 10, 11, 12} (4.0..6.0 bpw)
-//   - Bit-exact fused 2-step Viterbi across ALL 16 modes:
+//       * cb=1 (gauss512_i8,  HALF=256, SHIFT=23): rate_x2 in {8..16} (4.0..8.0 bpw)
+//       * cb=2 (gauss1024_i8, HALF=512, SHIFT=22): rate_x2 in {8..16} (4.0..8.0 bpw)
+//   - Bit-exact fused 2-step Viterbi across all 24 modes:
 //       * Register-fused 2-step (`uchar` bp) for rate_x2 in {2, 3, 4, 5, 6, 7} (1.0..3.5 bpw)
 //         (rate_x2 == 2 packs two 2-bit drop_pairs per byte at index hi -> <= 2 MiB/slot)
 //       * Bank-conflict-free XOR-swizzled threadgroup-fused 2-step (`ushort` bp) for
-//         rate_x2 in {8, 9, 10, 11, 12} (4.0..6.0 bpw) — halves device cost traffic and
+//         rate_x2 in {8..16} (4.0..8.0 bpw) — halves device cost traffic and
 //         device barriers while preserving 100% bit-identical fma + strict `<` tie-breaking.
 //   - Compiles with 0 warnings under `-std=metal3.2 -mmacosx-version-min=15.0 -Wall -Wextra -Werror`.
 #include <metal_stdlib>
@@ -126,6 +126,18 @@ inline void lane_states_ring(threadgroup const uint* tw_ring, uint lane, thread 
     constexpr uint k_odd    = (RATE_X2 + 1u) >> 1;
     constexpr bool TWO_WORD = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u || RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
     const uint b0   = 16u + 4u * lane * RATE_X2 + k_even;
+    // A complete lane spans up to 72 bits. Each pair fits in two adjacent words.
+    if (RATE_X2 >= 13u) {
+        for (uint pair = 0u; pair < 4u; ++pair) {
+            const uint pos = b0 + pair * RATE_X2;
+            const uint wi = pos >> 5;
+            const ulong window = ulong(tw_ring[wi]) | (ulong(tw_ring[wi + 1u]) << 32);
+            const uint pair_bits = uint(window >> (pos & 31u));
+            s[2u * pair] = pair_bits & 0xffffu;
+            s[2u * pair + 1u] = (pair_bits >> k_odd) & 0xffffu;
+        }
+        return;
+    }
     const uint widx = b0 >> 5;
     const uint off  = b0 & 31u;
     const ulong bits = UtqRingBits64<TWO_WORD>::extract(tw_ring, widx, off);
@@ -356,11 +368,11 @@ inline void viterbi_pair_reg_dev(
 }
 
 // ============================================================================
-// Bank-Conflict-Free Threadgroup-Fused 2-Step Viterbi (RATE_X2 in {8..12})
-//   K0 = k_even in {4..6}, K1 = k_odd in {4..6}, K_PAIR = K0 + K1 in {8..12}
-//   Phase A: M0 = 65536 >> K0 in {4096, 2048, 1024} -> 100% coalesced cur4 reads,
+// Bank-Conflict-Free Threadgroup-Fused 2-Step Viterbi (RATE_X2 in {8..16})
+//   K0 = k_even in {4..8}, K1 = k_odd in {4..8}, K_PAIR = K0 + K1 in {8..16}
+//   Phase A: M0 = 65536 >> K0 in {4096, 2048, 1024, 512, 256} -> 100% coalesced cur4 reads,
 //            XOR-swizzled writes to threadgroup s_cmid[M0] + s_demid[M0].
-//   Phase B: M1 = 65536 >> K1 in {4096, 2048, 1024} -> 0-bank-conflict reads from
+//   Phase B: M1 = 65536 >> K1 in {4096, 2048, 1024, 512, 256} -> 0-bank-conflict reads from
 //            s_cmid/s_demid, coalesced ushort bp writes, 100% coalesced next writes!
 //   Halves device cost traffic & device barriers while staying 100% bit-identical!
 // ============================================================================
@@ -452,7 +464,7 @@ inline void viterbi_pair_tg_dev(
 // ============================================================================
 // Viterbi Sweep & Backtrack Dispatch
 //   - RATE_X2 in {2..7}: register-fused 2-step (`uchar` bp)
-//   - RATE_X2 in {8..12}: threadgroup-fused 2-step (`ushort` bp)
+//   - RATE_X2 in {8..16}: threadgroup-fused 2-step (`ushort` bp)
 // ============================================================================
 template <uint CB_ID, uint RATE_X2, bool WRITE_BP, bool REG_FUSED = (RATE_X2 <= 7u)>
 struct ViterbiSweepImpl;
@@ -965,7 +977,7 @@ kernel void utq_enc_viterbi_cb##CB_ID##_r##RATE_X2(                             
     threadgroup float s_target[UTQ_TILE_ELEMS];                                                   \
     threadgroup float s_swt[UTQ_TILE_ROWS];                                                       \
     threadgroup uchar s_branches[UTQ_TILE_ELEMS];                                                 \
-    threadgroup uint  s_tw_ring[66];                                                              \
+    threadgroup uint  s_tw_ring[4 * RATE_X2 + 3];                                                              \
     threadgroup float s_red_val[32];                                                              \
     threadgroup uint  s_red_idx[32];                                                              \
     threadgroup uint  s_ctrl[2];                                                                  \
@@ -999,7 +1011,7 @@ kernel void utq_enc_viterbi_cb##CB_ID##_r##RATE_X2(                             
     threadgroup float s_target[UTQ_TILE_ELEMS];                                                   \
     threadgroup float s_swt[UTQ_TILE_ROWS];                                                       \
     threadgroup uchar s_branches[UTQ_TILE_ELEMS];                                                 \
-    threadgroup uint  s_tw_ring[66];                                                              \
+    threadgroup uint  s_tw_ring[4 * RATE_X2 + 3];                                                              \
     threadgroup float s_red_val[32];                                                              \
     threadgroup uint  s_red_idx[32];                                                              \
     threadgroup uint  s_ctrl[2];                                                                  \
@@ -1020,16 +1032,24 @@ UTQ_ENC_VITERBI_KERNEL_REG(0, 5, 64)
 UTQ_ENC_VITERBI_KERNEL_REG(0, 6, 64)
 UTQ_ENC_VITERBI_KERNEL_REG(0, 7, 64)
 
-// cb=1 (gauss512_i8): 4.0..6.0 bpw (5 modes — XOR-swizzled threadgroup-fused 2-step)
+// cb=1 (gauss512_i8): 4.0..8.0 bpw (9 modes — XOR-swizzled threadgroup-fused 2-step)
 UTQ_ENC_VITERBI_KERNEL_TG(1, 8,  256, 4096)
 UTQ_ENC_VITERBI_KERNEL_TG(1, 9,  256, 4096)
 UTQ_ENC_VITERBI_KERNEL_TG(1, 10, 256, 2048)
 UTQ_ENC_VITERBI_KERNEL_TG(1, 11, 256, 2048)
 UTQ_ENC_VITERBI_KERNEL_TG(1, 12, 256, 1024)
+UTQ_ENC_VITERBI_KERNEL_TG(1, 13, 256, 1024)
+UTQ_ENC_VITERBI_KERNEL_TG(1, 14, 256, 512)
+UTQ_ENC_VITERBI_KERNEL_TG(1, 15, 256, 512)
+UTQ_ENC_VITERBI_KERNEL_TG(1, 16, 256, 256)
 
-// cb=2 (gauss1024_i8): 4.0..6.0 bpw (5 modes — XOR-swizzled threadgroup-fused 2-step)
+// cb=2 (gauss1024_i8): 4.0..8.0 bpw (9 modes — XOR-swizzled threadgroup-fused 2-step)
 UTQ_ENC_VITERBI_KERNEL_TG(2, 8,  512, 4096)
 UTQ_ENC_VITERBI_KERNEL_TG(2, 9,  512, 4096)
 UTQ_ENC_VITERBI_KERNEL_TG(2, 10, 512, 2048)
 UTQ_ENC_VITERBI_KERNEL_TG(2, 11, 512, 2048)
 UTQ_ENC_VITERBI_KERNEL_TG(2, 12, 512, 1024)
+UTQ_ENC_VITERBI_KERNEL_TG(2, 13, 512, 1024)
+UTQ_ENC_VITERBI_KERNEL_TG(2, 14, 512, 512)
+UTQ_ENC_VITERBI_KERNEL_TG(2, 15, 512, 512)
+UTQ_ENC_VITERBI_KERNEL_TG(2, 16, 512, 256)

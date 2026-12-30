@@ -11,6 +11,7 @@ from typing import Any
 
 from .._core.env import env_bool
 from ..pack import CB_SPECS, UTQ_SCALE_FACTOR, build_signed_i8_lut, verify_lut_hashes
+from ._expert import expert_factors
 from ._determinism import (
     deterministic_encode_context,
     fixed_order_mean,
@@ -93,9 +94,10 @@ def rotate_hessian_su_h128(H: Any, su_f32: Any, H128: Any, *, deterministic: boo
 
 
 def compute_heff_shrinkage(
-    H_raw: Any, hits: Any, shrink_alpha: float = 200.0, *, deterministic: bool = False
+    H_raw: Any, hits: Any, shrink_alpha: float = 200.0, *, deterministic: bool = False,
+    chunk_experts: int = 1, inplace: bool = False,
 ) -> Any:
-    """Pooled-shrinkage per-expert Hessian `H_eff [E, K, K]` in FP64 matching Gate A validation."""
+    """Pool once in the original reduction order, then shrink independent expert slices in FP64."""
     import torch
 
     E, K, _ = H_raw.shape
@@ -104,12 +106,20 @@ def compute_heff_shrinkage(
         hits64 = hits.to(device=h64.device, dtype=torch.float64)
         tot_hits = fixed_order_sum(hits64) if deterministic else float(hits64.sum().item())
         h_sum = fixed_order_sum(h64, dim=0) if deterministic else h64.sum(dim=0)
-        H_pool = h_sum / max(tot_hits, 1.0)
+        prior = shrink_alpha * (h_sum / max(tot_hits, 1.0))
         denom = (hits64 + shrink_alpha).clamp_min(1.0).view(E, 1, 1)
-        H_eff = (h64 + shrink_alpha * H_pool.unsqueeze(0)) / denom
-        H_eff = 0.5 * (H_eff + H_eff.transpose(-1, -2))
-        diag_eff = H_eff.diagonal(dim1=-2, dim2=-1)
-        tr_mean = fixed_order_mean(diag_eff, dim=-1) if deterministic else diag_eff.mean(dim=-1)
+        # Only callers owning the raw accumulator may recycle its storage.
+        H_eff = h64 if inplace or h64 is not H_raw else torch.empty_like(h64)
+        if chunk_experts <= 0:
+            raise ValueError("chunk_experts must be positive")
+        for start in range(0, E, chunk_experts):
+            sl = slice(start, start + chunk_experts)
+            part = (h64[sl] + prior) / denom[sl]
+            torch.add(part, part.transpose(-1, -2), out=H_eff[sl])
+            H_eff[sl].mul_(0.5)
+            del part
+        diag = H_eff.diagonal(dim1=-2, dim2=-1)
+        tr_mean = fixed_order_mean(diag, dim=-1) if deterministic else diag.mean(dim=-1)
         dead = tr_mean <= 0.0
         if bool(dead.any().item()):
             H_eff[dead] = torch.eye(K, dtype=torch.float64, device=h64.device)
@@ -386,7 +396,7 @@ def quantize_weight_utq(
 
     Optional `row_chunk` (positive multiple of 32) chunks large 2D matrices along rows while staying
     bit-exact with single-shot encoding. Optional `precomputed` reuses `(H128, H_rot, d_L)` across
-    multiple bitrates on the same dense layer group. Optional `row_swt` supplies unit-space
+    multiple tiers of a dense or expert group. Optional `row_swt` supplies unit-space
     per-row Viterbi sqrt-weights (`[N]` or `[E, N]`); `None` preserves exact unweighted encoding.
     """
     import torch
@@ -431,7 +441,7 @@ def quantize_weight_utq(
         if precomputed is not None:
             d_L_shared = precomputed.d_L
             H_rot_shared = precomputed.H_rot
-            shared_H = True
+            shared_H = H_rot_shared is None or H_rot_shared.ndim == 2
         elif H is not None and shared_H:
             H_pad = H.to(device=dev, dtype=torch.float64)
             if pad_K != orig_K:
@@ -452,7 +462,7 @@ def quantize_weight_utq(
 
         sse_tot = ssw_tot = herr_num = herr_den = 0.0
         tot_closed = tot_fb = 0
-        expert_h_err = [] if not is_dense and H is not None else None
+        expert_h_err = [] if not is_dense and (H is not None or H_rot_shared is not None) else None
 
         if is_dense and row_chunk is not None and orig_N > row_chunk:
             for r0 in range(0, orig_N, row_chunk):
@@ -515,18 +525,13 @@ def quantize_weight_utq(
 
                 d_L_chunk = d_L_shared
                 h_rot_chunk = None
-                if precomputed is None and H is not None and not shared_H:
-                    h_chunk = H[e0:e1].to(device=dev, dtype=torch.float64)
-                    if pad_K != orig_K:
-                        hd = h_chunk.diagonal(dim1=-2, dim2=-1)
-                        dm = fixed_order_mean(hd, dim=-1) if deterministic else hd.mean(dim=-1)
-                        dmean = dm.clamp_min(1e-12).view(ec, 1, 1)
-                        h_full = torch.eye(pad_K, dtype=torch.float64, device=dev).unsqueeze(0) * dmean
-                        h_full[:, :orig_K, :orig_K] = h_chunk
-                        h_chunk = h_full
-                    h_rot_chunk = rotate_hessian_su_h128(h_chunk, su_dev, H128, deterministic=deterministic)
-                    del h_chunk
-                    d_L_chunk = compute_ldlq_factor_fp64(h_rot_chunk, damp=damp, block_size=block_ldl, deterministic=deterministic)
+                if not shared_H and precomputed is not None:
+                    h_rot_chunk = H_rot_shared[e0:e1].to(dev)
+                    d_L_chunk = d_L_shared[e0:e1].to(dev)
+                elif H is not None and not shared_H:
+                    h_rot_chunk, d_L_chunk = expert_factors(
+                        H[e0:e1], su_dev, H128, damp, block_ldl, deterministic=deterministic,
+                    )
 
                 w_rot = apply_su_h128_lastdim(w_pad, su_dev, H128, deterministic=deterministic)
                 del w_pad

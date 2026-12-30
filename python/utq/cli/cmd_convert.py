@@ -24,7 +24,8 @@ from ._convert_helpers import (
 )
 from .cmd_quant import _check_messages_only_jsonl, _resolve_cli_mode, _validate_opt_rate
 from .cmd_tune import _maybe_run_post_quant_pv_tune, _validate_post_quant_pv_tune_args
-from .common import _parse_gpus_arg, _resolve_preset, _validate_rate_spec_syntax, resolve_preset_defaults
+from .common import (disk_stream_options, _parse_gpus_arg, _resolve_preset, _validate_rate_spec_syntax,
+                     resolve_preset_defaults)
 from . import convert_preflight as preflight
 from .gdn_preflight import emit_gdn_preflight_warnings
 from .convert_pv import preflight_pv_staging_dirs
@@ -76,15 +77,8 @@ def _validate_and_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     is_planning = any(x is not None for x in (target_gib, target_bpw, dev_mem_gib))
     if not is_planning:
-        bad_pf = [
-            flag for flag, val in (
-                ("--kv-gib", getattr(args, "kv_gib", None)),
-                ("--fixed-overhead-gib", getattr(args, "fixed_overhead_gib", None)),
-                ("--min-bpw", getattr(args, "min_bpw", None)),
-                ("--max-bpw", getattr(args, "max_bpw", None)),
-                ("--offload-pattern", getattr(args, "offload_pattern", None)),
-            ) if val is not None
-        ]
+        planning = ("kv_gib", "fixed_overhead_gib", "min_bpw", "max_bpw", "offload_pattern")
+        bad_pf = ["--" + key.replace("_", "-") for key in planning if getattr(args, key, None) is not None]
         if bad_pf:
             raise CliUsageError(
                 f"{', '.join(bad_pf)} apply only with --target-gib, --target-bpw, or --device-memory-gib"
@@ -130,6 +124,7 @@ def _validate_and_plan(args: argparse.Namespace) -> dict[str, Any]:
     preflight.check_plan_exclude_proj(plan_obj_pre, args.exclude_proj, exclude_proj, replayed_attrs)
 
     mode = _resolve_cli_mode(getattr(args, "mode", None), args.preset)
+    disk_options = disk_stream_options(args, mode)
     allow_rtn = bool(getattr(args, "allow_rtn_fallback", False))
     hessian_dir = pathlib.Path(str(args.hessian_dir)).expanduser() if args.hessian_dir else None
     save_h_dir = pathlib.Path(str(args.save_hessians_dir)).expanduser() if args.save_hessians_dir else None
@@ -254,9 +249,8 @@ def _validate_and_plan(args: argparse.Namespace) -> dict[str, Any]:
     if dataset_eff and chat_eff == "off":
         raise CliUsageError(f"--dataset {dataset_eff} requires --chat-template auto or on")
     if chat_eff == "off" and corpus_p is not None:
-        _check_messages_only_jsonl(corpus_p)
-        for mp in mix_cal_paths:
-            _check_messages_only_jsonl(mp)
+        for path in (corpus_p, *mix_cal_paths):
+            _check_messages_only_jsonl(path)
 
     mix_weights: list[float] | None = None
     if getattr(args, "mix_weights", None) is not None:
@@ -329,12 +323,13 @@ def _validate_and_plan(args: argparse.Namespace) -> dict[str, Any]:
         raise CliUsageError("--source-format fp8/mxfp4 requires --hessian-dir or explicit --allow-rtn-fallback")
     expected, stats = validate_source_selection(
         model_dir, eff_scope, layers, exclude_proj, mode, args.antithetic_mlp, pv_corpus_p, plan_obj, dense_bpw, cb_id,
-        replay=plan_path is not None, source_format=args.source_format, wave=args.layers_per_batch,
+        replay=plan_path is not None, source_format=args.source_format,
+        wave=1 if args.stream_from_disk else args.layers_per_batch,
     )
     source_format = _effective_source_format(args.source_format, stats, route, eval_options, pv_corpus_p)
     eff_dense_rate = None if plan_obj is not None else dense_bpw
     return {
-        "source_identity": identity, "vision": vision,
+        "source_identity": identity, "vision": vision, "disk_options": disk_options,
         "model_dir": model_dir, "out_dir": out_dir, "bpw_spec": bpw_spec, "plan_obj": plan_obj,
         "plan_path": plan_path, "plan_aux": plan_aux, "scope": eff_scope, "mode": mode, "max_docs": max_docs,
         "aux_sim": aux_sim, "apply_int8_aux": apply_int8_aux, "deterministic": bool(args.deterministic),
@@ -371,7 +366,7 @@ def _run_conversion(args, ctx, resources):
     req_pkgs = ["torch", "numpy", "safetensors"]
     if ctx["route"] != "pre_captured" or ctx["eval_options"] is not None:
         req_pkgs.append("transformers")
-    if ctx["gpus"] is not None and len(ctx["gpus"]) > 1:
+    if ctx["gpus"] is not None and len(ctx["gpus"]) > 1 and not args.stream_from_disk:
         req_pkgs.append("accelerate")
     for pkg in req_pkgs:
         if importlib.util.find_spec(pkg) is None:
@@ -430,7 +425,7 @@ def _run_conversion(args, ctx, resources):
                     )
                     h_dir_eff = tmp_h_dir
                 cal_cfg = CalibrationConfig(
-                    deterministic=ctx["deterministic"],
+                    deterministic=ctx["deterministic"], **ctx["disk_options"],
                     model_dir=model_dir, cal_path=ctx["corpus"], out_dirs={}, cb_id=args.codebook_id,
                     device_id=dev_id, device=dev_spec, layers=ctx["layers"],
                     layers_per_wave=args.layers_per_batch, cal_docs=ctx["max_docs"], cal_len=args.tokens_per_doc,
@@ -450,7 +445,7 @@ def _run_conversion(args, ctx, resources):
                     run_calibration(cal_cfg)
             else:
                 cal_cfg = CalibrationConfig(
-                    deterministic=ctx["deterministic"],
+                    deterministic=ctx["deterministic"], **ctx["disk_options"],
                     model_dir=model_dir, cal_path=ctx["corpus"], out_dirs={rspec: out_dir}, cb_id=args.codebook_id,
                     shard_pool_dir=ctx["shard_pool"], device_id=dev_id, device=dev_spec, layers=ctx["layers"],
                     layers_per_wave=args.layers_per_batch, cal_docs=ctx["max_docs"], cal_len=args.tokens_per_doc,

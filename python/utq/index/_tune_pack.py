@@ -16,8 +16,8 @@ from ..pack.ple_fp8 import is_ple_ngram_tensor_key
 from ._carrier import _MIX_STATE_FILE
 from ._local_finalize import link_or_copy_file_atomic
 from ._sanitize import _sanitize_recipe_for_hf
-from ._tune_inputs import TuneConfig
-from .aux_repack import build_aux_passthrough_transformer
+from ._tune_inputs import TuneConfig, require_bf16_head
+from .aux_repack import build_aux_passthrough_transformer, stage_nf4_ple_shards
 from .mix import mix_from_recipe
 
 INDEX = "model.safetensors.index.json"
@@ -31,8 +31,20 @@ def read_json(root: Path, name: str) -> dict:
 
 def measure_payload(
     root: Path, base: Path, *, tensor_bytes: dict[str, int] | None = None, manifest: dict | None = None,
+    ple_mode: str = "auto",
 ) -> tuple[int, int]:
     """Measure fixed and total text bytes, optionally recording resident weights for placement."""
+    fixed, total, _ = measure_payload_breakdown(
+        root, base, tensor_bytes=tensor_bytes, manifest=manifest, ple_mode=ple_mode,
+    )
+    return fixed, total
+
+
+def measure_payload_breakdown(
+    root: Path, base: Path, *, tensor_bytes: dict[str, int] | None = None, manifest: dict | None = None,
+    ple_mode: str = "auto",
+) -> tuple[int, int, int]:
+    """Return fixed, total and included offloaded PLE bytes, counting companion scales."""
     from ..hf._multi_gpu import is_optional_mtp_key
 
     if manifest is None:
@@ -41,12 +53,21 @@ def measure_payload(
     cfg_dir = base if overlay or not (root / "config.json").is_file() else root
     cfg_doc = read_json(cfg_dir, "config.json")
 
+    ple_types = set()
+    ple_bytes = 0
+
     def text_bytes(key: str, size: int) -> int:
+        nonlocal ple_bytes
         if is_optional_mtp_key(key, cfg_doc):
             return 0
-        if tensor_bytes is not None:
+        ple = is_ple_ngram_tensor_key(key)
+        if tensor_bytes is not None and (ple_mode == "auto" or not ple):
             tensor_bytes[key] = size
-        return 0 if is_visual_key(key) or is_ple_ngram_tensor_key(key) else size
+        if is_visual_key(key) or (ple_mode == "auto" and ple):
+            return 0
+        if ple:
+            ple_bytes += size
+        return size
 
     tensors = manifest["tensors"]
     routed = {key for key, entry in tensors.items() if entry["kind"] == "moe"}
@@ -60,11 +81,16 @@ def measure_payload(
             if key == "__metadata__":
                 continue
             start, end = info["data_offsets"]
+            if is_ple_ngram_tensor_key(key) and key.endswith(".weight"):
+                ple_types.add(info["dtype"])
             size = text_bytes(key, end - start)
             total += size
             if key.rsplit(".", 1)[0] not in routed:
                 fixed += size
-    return fixed, total
+    expected = {"fp8": "F8_E4M3", "bf16": "BF16", "nf4_gs64": "U8"}
+    if ple_mode != "auto" and ple_types != {expected[ple_mode]}:
+        raise ValueError(f"--ple-mode {ple_mode} requires {expected[ple_mode]} PLE weights, found {sorted(ple_types)}")
+    return fixed, total, ple_bytes
 
 
 def _has_flat_expert_tensors(root: Path, manifest: dict) -> bool:
@@ -79,7 +105,7 @@ def _has_flat_expert_tensors(root: Path, manifest: dict) -> bool:
 
 
 def sync_features(root: Path, manifest: dict) -> None:
-    """Keep required_features aligned with emitted flat expert and INT8 tensors."""
+    """Synchronize package features with the candidate, including any precision changes."""
     features = set(manifest["required_features"])
     if _has_flat_expert_tensors(root, manifest):
         features.add("per_expert_bpw")
@@ -93,8 +119,9 @@ def sync_features(root: Path, manifest: dict) -> None:
         config = read_json(root, "config.json")
         quant = config["quantization_config"]
         quant_feats = set(quant.get("required_features", [])) | features
-        if "per_expert_bpw" not in features:
-            quant_feats.discard("per_expert_bpw")
+        for feature in ("per_expert_bpw", "rate_high", "rate_1p0"):
+            if feature not in features:
+                quant_feats.discard(feature)
         quant["required_features"] = sorted(quant_feats)
         write_json_atomic(root / "config.json", config)
 
@@ -133,11 +160,22 @@ def verify_winner(root: Path, scan: Callable) -> None:
 def _mix(root: Path, cfg: TuneConfig, recipe: dict, carrier: dict) -> None:
     idx = carrier["number"]
     dense_dir = cfg.dense_carrier[idx] if idx < len(cfg.dense_carrier) else None
-    mix_from_recipe(recipe, root, dense_carrier_dir=dense_dir, finalize=False, no_tui=True, quiet=True)
+    if carrier.get("joint") and "joint_plan" not in recipe:
+        dense_dir = cfg.dense_carrier[0]
+    mix_from_recipe(
+        recipe, root, dense_carrier_dir=dense_dir, finalize=False, no_tui=True, quiet=True,
+        allow_cross_hessian=cfg.allow_cross_hessian,
+    )
     (root / _MIX_STATE_FILE).unlink(missing_ok=True)
     for name in AUX:
-        if carrier["bf16_embed_lm_head"]:
+        if carrier["bf16_embed_lm_head"] or (name == AUX[1] and carrier.get("bf16_lm_head")):
             (root / name).unlink(missing_ok=True)
+        elif carrier.get("joint") and "joint_plan" not in recipe and not (root / name).exists():
+            for directory in cfg.dense_carrier:
+                src = require_safe_rel_path(directory, name, "joint auxiliary shard")
+                if src.is_file():
+                    link_or_copy_file_atomic(src, root / name, out_root=root)
+                    break
         elif cfg.source:
             src = require_safe_rel_path(cfg.source[idx], name, "dense auxiliary shard")
             if src.is_file():
@@ -156,9 +194,12 @@ def canonical_mix(root: Path, cfg: TuneConfig, recipe: dict, carrier: dict) -> d
     finalize_utq_dir(
         root, complete_from=cfg.base_dir if complete else None, model_dir=None if complete else cfg.base_dir,
         expected_layers=_layers(recipe), require_license=True, ple_dir=cfg.ple_dir,
+        aux_ple_stage_fn=stage_nf4_ple_shards if cfg.ple_mode == "nf4_gs64" else None,
         aux_transform_fn=transform, aux_recorded_out=recorded,
     )
     manifest = read_json(root, CONFIG)
+    if carrier.get("bf16_lm_head"):
+        require_bf16_head(root if complete else cfg.base_dir)
     sync_features(root, manifest)
     return manifest
 
@@ -179,7 +220,9 @@ def template(cache: Path, cfg: TuneConfig, recipe: dict, carrier: dict) -> Path:
     j = carrier["number"]
     dense = cfg.dense_carrier[j] if j < len(cfg.dense_carrier) else None
     key = canonical_json_sha256(dict(
-        version=1, recipe=recipe, dense=_file_identity(dense), base=_file_identity(cfg.base_dir),
+        version=2, ple_mode=cfg.ple_mode, bf16_head=carrier.get("bf16_lm_head", False),
+        joint=[_file_identity(d) for d in cfg.dense_carrier] if carrier.get("joint") else None,
+        recipe=recipe, dense=_file_identity(dense), base=_file_identity(cfg.base_dir),
         ple=_file_identity(cfg.ple_dir), bf16=carrier["bf16_embed_lm_head"],
         mode=cfg.packaging_mode, passthrough=cfg.passthrough_quant,
         aux=_file_identity(cfg.source[j]) if cfg.source else {},
@@ -209,8 +252,8 @@ def stage_candidate(root: Path, cfg: TuneConfig, recipe: dict, carrier: dict, tp
     if mixed["tensors"].keys() != original["tensors"].keys():
         raise ValueError("Candidate tensor coverage differs from carrier template")
     for key, entry in original["tensors"].items():
-        if entry["kind"] == "embedding":
-            mixed["tensors"][key] = entry
+        if entry["kind"] == "embedding" and "tied_weights" in entry:
+            mixed["tensors"][key]["tied_weights"] = entry["tied_weights"]
     passthrough = set(original.get("passthrough_shards", []))
     for name in sorted(passthrough.union(original.get("copied_metadata", []), original["copied_notices"])):
         src = require_safe_rel_path(tpl, name, "template file")
@@ -226,5 +269,6 @@ def stage_candidate(root: Path, cfg: TuneConfig, recipe: dict, carrier: dict, tp
     write_json_atomic(root / INDEX, idx)
     original.update(tensors=mixed["tensors"], layers=mixed["layers"], encoder_metadata=mixed.get("encoder_metadata", {}))
     original["shard_sha256"] = {**{s: original["shard_sha256"][s] for s in passthrough}, **mixed["shard_sha256"]}
-    original["required_features"] = sorted(set(original["required_features"] + mixed["required_features"]))
+    features = set(original["required_features"]) - {"rate_high", "rate_1p0"}
+    original["required_features"] = sorted(features.union(mixed["required_features"]))
     sync_features(root, original)

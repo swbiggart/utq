@@ -6,6 +6,7 @@ import hashlib
 import json
 import pathlib
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from .._core.compat import check_sources_compatible, shard_compat_fingerprint_from_header
@@ -191,6 +192,12 @@ def _verify_declared_wfp(sinfo: dict[str, Any], meta: dict[str, Any], label: str
             )
 
 
+def _mixed_hessian_fingerprint(vals: Iterable[str]) -> str:
+    """Return a deterministic mixed-capture Hessian identifier independent of source order."""
+    dig = hashlib.sha256(",".join(sorted(set(vals))).encode("utf-8")).hexdigest()[:16]
+    return f"mixed:{dig}"
+
+
 def _verify_source_provenance_symmetric(
     lkey: str,
     needed_dks: list[str],
@@ -198,6 +205,7 @@ def _verify_source_provenance_symmetric(
     expected_compat_fp: str,
     *,
     sources: dict[str, dict[str, Any]] | None = None,
+    allow_cross_hessian: bool = False,
 ) -> dict[str, str]:
     """Fail-closed provenance check across all source checkpoints for one layer; returns shared metadata to preserve."""
     source_metas: list[tuple[str, dict[str, Any]]] = []
@@ -235,6 +243,17 @@ def _verify_source_provenance_symmetric(
             if pkey == "encoder_tag" and encoder_tags_equivalent(uniq):
                 shared_out[pkey] = canonical_equivalent_encoder_tag(uniq)
                 continue
+            if pkey == "hessian_fingerprint" and allow_cross_hessian:
+                uh_vals = {
+                    dk: str((headers[dk][0].get("__metadata__", {}) or {}).get("used_hessian") or "")
+                    for dk in needed_dks
+                }
+                if all(v == "true" for v in uh_vals.values()):
+                    shared_out[pkey] = _mixed_hessian_fingerprint(uniq)
+                    continue
+                raise ValueError(
+                    f"Layer {lkey}: --allow-cross-hessian requires used_hessian='true' on every source: {uh_vals}"
+                )
             raise ValueError(f"Layer {lkey}: provenance mismatch on {pkey!r} across sources: {present}")
         shared_out[pkey] = next(iter(uniq))
 
@@ -350,6 +369,8 @@ def _write_config_and_index(
         from ..pack.constants import UTQ_FEATURE_RATE_1P0
 
         feats.append(UTQ_FEATURE_RATE_1P0)
+    if any(max(t.get("bpw_x2_set") or [t.get("bpw_x2", 0)]) >= 13 for t in tensors_cfg.values()):
+        feats.append("rate_high")
     cfg: dict[str, Any] = {
         "schema_version": "utq.v1",
         "format": "utq.v1",

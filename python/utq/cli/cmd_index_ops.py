@@ -274,6 +274,7 @@ def _cmd_index_stats(args: argparse.Namespace) -> int:
         doc = compute_source_stats(
             args.source_dir,
             high_ref_dir=getattr(args, "ref_dir", None),
+            overwrite=getattr(args, "overwrite", False),
             hessian_dir=getattr(args, "hessian_dir", None),
             out_path=getattr(args, "output", None),
             base_model=getattr(args, "base_model", None),

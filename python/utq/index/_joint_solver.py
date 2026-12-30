@@ -28,12 +28,14 @@ from . import _defaults
 from ._exact_dp import (
     _INF,
     _TIE_TOL,
+    combine_layers_dp,
     combine_layers_exact_bytes,
     compute_role_marginals,
     load_imputed_isotonic_h_err,
     solve_layer_subset_dp,
     solve_layer_subset_k2_masked,
 )
+from ._exact_lagrangian import solve_lagrangian_joint_aux
 from ._joint_donors import (
     AuxDonorSpec,
     DenseDonorSpec,
@@ -112,18 +114,24 @@ def _solve_layer_moe_by_j(
                 dn_dp, _ = solve_layer_subset_dp(um_d, sl_d, deltas, rem_j, record_backptr=False)
                 g_u = [(sum(um_g) * deltas[ti], sum(x[ti] for x in sl_g), -1 - ti) for ti in range(k_sz)]
                 d_u = [(sum(um_d) * deltas[ti], sum(x[ti] for x in sl_d), -1 - ti) for ti in range(k_sz)]
-                g_r = [(jg, v, jg) for jg, v in enumerate(gu_dp) if v < 1e200]
-                d_r = [(jd, v, jd) for jd, v in enumerate(dn_dp) if v < 1e200]
-                for g_opts, mg in ((g_u, 0), (g_r, 2)):
-                    for d_opts, md in ((d_u, 0), (d_r, 1)):
-                        for jg, gv, gs in g_opts:
-                            if jg > rem_j:
-                                continue
-                            for jd, dv, ds in d_opts:
-                                if (mg | md) == 0 and gs < 0 and gs == ds:
-                                    continue
-                                if jg + jd <= rem_j:
-                                    _put(mg | md, j_off + jg + jd, gv + dv, k_sz, sub, (gs, ds))
+                # Use the vectorized min-plus kernel for the two ragged groups.
+                # Only the three uniform choices need separate metadata masks.
+                both, _, back = combine_layers_dp([gu_dp, dn_dp], [[0] * (rem_j + 1)] * 2, rem_j)
+                for j, loss in enumerate(both):
+                    if loss < 1e200:
+                        jd = back[1][j]
+                        _put(3, j_off + j, loss, k_sz, sub, (j - jd, jd))
+                for jg, gv, gs in g_u:
+                    for jd, dv, ds in d_u:
+                        if gs != ds:
+                            _put(0, j_off + jg + jd, gv + dv, k_sz, sub, (gs, ds))
+                    for jd, dv in enumerate(dn_dp[:max(0, rem_j - jg + 1)]):
+                        if dv < 1e200:
+                            _put(1, j_off + jg + jd, gv + dv, k_sz, sub, (gs, jd))
+                for jd, dv, ds in d_u:
+                    for jg, gv in enumerate(gu_dp[:max(0, rem_j - jd + 1)]):
+                        if gv < 1e200:
+                            _put(2, j_off + jg + jd, gv + dv, k_sz, sub, (jg, ds))
     return by_j
 
 
@@ -206,6 +214,8 @@ def plan_joint_mix(
     fixed_overhead_gib: float = 0.0,
     rare_prior: float = _defaults.RARE_PRIOR,
     traffic_power: float = _defaults.TRAFFIC_POWER,
+    sensitivity_file: str | pathlib.Path | None = None,
+    sensitivity_blend: float | None = None,
     protect_early_layers: int | str = "auto",
     role_weights: dict[str, float] | None = None,
     min_hits: int = 200,
@@ -292,6 +302,7 @@ def plan_joint_mix(
     protect_early_layers = _defaults.protected_count(protect_early_layers, n_layers)
     traffic = _defaults.layer_traffic(
         index_doc, e_by_layer, source_keys, domain_blend, router_profile, rare_prior, traffic_power,
+        sensitivity_file=sensitivity_file, sensitivity_blend=sensitivity_blend,
     )
     h_star, imputed_curves = load_imputed_isotonic_h_err(source_stats, source_keys, common_layers, roles_by_layer, e_by_layer, bpw_x2s=bpw_x2s, min_hits=min_hits)
     marginals = compute_role_marginals(h_star, traffic, common_layers, bpw_x2s)
@@ -316,7 +327,7 @@ def plan_joint_mix(
         for sg, su, sd in step_bytes_lr.values()
         for st in ((sg + su + sd,) if tie_mode == "gud" else (sg + su, sd))
     ]
-    unit_gcd, _, exact_rem_mode = compute_effective_gcd(all_steps, dense_extra, common_layers)
+    unit_gcd, max_rem_sum, exact_rem_mode = compute_effective_gcd(all_steps, dense_extra, common_layers)
     fixed_base = fixed_non_routed_bytes + comp_bytes + kv_bytes + fixed_ov_bytes + sum(min_dense.values())
     min_tr_global = sum(e_by_layer[lk] * sum(step_bytes_lr[lk]) * bpw_x2s[0] for lk in common_layers)
     aux_pairs = pareto_aux_pairs(embed_opts, lm_opts, req_target_bytes - fixed_base - min_tr_global)
@@ -348,6 +359,11 @@ def plan_joint_mix(
     )
     cand_total, cand_done, best_sol, min_aux_b = len(tier_sets) * len(aux_pairs), 0, None, aux_pairs[0][2]
 
+    r_max = max_rem_sum if exact_rem_mode else 0
+    if max_k > 1 and include_ragged_u8_overhead:
+        r_max += 6 * sum(e_by_layer.values())
+    dense_items = [list(zip(dense_extra[lk], dense_losses[lk])) for lk in common_layers]
+    aux_item = [(cost - min_aux_b, loss) for _, _, cost, loss in aux_pairs]
     for tset in tier_sets:
         base_rx2 = bpw_x2s[tset[0]]
         min_tr_t = sum(e_by_layer[lk] * sum(step_bytes_lr[lk]) * base_rx2 for lk in common_layers)
@@ -356,23 +372,46 @@ def plan_joint_mix(
             cand_done += len(aux_pairs)
             continue
         csubs = [s for k_sz in range(1, min(max_k, len(tset)) + 1) for s in itertools.combinations(tset, k_sz)]
-        l_states, l_meta, r_max_tot = _build_joint_layer_tables(
-            common_layers, e_by_layer, layer_unit_mults, layer_unit_losses, bpw_x2s, tset, csubs,
-            dense_extra, dense_losses, max_delta // unit_gcd, unit_gcd, exact_rem_mode,
-            include_ragged_u8_overhead, tie_mode,
-        )
-        for e_d, h_d, b_eh, l_eh in aux_pairs:
+        cap_units = max_delta // unit_gcd
+        if n_layers * cap_units * max(1, r_max) > 5_000_000:
+            assignments, picks, aux_idx = solve_lagrangian_joint_aux(
+                layer_unit_losses, layer_unit_mults, unit_gcd, bpw_x2s, csubs, max_delta,
+                tie_mode, include_ragged_u8_overhead, dense_items, aux_item,
+            )
+            tot_loss = aux_item[aux_idx][1] + sum(item[t][1] for item, t in zip(dense_items, picks))
+            tot_loss += sum(row[t] for rows, ts in zip(layer_unit_losses, assignments) for row, t in zip(rows, ts))
+            lay_bk = sum(len(set(ts)) for ts in assignments)
+            chosen_jm, l_meta = [], []
+            direct = list(zip(picks, assignments))
+        else:
+            l_states, l_meta, r_max_tot = _build_joint_layer_tables(
+                common_layers, e_by_layer, layer_unit_mults, layer_unit_losses, bpw_x2s, tset, csubs,
+                dense_extra, dense_losses, cap_units, unit_gcd, exact_rem_mode,
+                include_ragged_u8_overhead, tie_mode,
+            )
+            # Treat the auxiliary pair as one last layer. Its exact remainder
+            # participates in the same byte cap as ragged metadata and donors.
+            aux_states = []
+            max_aux_rem = 0
+            for i, (cost, loss) in enumerate(aux_item):
+                if cost > max_delta:
+                    break
+                j, rem = divmod(cost, unit_gcd)
+                while len(aux_states) <= j:
+                    aux_states.append([])
+                aux_states[j].append((rem, loss, 0, i))
+                max_aux_rem = max(max_aux_rem, rem)
+            l_states.append(aux_states)
+            chosen_jm, tot_loss, lay_bk = combine_layers_exact_bytes(
+                l_states, max_delta, unit_gcd, r_max_tot + max_aux_rem,
+            )
+            _, aux_idx = chosen_jm.pop()
+            direct = None
+        if (best_sol is None or tot_loss < best_sol[0] - _TIE_TOL
+                or (abs(tot_loss - best_sol[0]) <= _TIE_TOL and lay_bk < best_sol[1])):
+            best_sol = (tot_loss, lay_bk, (base_rx2, chosen_jm, l_meta, *aux_pairs[aux_idx][:2], direct))
+        for e_d, h_d, _, _ in aux_pairs:
             cand_done += 1
-            delta_l = req_target_bytes - fixed_base - b_eh - min_tr_t
-            if delta_l < 0:
-                continue
-            try:
-                chosen_jm, lay_loss, lay_bk = combine_layers_exact_bytes(l_states, delta_l, unit_gcd, r_max_tot)
-            except ValueError:
-                continue
-            tot_loss = lay_loss + l_eh
-            if best_sol is None or tot_loss < best_sol[0] - _TIE_TOL or (abs(tot_loss - best_sol[0]) <= _TIE_TOL and lay_bk < best_sol[1]):
-                best_sol = (tot_loss, lay_bk, (base_rx2, chosen_jm, l_meta, e_d, h_d))
             if on_progress is not None:
                 elbl = f"{0.5 * e_d.bpw_x2:.1f}" if e_d else "-"
                 hlbl = f"{0.5 * h_d.bpw_x2:.1f}" if h_d else "-"
@@ -380,13 +419,14 @@ def plan_joint_mix(
 
     if best_sol is None:
         raise ValueError(f"Joint exact DP found no feasible assignment under target_bytes={req_target_bytes}")
-    _, _, (best_base_rx2, chosen_jm, best_meta, chosen_e, chosen_h) = best_sol
+    _, _, (best_base_rx2, chosen_jm, best_meta, chosen_e, chosen_h, direct) = best_sol
     return assemble_joint_recipe(
         index_doc=index_doc, authors=authors, common_layers=common_layers, sources=sources, source_keys=source_keys,
         bpw_x2s=bpw_x2s, cb_ids=cb_ids, roles_by_layer=roles_by_layer, e_by_layer=e_by_layer,
         step_bytes_lr=step_bytes_lr, param_per_er=param_per_er, layer_unit_mults=layer_unit_mults,
         layer_unit_losses=layer_unit_losses, resolved_dense=resolved_dense, has_explicit_dense=has_explicit_dense,
-        best_base_rx2=best_base_rx2, chosen_jm=chosen_jm, best_meta=best_meta, chosen_e=chosen_e, chosen_h=chosen_h,
+        best_base_rx2=best_base_rx2, chosen_jm=chosen_jm, best_meta=best_meta, direct=direct,
+        chosen_e=chosen_e, chosen_h=chosen_h,
         selected_components=selected_components, comp_bytes=comp_bytes, fixed_non_routed_bytes=fixed_non_routed_bytes,
         kv_gib=kv_gib, fixed_overhead_gib=fixed_overhead_gib, req_target_bytes=req_target_bytes,
         req_target_gib=req_target_gib, tie_mode=tie_mode, max_k=max_k, max_rates=max_rates, rare_prior=rare_prior,

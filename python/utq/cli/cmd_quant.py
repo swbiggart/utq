@@ -26,7 +26,7 @@ from .cmd_tune import (
     _validate_post_quant_pv_tune_args,
 )
 from .common import (
-    _parse_calibrate_targets,
+    disk_stream_options, _parse_calibrate_targets,
     _parse_gpus_arg,
     _resolve_preset,
     _strip_target_rate_modifiers,
@@ -476,8 +476,9 @@ def _calibrate(args: argparse.Namespace, plans: ExitStack) -> int:
             )
     _validate_post_quant_pv_tune_args(args, hessians_only=hessians_only, no_finalize=bool(args.no_finalize))
     progress_jsonl = resolve_progress_jsonl(args, "utq calibrate(--progress-jsonl)")
+    disk_options = disk_stream_options(args, cal_mode)
     req_pkgs = ["torch", "transformers", "safetensors"]
-    if gpus is not None and len(gpus) > 1:
+    if gpus is not None and len(gpus) > 1 and not args.stream_from_disk:
         req_pkgs.append("accelerate")
     for req_pkg in req_pkgs:
         if importlib.util.find_spec(req_pkg) is None:
@@ -512,7 +513,7 @@ def _calibrate(args: argparse.Namespace, plans: ExitStack) -> int:
         shrink_alpha=shrink_alpha,
         chunk_experts=chunk_experts,
         hessians_only=hessians_only, deterministic=deterministic,
-        stream_layers=stream_layers,
+        stream_layers=stream_layers, **disk_options,
         gpus=gpus,
         trust_remote_code=trust_remote_code,
         mix_cal_paths=[pathlib.Path(str(p).strip()) for p in mix_cal_raw],

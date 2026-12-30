@@ -215,11 +215,10 @@ def validate_moe_layer_hessians(
             f"MoE layer {lid} ({experts_pfx}) recorded 0 calibration token hits across all experts; "
             "refusing to fall back to identity Hessian while stamping used_hessian=true."
         )
-    if float(h_gu_raw.abs().sum().item()) <= 0.0 or float(h_dn_raw.abs().sum().item()) <= 0.0:
+    # A single nonzero expert is enough. Avoid an absolute-value copy of the entire stack.
+    if not all(any(h.abs().sum().item() > 0 for h in stack) for stack in (h_gu_raw, h_dn_raw)):
         raise RuntimeError(
             f"MoE layer {lid} ({experts_pfx}) accumulated empty Hessians "
-            f"(gate_up_norm={float(h_gu_raw.abs().sum().item()):.3e}, "
-            f"down_norm={float(h_dn_raw.abs().sum().item()):.3e}); "
             "refusing to fall back to identity Hessian while stamping used_hessian=true."
         )
 
@@ -303,7 +302,7 @@ def log_lm_head_skip(prefix: str | None, reason: str) -> None:
         )
     elif reason == "partial_layers_subset":
         print(
-            "utq: skipping hessian_lm_head.pt capture under --stream-layers "
+            "utq: skipping streamed hessian_lm_head.pt capture "
             "(partial --layers subset omits final layer)",
             file=sys.stderr,
             flush=True,
@@ -337,6 +336,7 @@ def write_hessian_pack_metadata_and_manifest(
     cal_shuffle_seed: int | None,
     trust_remote_code: bool,
     stream_layers: bool,
+    stream_from_disk: bool = False,
     gpus: list[int] | None,
     lm_head_status: dict[str, Any],
     mix_cal_files: list[dict[str, str]] | None = None,
@@ -387,6 +387,8 @@ def write_hessian_pack_metadata_and_manifest(
         "gpus": [int(g) for g in gpus] if gpus is not None else None,
         "lm_head_hessian": dict(lm_head_status),
     }
+    if stream_from_disk:
+        meta["stream_from_disk"] = True
     if mix_cal_files:
         meta["mix_cal_files"] = list(mix_cal_files)
     if chat_template is not None and chat_template != "off":
@@ -504,6 +506,7 @@ def finalize_saved_hessian_pack(
     cal_shuffle_seed: int | None,
     trust_remote_code: bool,
     stream_layers: bool,
+    stream_from_disk: bool = False,
     gpus: list[int] | None,
     mix_cal_files: list[dict[str, str]] | None = None,
     chat_template: str | None = None,
@@ -547,7 +550,7 @@ def finalize_saved_hessian_pack(
         cal_file_sha256=cal_file_sha256,
         cal_shuffle_seed=cal_shuffle_seed,
         trust_remote_code=trust_remote_code,
-        stream_layers=stream_layers,
+        stream_layers=stream_layers, stream_from_disk=stream_from_disk,
         gpus=gpus,
         lm_head_status=lm_status,
         mix_cal_files=mix_cal_files,

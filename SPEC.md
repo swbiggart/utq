@@ -8,10 +8,12 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are interpreted as
 
 ## 1. Scope & Versioning
 
-A `utq.v1` artifact encodes neural-network weight matrices (`dense`, `moe`, or `embedding`) at half-bit precisions `1.5–6.0 bpw` (`bpw_x2 ∈ {3..12}`) — plus the additive `1.0 bpw` rate (`bpw_x2 = 2`, `codebook_id = 0`, `nwords = 8` `U32`s/tile, optional feature flag `"rate_1p0"`) — into standard Hugging Face `.safetensors` files plus a JSON manifest (`utq_config.json`).
+A `utq.v1` artifact stores dense, MoE and embedding weights in Hugging Face `.safetensors` shards with a
+JSON manifest (`utq_config.json`). The core covers 1.5–6.0 bits per weight (bpw) in half-bit steps.
+The additive extensions `rate_1p0` and `rate_high` cover 1.0 bpw and 6.5–8.0 bpw respectively.
 
 - **Single Reader Version Gate:** `min_reader_version` (integer `1` in `utq.v1`) is the sole normative compatibility gate in both `utq_config.json` and shard `__metadata__`. A reader supporting version `V` **MUST** reject any manifest or shard with `min_reader_version > V`.
-- **Mandatory Features & Additive Extensions:** `required_features` (optional JSON array of strings in `utq_config.json`, or `required_features_json` in shard `__metadata__`) lists mandatory reader capabilities. Known `utq.v1` feature identifiers are `"lsb_ring"`, `"packed_1bit_u32_signs"`, `"embedding"`, `"tied_weights"`, and the additive extensions `"per_expert_bpw"` and `"rate_1p0"` (specified in [`spec/extensions.md`](spec/extensions.md)). Writers **MUST** emit `"rate_1p0"` only when at least one tensor or expert actually uses `bpw_x2 = 2`, preserving 100% compatibility with `utq 0.1.x` readers on all `1.5–6.0 bpw` checkpoints. A reader **MUST** reject any artifact listing an unrecognized feature in `required_features`. Additive format extensions stay under `utq.v1` (`min_reader_version = 1`) gated fail-closed by `required_features`; `min_reader_version = 2` / `utq.v2` is reserved for breaking changes to the frozen core only.
+- **Mandatory Features & Additive Extensions:** `required_features` (optional JSON array of strings in `utq_config.json`, or `required_features_json` in shard `__metadata__`) lists mandatory reader capabilities. Known `utq.v1` feature identifiers are `"lsb_ring"`, `"packed_1bit_u32_signs"`, `"embedding"`, `"tied_weights"`, and the additive extensions `"per_expert_bpw"`, `"rate_1p0"` and `"rate_high"` (specified in [`spec/extensions.md`](spec/extensions.md)). Writers **MUST** emit `"rate_1p0"` only when at least one tensor or expert actually uses `bpw_x2 = 2`, preserving 100% compatibility with `utq 0.1.x` readers on all `1.5–6.0 bpw` checkpoints. A reader **MUST** reject any artifact listing an unrecognized feature in `required_features`. Additive format extensions stay under `utq.v1` (`min_reader_version = 1`) gated fail-closed by `required_features`; `min_reader_version = 2` / `utq.v2` is reserved for breaking changes to the frozen core only.
 - See [`spec/VERSIONING.md`](spec/VERSIONING.md) for evolution rules and [`spec/extensions.md`](spec/extensions.md) for additive `utq.v1` extensions.
 
 ---
@@ -28,6 +30,14 @@ Weights are stored in strict Hugging Face `.safetensors` files:
   - `"codebook_id"` (`"0"|"1"|"2"`) and/or `"codebook_map_json"` (JSON map `prefix -> cb_id`)
   - Optional: `"schema_version": "utq.v1"`, `"min_reader_version": "1"`, `"required_features_json"`, `"bpw_x2"`, `"bpw_x2_map_json"`, `"signs_alias_json"`, `"orig_shapes_json"`, `"kind_map_json"`, `"tied_weights_json"`, `"rot_out"` (`"false"`/`"0"`), `"tail_bite"` (`"true"`/`"1"`), `"signs_dtype"` (`"packed_1bit_u32"`), `"tile_shape"` (`"32x8"`), `"hadamard_block"` (`"128"`), `"scale_factor"` (`"128.0"`).
 
+The additive `rate_high` extension uses `bpw_x2 = 13..16` (6.5–8.0 bpw), 52–64 words per tile and
+codebook 1 or 2 (default 2). Writers **MUST** declare `"rate_high"` in shard `required_features_json`
+exactly when that shard contains a rectangular tensor or an expert at these precisions. The same rule applies
+across the checkpoint to `utq_config.json.required_features` and complete-mode
+`config.json.quantization_config.required_features`. Readers **MUST** reject missing or unused declarations.
+Default encoder scales for `bpw_x2 = 13, 14, 15, 16` are respectively `1.28, 1.18, 1.18, 1.18`.
+Decoders use the stored scales.
+
 ### 2.1 Metadata Precedence & Consistency
 
 Readers **MUST** enforce strict consistency whenever redundant or per-tensor metadata keys appear together (fail closed on any conflict):
@@ -37,7 +47,7 @@ Readers **MUST** enforce strict consistency whenever redundant or per-tensor met
    - When `"codebook_map_json"` is present, it is authoritative per rectangular tensor prefix: every rectangular quantized `<prefix>` in the shard **MUST** appear in `"codebook_map_json"` with an integer value in `{0, 1, 2}` forming a valid `(codebook_id, bpw_x2)` pair.
    - Scalar `"codebook_id"` **MAY** accompany `"codebook_map_json"` **only** on single-codebook shards where `"codebook_id"` equals every entry in `"codebook_map_json"`. Multi-codebook shards **MUST** omit scalar `"codebook_id"`. Readers **MUST** reject missing map entries and any disagreement between `"codebook_id"` and `"codebook_map_json"`.
 2. **Shard `bpw_x2` / `bpw_x2_map_json` vs. `.trellis` Width & Per-Expert Precedence Matrix:**
-   - The authoritative precision for rectangular `<prefix>.trellis` is `bpw_x2 = trellis.shape[-1] / 4` (requiring `trellis.shape[-1] % 4 == 0` and `bpw_x2 ∈ {2..12}`).
+   - The authoritative precision for rectangular `<prefix>.trellis` is `bpw_x2 = trellis.shape[-1] / 4` (requiring `trellis.shape[-1] % 4 == 0` and `bpw_x2 ∈ {2..16}`).
    - When a shard uses the additive `"per_expert_bpw"` extension (`.trellis_flat` + `.expert_bpw_x2` + `.expert_codebook_id`, see [`spec/extensions.md`](spec/extensions.md)), scalar `"bpw_x2"` and `"codebook_id"` **MUST** be omitted across the entire shard, and projection maps **MUST** cover rectangular prefixes only:
 
      | Shard composition | Scalar `bpw_x2` / `codebook_id` | Projection maps (`bpw_x2_map_json` / `codebook_map_json`) | Expert tables (`.expert_bpw_x2` / `.expert_codebook_id`) |
@@ -70,7 +80,7 @@ Each quantized tensor `<prefix>` has `kind ∈ {"dense", "moe", "embedding"}` an
 | `<prefix>.scales` | `F32` | `[N]` | `[E, N]` | Effective output row scales (`2^-7` folded) |
 | `<prefix>.signs` | `U32` | `[K/32]` | `[K/32]` (shared) or `[E, K/32]` | Packed 1-bit Rademacher input signs |
 
-- **Stored Dimensions (MUST):** `E >= 1`, `N > 0`, `K > 0`, `N % 32 == 0`, `K % 128 == 0`, `bpw_x2 ∈ {2..12}` (`2` = additive `1.0 bpw` with `codebook_id = 0` and `nwords = 8`).
+- **Stored Dimensions (MUST):** `E >= 1`, `N > 0`, `K > 0`, `N % 32 == 0`, `K % 128 == 0`, `bpw_x2 ∈ {2..16}` (`2` = additive `1.0 bpw` with `codebook_id = 0` and `nwords = 8`).
 - **Representable Bounds (Implementation Note):** Native readers use signed 32-bit kernel dimensions (`E, N, K < 2^31`, i.e., `E <= 2,147,483,647`, `n_rt = N/32 <= floor((2^31 - 1)/32) = 67,108,863`, `n_cb = K/8 <= floor((2^31 - 1)/8) = 268,435,455`) and **SHOULD** compute all expected tensor byte spans and allocation sizes with overflow-checked 64-bit arithmetic before allocating memory or dispatching kernels.
 - **Padding & Trimming (`orig_shape`):** When a natural weight shape `[orig_N, orig_K]` or `[E, orig_N, orig_K]` is not aligned to `(32, 128)`, writers zero-pad rows/columns to `N = ceil(orig_N / 32) * 32` and `K = ceil(orig_K / 128) * 128`, set `scales[..., orig_N:] = 0.0`, and record `"orig_shape": [orig_N, orig_K]` (or `[E, orig_N, orig_K]`). Readers **MUST** reject `orig_shape` outside `(0, N] × (0, K]` (or `orig_E != E`) and **MUST** trim reconstructed weights/outputs to `orig_shape`. When omitted, `orig_shape` equals the padded shape.
 - **Input Sign Sharing (`signs_alias`):** Multiple projections in the **same shard** sharing identical `signs` **MAY** omit `<prefix>.signs` and map `<prefix> -> "<canonical_prefix>.signs"` in the shard's `__metadata__["signs_alias_json"]` (mirrored identically as `"signs_alias"` in `utq_config.json`; see §2.1). Every `signs_alias` target **MUST** resolve inside the same shard to an existing `U32` tensor of valid shape `[K/32]` (or `[E, K/32]` for MoE); broken, cross-shard, wrong-dtype, wrong-shape, or manifest-mismatched aliases **MUST** be rejected.
@@ -95,7 +105,7 @@ tw_ring[nwords + 1] = 0
 tw_ring[nwords + 2] = 0
 ```
 
-For each `lane ∈ 0..31`, compute the starting bit offset and 64-bit unsigned little-endian window:
+For `bpw_x2 <= 12` and each `lane ∈ 0..31`, compute the starting bit offset and 64-bit unsigned little-endian window:
 
 ```text
 b0    = 16 + 4 * lane * bpw_x2 + k_even
@@ -116,6 +126,11 @@ This is the exact inverse of the right-shift tail-biting state recurrence `s_i =
 
 ### 4.2 Codebook Hash & Canonical Signed `int8` LUTs
 
+For `rate_high`, the lane can span 72 bits. Extract each pair independently using
+`pos = b0 + pair * bpw_x2`, `i = pos >> 5` and
+`window = (tw_ring[i] | (tw_ring[i + 1] << 32)) >> (pos & 31)` in unsigned 64-bit arithmetic.
+The states are `window & 0xffff` and `(window >> k_odd) & 0xffff`.
+
 Each 16-bit state `s` maps to a signed `int8` code `q ∈ [-127, +127]` via:
 
 ```text
@@ -123,15 +138,15 @@ h = ((s * 0x6B859E4D) & 0xFFFFFFFF) >> shift
 q = LUT[codebook_id][h]
 ```
 
-There are exactly **3** frozen canonical signed `int8` codebooks and **16** valid `(codebook_id, bpw_x2)` pairs (`15` core `1.5–6.0 bpw` pairs plus additive `(0, 2)` at `1.0 bpw`):
+There are exactly **3** frozen canonical signed `int8` codebooks and **24** valid `(codebook_id, bpw_x2)` pairs (`15` core `1.5–6.0 bpw` pairs plus additive `(0, 2)` at `1.0 bpw` and eight high-precision pairs):
 
 | `codebook_id` | Name | Entries (`int8`) | `shift` | Valid `bpw_x2` | Byte Offset in `spec/luts.bin` | SHA-256 of Canonical Bytes |
 |---:|---|---:|---:|---|---:|---|
 | `0` | `gauss128_i8` | `128` | `25` | `2, 3, 4, 5, 6, 7` (`1.0–3.5 bpw`; `2` additive via `"rate_1p0"`) | `0..128` | `aa6c06926a77149c7b67b85133a65713c8d2236701877be30701b06b589a43e9` |
-| `1` | `gauss512_i8` | `512` | `23` | `8, 9, 10, 11, 12` (`4.0–6.0 bpw`) | `128..640` | `78d6360ee930903895b2d4951be44af853634b3cb0123cd5ba91257684a27b79` |
-| `2` | `gauss1024_i8` | `1024` | `22` | `8, 9, 10, 11, 12` (`4.0–6.0 bpw`) | `640..1664` | `2dc4ad45759e26f61077cff63e76155ccb91b79e3a8b284a8b5dc4e0c46a6fee` |
+| `1` | `gauss512_i8` | `512` | `23` | `8..16` (`4.0–8.0 bpw`) | `128..640` | `78d6360ee930903895b2d4951be44af853634b3cb0123cd5ba91257684a27b79` |
+| `2` | `gauss1024_i8` | `1024` | `22` | `8..16` (`4.0–8.0 bpw`) | `640..1664` | `2dc4ad45759e26f61077cff63e76155ccb91b79e3a8b284a8b5dc4e0c46a6fee` |
 
-The literal normative byte tables are shipped in [`spec/luts.bin`](spec/luts.bin) (`1664` bytes, verified by [`spec/luts.sha256`](spec/luts.sha256)). Readers **MUST** reject unknown `codebook_id`, `bpw_x2 ∉ {2..12}`, or invalid `(codebook_id, bpw_x2)` pairs (including `(1, 2)` and `(2, 2)`).
+The literal normative byte tables are shipped in [`spec/luts.bin`](spec/luts.bin) (`1664` bytes, verified by [`spec/luts.sha256`](spec/luts.sha256)). Readers **MUST** reject unknown `codebook_id`, `bpw_x2 ∉ {2..16}`, or invalid `(codebook_id, bpw_x2)` pairs (including `(1, 2)` and `(2, 2)`).
 
 ### 4.3 Rotated Weight Plane, `signs`, and Orthonormal `FWHT-128`
 
@@ -222,11 +237,11 @@ Conformant readers are verified against `conformance/vectors/v1/` via `python3 c
 - **Level 1 (Exact Bit-Plane):**
   - `q` byte layout: full padded shape `[N_pad, K_pad]` (`dense`/`embedding`) or `[E, N_pad, K_pad]` (`moe`), C-contiguous row-major order, signed 8-bit two's-complement (`int8`).
   - `W_rot` byte layout: full padded shape `[N_pad, K_pad]` (or `[E, N_pad, K_pad]`), C-contiguous row-major order, little-endian IEEE-754 `float32`, with negative zero (`-0.0`, `0x80000000`) canonicalized to positive zero (`+0.0`, `0x00000000`) on all zero entries and padded rows (`r >= orig_N` where `scales[r] = +0.0`).
-  - SHA-256 digests of both `q` and `W_rot` **MUST** match the golden digests bit-for-bit across all 16 `(codebook_id, bpw_x2)` pairs and structural edge cases.
+  - SHA-256 digests of both `q` and `W_rot` **MUST** match the golden digests bit-for-bit across the 16 frozen `(codebook_id, bpw_x2)` pairs and structural edge cases.
 - **Level 2 (Numerical MatVec / Lookup):**
   - **FP32 / FP64 Reference Decoders** (`utq_v1.h`, `utq_decode_ref.py`, `utq.decode` FP32): decoded `y = W @ x` and embedding lookups **MUST** agree with the FP64 reference oracle within `rtol = 1e-4, atol = 1e-5` (FP32) or `rtol = 1e-11, atol = 1e-11` (FP64).
   - **BF16-Activation Hardware Kernels** (CUDA / Metal kernels that round `x_rot` to `BF16` or `FP16` prior to GEMV/MMA): outputs **MUST** agree with the FP64 reference oracle within `rtol = 2e-2, atol = 2e-2` (on FP32 inputs), or within `rtol = 1e-3, atol = 1e-3` when compared against the exact BF16-rounded-`x_rot` reference.
-- **Level 3 (Fail-Closed Rejection):** Readers **MUST** reject every negative vector (`negative/`): unknown `codebook_id`, `bpw_x2 ∉ {2..12}`, invalid `(codebook_id, bpw_x2)` pair (including `(1, 2)` and `(2, 2)`), manifest-only and shard-level `min_reader_version > 1`, manifest-only and shard-level unknown `required_features`, truncated payload, broken or wrong-dtype `signs_alias`, out-of-range `orig_shape`, `codebook_map_json` vs. `codebook_id` conflict, `bpw_x2` vs. trellis width mismatch, shard path traversal, and invalid frozen ABI flags.
+- **Level 3 (Fail-Closed Rejection):** Readers **MUST** reject every negative vector (`negative/`): unknown `codebook_id`, `bpw_x2 ∉ {2..16}`, invalid `(codebook_id, bpw_x2)` pair (including `(1, 2)` and `(2, 2)`), manifest-only and shard-level `min_reader_version > 1`, manifest-only and shard-level unknown `required_features`, truncated payload, broken or wrong-dtype `signs_alias`, out-of-range `orig_shape`, `codebook_map_json` vs. `codebook_id` conflict, `bpw_x2` vs. trellis width mismatch, shard path traversal, and invalid frozen ABI flags.
 
 ---
 

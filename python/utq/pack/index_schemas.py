@@ -11,7 +11,7 @@ import struct
 from typing import Any, Sequence
 
 from .._core.compat import resolve_source_shard_geometry
-from .constants import valid_bpw_codebook
+from .constants import UTQ_FEATURE_RATE_HIGH, valid_bpw_codebook
 
 UTQ_STATS_SCHEMA = "utq.stats.v1"
 UTQ_INDEX_SCHEMA = "utq.index.v1"
@@ -19,10 +19,7 @@ UTQ_RECIPE_SCHEMA = "utq.recipe.v1"
 UTQ_ROUTER_PROFILE_SCHEMA = "utq.router_profile.v1"
 
 VALID_STATS_METRIC_SOURCES = frozenset({
-    "scale_energy_proxy",
-    "weight_error",
-    "hessian_weighted_error",
-    "encoder_measurement",
+    "scale_energy_proxy", "weight_error", "hessian_weighted_error", "encoder_measurement",
 })
 VALID_RECIPE_METRIC_SOURCES = VALID_STATS_METRIC_SOURCES | frozenset({"analytic_fallback"})
 
@@ -42,11 +39,7 @@ def validate_safe_shard_filename(filename: Any, label: str = "filename") -> str:
     if not isinstance(filename, str) or not filename:
         raise ValueError(f"{label}: shard filename must be a non-empty string, got {filename!r}")
     if (
-        "/" in filename
-        or "\\" in filename
-        or ".." in filename
-        or "\x00" in filename
-        or ":" in filename
+        any(token in filename for token in ("/", "\\", "..", "\x00", ":"))
         or not _SAFE_SHARD_NAME_RX.fullmatch(filename)
     ):
         raise ValueError(f"{label}: unsafe shard filename {filename!r} (must be a plain .safetensors basename)")
@@ -219,15 +212,13 @@ def validate_stats_doc(doc: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError("utq_stats document must be a JSON object")
     if doc.get("schema_version") != UTQ_STATS_SCHEMA:
-        raise ValueError(
-            f"Unsupported stats schema_version={doc.get('schema_version')!r} (expected {UTQ_STATS_SCHEMA!r})"
-        )
+        raise ValueError(f"Unsupported stats schema_version={doc.get('schema_version')!r}, expected {UTQ_STATS_SCHEMA}")
+    if "ref_mode" in doc and doc["ref_mode"] != "source":
+        raise ValueError("utq_stats.ref_mode must be 'source'")
     _require_sha64(doc.get("compat_fingerprint"), "compat_fingerprint")
     msrc = doc.get("metric_source")
     if not isinstance(msrc, str) or msrc not in VALID_STATS_METRIC_SOURCES:
-        raise ValueError(
-            f"utq_stats.metric_source={msrc!r} must be one of {sorted(VALID_STATS_METRIC_SOURCES)}"
-        )
+        raise ValueError(f"utq_stats.metric_source={msrc!r} must be one of {sorted(VALID_STATS_METRIC_SOURCES)}")
     layers = doc.get("layers")
     if not isinstance(layers, dict) or not layers:
         raise ValueError("utq_stats.layers must be a non-empty object")
@@ -247,6 +238,14 @@ def validate_stats_doc(doc: dict[str, Any]) -> dict[str, Any]:
                 tbe = pinfo["trellis_bytes_per_expert"]
                 if isinstance(tbe, bool) or not isinstance(tbe, int) or tbe <= 0:
                     raise ValueError(f"utq_stats {pkey!r}: trellis_bytes_per_expert must be positive int")
+            if "H_err" in pinfo or "moe_hits" in pinfo:
+                err, hits = pinfo.get("H_err"), pinfo.get("moe_hits")
+                if not isinstance(err, list) or not isinstance(hits, list) or len(err) != len(hits):
+                    raise ValueError("Expected paired per-expert H_err and moe_hits arrays")
+                if any(type(x) not in (float, int) or not math.isfinite(x) or x < 0 for x in err):
+                    raise ValueError("Invalid H_err ratio")
+                if len(err) != num_experts or any(type(x) is not int or not 0 <= x <= 0xFFFFFFFF for x in hits):
+                    raise ValueError("Invalid expert count or moe_hits")
             if "expert_hits_u32_b64" in pinfo:
                 decode_u32_b64(pinfo["expert_hits_u32_b64"], expected_len=num_experts)
             for arr_key in ("h_err_f16_b64", "snr_db_f16_b64", "norm2_f16_b64"):
@@ -313,8 +312,7 @@ def validate_index_doc(doc: dict[str, Any], *, allow_local: bool = True) -> dict
     for i, d in enumerate(sources):
         if not isinstance(d, dict):
             raise ValueError(f"utq_index.sources[{i}] must be an object")
-        rx2 = int(d.get("bpw_x2", -1))
-        cb = int(d.get("codebook_id", -1))
+        rx2, cb = int(d.get("bpw_x2", -1)), int(d.get("codebook_id", -1))
         if not valid_bpw_codebook(rx2, cb):
             raise ValueError(f"utq_index.sources[{i}]: invalid (bpw_x2={rx2}, codebook_id={cb})")
         if (rx2, cb) in seen_pairs:
@@ -333,12 +331,14 @@ def validate_index_doc(doc: dict[str, Any], *, allow_local: bool = True) -> dict
                 )
         _validate_source_entry(d, f"utq_index.sources[{i}]", allow_local=allow_local)
 
-    if "stats_metric_source" in doc and doc["stats_metric_source"] is not None:
+    features = doc.get("required_features", [])
+    if not isinstance(features, list) or (UTQ_FEATURE_RATE_HIGH in features) != any(r >= 13 for r, _ in seen_pairs):
+        raise ValueError("utq_index.required_features must declare rate_high exactly for high precision sources")
+    if doc.get("stats_metric_source") is not None:
         if doc["stats_metric_source"] not in VALID_STATS_METRIC_SOURCES:
             raise ValueError(f"utq_index.stats_metric_source={doc['stats_metric_source']!r} is invalid")
 
-    raw_sstats = doc.get("source_stats")
-    if raw_sstats is not None:
+    if (raw_sstats := doc.get("source_stats")) is not None:
         _validate_index_source_stats(raw_sstats, sources)
 
     base_comps = doc.get("base_components")
