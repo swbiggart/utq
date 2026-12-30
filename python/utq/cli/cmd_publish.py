@@ -17,11 +17,14 @@ from .._cli_util import CliUsageError, add_debug_flag
 from .._core.paths import (
     _walk_check_no_symlinks, assert_contained_file, read_safetensors_header, unique_object, write_json_atomic,
 )
-from ..pack import decode_f16_b64, decode_u8_b64, decode_u32_b64, verify_utq_dir
+from ..pack import (
+    UTQ_RECIPE_SCHEMA, decode_f16_b64, decode_u8_b64, decode_u32_b64, validate_recipe_doc, verify_utq_dir,
+)
 from ..pack.constants import UTQ_COMPLETE_META_FILES
 from .plan_replay import contains_private_text, sanitize_public_value
 
 _RECIPE = "utq_recipe.json"
+_IGNORED_LOCAL_STATE = frozenset({"utq_mix_state.json"})
 _SCHEMA = "utq.convert_recipe.v1"
 _REQUIRED = {"utq_config.json", "model.safetensors.index.json", "utq_plan.json"}
 _METADATA = _REQUIRED.union(UTQ_COMPLETE_META_FILES, {"pv_tuning_manifest.json"})
@@ -119,6 +122,24 @@ def write_recipe(root: Path, ctx: dict) -> None:
 
 def check_recipe(root: Path) -> dict:
     recipe = _object(root, _RECIPE)
+    if recipe.get("schema_version") == UTQ_RECIPE_SCHEMA:
+        from ..index._joint_schema import validate_joint_plan_entry
+
+        rec_sha = recipe.get("recipe_sha256")
+        if not isinstance(rec_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", rec_sha):
+            raise ValueError("utq_recipe.recipe_sha256 is required for utq.recipe.v1 checkpoints")
+        validate_recipe_doc(recipe, allow_local=False, allow_redacted=True)
+        validate_joint_plan_entry(recipe.get("joint_plan"), allow_local=False)
+        cfg = _object(root, "utq_config.json")
+        cfg_rsha = cfg.get("recipe_sha256")
+        if cfg_rsha is not None and cfg_rsha != rec_sha:
+            raise ValueError(
+                f"utq_config.json recipe_sha256 mismatch (config={cfg_rsha!r}, recipe={rec_sha!r})"
+            )
+        result = verify_utq_dir(root, strict_utq=True, verify_hashes=True)
+        if not result.get("ok"):
+            raise ValueError(f"Checkpoint verification failed: {result.get('errors')}")
+        return cfg
     if recipe.get("schema") != _SCHEMA:
         raise ValueError("Expected a conversion recipe. Use utq mix for index recipes.")
     if recipe.get("recipe_sha256") != _recipe_sha256(recipe):
@@ -140,11 +161,13 @@ def check_recipe(root: Path) -> dict:
 def _cmd_reproduce(args: argparse.Namespace) -> int:
     root = checkpoint_path(args.model)
     config = check_recipe(root)
+    rec = _object(root, _RECIPE)
+    schema = rec.get("schema") or rec.get("schema_version") or _SCHEMA
     count = len(config["shard_sha256"])
     if args.json:
-        print(json.dumps({"ok": True, "shards_checked": count, "scope": "artifact", "schema": _SCHEMA}))
+        print(json.dumps({"ok": True, "shards_checked": count, "scope": "artifact", "schema": schema}))
     else:
-        print(f"Verified conversion metadata and {count} shard SHA-256 digests. No re-encoding.")
+        print(f"Verified recipe metadata and {count} shard SHA-256 digests. No re-encoding.")
     return 0
 
 
@@ -336,6 +359,7 @@ def _publication_files(root: Path) -> tuple[list[str], dict]:
     for item in entries:
         if not item.is_file():
             raise CliUsageError(f"Unexpected directory, link or special file: {item.name}")
+    entries = [p for p in entries if p.name not in _IGNORED_LOCAL_STATE]
     names = {p.name for p in entries}
     state = _file_state(root, names)
     config = _object(root, "utq_config.json")
@@ -393,7 +417,8 @@ def _upload(root: Path, dest: str, files: list[str], state: dict, *, public: boo
     from ..index.publish import _assert_repo_visibility_safe
 
     operations = [CommitOperationAdd(path_in_repo=n, path_or_fileobj=str(root / n)) for n in files]
-    expected = {**_object(root, _RECIPE)["metadata_sha256"], **_object(root, "utq_config.json")["shard_sha256"]}
+    recipe_doc = _object(root, _RECIPE)
+    expected = {**(recipe_doc.get("metadata_sha256") or {}), **_object(root, "utq_config.json")["shard_sha256"]}
     digests = {op.path_in_repo: op.upload_info.sha256.hex() for op in operations}
     for name, sha in expected.items():
         if digests.get(name) != sha:

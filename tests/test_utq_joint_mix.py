@@ -614,24 +614,34 @@ class TestUtqJointMix(unittest.TestCase):
             # Security/pinning guards on joint_plan recipes
             from utq.index._carrier import _copy_aux_shard_file
             from utq.index.publish import publish_recipe_to_hf
+            from utq.pack import canonical_json_sha256
 
             rec_joint = json.loads((out_json / "utq_recipe.json").read_text(encoding="utf-8"))
-            with self.assertRaises(ValueError):
-                publish_recipe_to_hf(rec_joint, "org/nope", dry_run=True, base_manifest_sha256="3" * 64)
-            with self.assertRaises(ValueError):
-                mix_from_recipe(rec_joint, root / "out_allow_local_false", allow_local=False, finalize=False, no_tui=True, quiet=True)
-            with self.assertRaises(ValueError):
-                mix_from_recipe(rec_joint, root / "out_loc_ckpt", local_checkpoint_dir=out_json, finalize=True, base_manifest_sha256="3" * 64, no_tui=True, quiet=True)
+            self.assertNotIn("local_dir", json.dumps(rec_joint))
+            self.assertNotIn(str(d_50), json.dumps(rec_joint))
+            rj = json.loads(json.dumps(rec_joint))
+            rj.pop("provenance_only", None)
+            rj.pop("recipe_sha256", None)
+            src_map = {"r3_cb0": s_r3, "r4_cb0": s_r4, "r6_cb0": s_r6}
+            [sd.update(source_kind="local", local_dir=str(src_map[dk])) for dk, sd in rj["sources"].items()]
+            [dinfo.update(local_dir=str(d_50)) for dinfo in rj["joint_plan"]["dense_donors"].values()]
+            [rj["joint_plan"][f].update(path=str(d_50 / f"model-utq-{f}.safetensors")) for f in ("embed", "lm_head") if isinstance(rj["joint_plan"].get(f), dict)]
+            rj["recipe_sha256"] = canonical_json_sha256(rj)
+            with self.assertRaisesRegex(ValueError, "does not yet support joint_plan"):
+                publish_recipe_to_hf(rj, "org/nope", dry_run=True, base_manifest_sha256="3" * 64)
+            with self.assertRaisesRegex(ValueError, "source_kind='local' is forbidden"):
+                mix_from_recipe(rj, root / "out_allow_local_false", allow_local=False, finalize=False, no_tui=True, quiet=True)
+            with self.assertRaisesRegex(ValueError, "local_checkpoint_dir cannot be combined with joint_plan"):
+                mix_from_recipe(rj, root / "out_loc_ckpt", local_checkpoint_dir=out_json, finalize=True, base_manifest_sha256="3" * 64, no_tui=True, quiet=True)
 
             # Rewritten aux donor & invalid safetensors rejected atomically
-            aux_src = d_50 / "model-utq-embed.safetensors"
-            tampered_dir = root / "aux_tampered"
+            aux_src, tampered_dir = d_50 / "model-utq-embed.safetensors", root / "aux_tampered"
             tampered_dir.mkdir()
             with self.assertRaises(ValueError):
                 _copy_aux_shard_file(
-                    aux_src, "model-utq-embed.safetensors", tampered_dir,
-                    expected_filenames=set(), expected_paths=[], expected_shas={},
-                    expected_size_bytes=aux_src.stat().st_size, expected_sha256="0" * 64,
+                    aux_src, "model-utq-embed.safetensors", tampered_dir, expected_filenames=set(),
+                    expected_paths=[], expected_shas={}, expected_size_bytes=aux_src.stat().st_size,
+                    expected_sha256="0" * 64,
                 )
             bad_aux = root / "bad_embed.safetensors"
             bad_aux.write_bytes(b"not-a-safetensors-file")
@@ -641,30 +651,23 @@ class TestUtqJointMix(unittest.TestCase):
                     expected_filenames=set(), expected_paths=[], expected_shas={},
                 )
             self.assertFalse((tampered_dir / "model-utq-embed.safetensors").exists())
-
-            # Tampered dense donor layer_shas rejected
             rec_bad_dense = json.loads(json.dumps(rec_joint))
             for dinfo in rec_bad_dense["joint_plan"]["dense_donors"].values():
                 if dinfo.get("layer_shas"):
                     dinfo["layer_shas"] = {k: "0" * 64 for k in dinfo["layer_shas"]}
             with self.assertRaises(ValueError):
                 mix_from_recipe(rec_bad_dense, root / "out_bad_dense", finalize=False, no_tui=True, quiet=True)
-
-            # Unpinned local embed/lm_head and dense donors fail closed
             from utq.index._carrier import _resolve_joint_carrier_plan, _resolve_joint_carrier_shas
-
             rec_unpinned_aux = json.loads(json.dumps(rec_joint))
             for field in ("embed", "lm_head"):
-                if isinstance(rec_unpinned_aux["joint_plan"].get(field), dict) and rec_unpinned_aux["joint_plan"][field].get("path"):
+                if isinstance(rec_unpinned_aux["joint_plan"].get(field), dict):
+                    rec_unpinned_aux["joint_plan"][field]["path"] = str(d_50 / f"model-utq-{field}.safetensors")
                     rec_unpinned_aux["joint_plan"][field].pop("sha256", None)
                     break
             with self.assertRaisesRegex(ValueError, "missing required sha256/size_bytes pin"):
                 _resolve_joint_carrier_plan(rec_unpinned_aux, allow_local=True)
-
             rec_unpinned_dense = json.loads(json.dumps(rec_joint))
-            for dinfo in rec_unpinned_dense["joint_plan"]["dense_donors"].values():
-                if dinfo.get("local_dir"):
-                    dinfo.pop("layer_shas", None)
+            [dinfo.update(local_dir=str(d_50)) or dinfo.pop("layer_shas", None) for dinfo in rec_unpinned_dense["joint_plan"]["dense_donors"].values()]
             with self.assertRaisesRegex(ValueError, "missing required layer_shas pin"):
                 _resolve_joint_carrier_shas(rec_unpinned_dense)
 

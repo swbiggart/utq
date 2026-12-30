@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from ..pack.index_schemas import budget_component_warnings
+from ._joint_schema import validate_joint_plan_entry
 from ..pack import (
     UTQ_RECIPE_SCHEMA,
     canonical_json_sha256,
@@ -22,6 +23,160 @@ _SAFE_NOTE_RX = re.compile(r"[A-Za-z0-9 _.,;!?()+\-%=]{1,256}")
 _HEX64_RX = re.compile(r"[0-9a-f]{64}")
 _WFP_RX = re.compile(r"(?:[0-9a-f]{16,64}|empty)")
 _COMPAT_REV_RX = re.compile(r"(?:utq-compat|sha256):[0-9a-f]{16,64}")
+_REMOTE_URL_RX = re.compile(r"\b(?:https?|s3|hf)://(?![/?#])[^\s<>\"',;|()\[\]{}]+", re.I)
+_LOCAL_ABS_PATH_RX = re.compile(
+    r"(?:(?<![\w.:/])/(?:[\w.-]+/)+[\w.-]*|(?:^|[\s\"'(])~/[\w.-]+|file:///|[A-Za-z]:[\\/]|\\\\[\w.-]+\\)",
+    re.I,
+)
+_CANONICAL_AUX_NAMES = {
+    "embed": "model-utq-embed.safetensors",
+    "lm_head": "model-utq-lm_head.safetensors",
+}
+
+
+def _require_int_field(mapping: dict[str, Any], key: str, label: str) -> int:
+    if key not in mapping or isinstance(mapping[key], bool):
+        raise ValueError(f"{label}: missing required integer field {key!r}")
+    try:
+        return int(mapping[key])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}: invalid integer field {key!r}={mapping[key]!r}") from exc
+
+
+def _assert_no_local_paths(value: Any, path: str = "$") -> None:
+    """Fail closed if any sanitized recipe key or string contains a local filesystem path."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _assert_no_local_paths(k, f"{path}.<key>")
+            _assert_no_local_paths(v, f"{path}.{k}")
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            _assert_no_local_paths(v, f"{path}[{i}]")
+    elif isinstance(value, str):
+        text = _REMOTE_URL_RX.sub(" ", value) if "://" in value else value
+        if _LOCAL_ABS_PATH_RX.search(text):
+            raise ValueError(f"Refusing local path in sanitized recipe at {path}: {value!r}")
+
+
+def _sanitize_joint_plan(jp: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Allowlist `joint_plan` metadata, stripping local donor paths while keeping rates and SHA-256 pins."""
+    had_local = False
+    out: dict[str, Any] = {}
+    if isinstance(jp.get("dense_donors"), dict):
+        clean_donors: dict[str, dict[str, Any]] = {}
+        for dkey, dinfo in sorted(jp["dense_donors"].items()):
+            safe_dk = _require_safe_key(dkey, "joint_plan.dense_donors")
+            if not isinstance(dinfo, dict):
+                raise ValueError(f"joint_plan.dense_donors[{safe_dk}]: expected mapping")
+            raw_ldir = dinfo.get("local_dir")
+            if isinstance(raw_ldir, str) and raw_ldir.strip():
+                had_local = True
+            elif raw_ldir is not None:
+                raise ValueError(f"joint_plan.dense_donors[{safe_dk}].local_dir: expected string or null")
+            entry: dict[str, Any] = {
+                "bpw_x2": _require_int_field(dinfo, "bpw_x2", f"joint_plan.dense_donors[{safe_dk}]"),
+                "codebook_id": _require_int_field(dinfo, "codebook_id", f"joint_plan.dense_donors[{safe_dk}]"),
+            }
+            if isinstance(dinfo.get("layer_shas"), dict):
+                lshas: dict[str, str] = {}
+                for lk, sha in sorted(
+                    dinfo["layer_shas"].items(),
+                    key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+                ):
+                    safe_lk = _require_safe_key(lk, f"joint_plan.dense_donors[{safe_dk}].layer_shas")
+                    if not isinstance(sha, str) or not _HEX64_RX.fullmatch(sha):
+                        raise ValueError(
+                            f"joint_plan.dense_donors[{safe_dk}].layer_shas[{safe_lk}]: invalid sha256={sha!r}"
+                        )
+                    lshas[safe_lk] = sha
+                entry["layer_shas"] = lshas
+            if isinstance(dinfo.get("layer_bpw_x2"), dict):
+                lbpw: dict[str, int] = {}
+                for lk, rx2 in sorted(
+                    dinfo["layer_bpw_x2"].items(),
+                    key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+                ):
+                    safe_lk = _require_safe_key(lk, f"joint_plan.dense_donors[{safe_dk}].layer_bpw_x2")
+                    if isinstance(rx2, bool) or not isinstance(rx2, int) or rx2 <= 0:
+                        raise ValueError(
+                            f"joint_plan.dense_donors[{safe_dk}].layer_bpw_x2[{safe_lk}]: invalid bpw_x2={rx2!r}"
+                        )
+                    lbpw[safe_lk] = rx2
+                entry["layer_bpw_x2"] = lbpw
+            clean_donors[safe_dk] = entry
+        out["dense_donors"] = clean_donors
+    if isinstance(jp.get("layer_dense_donor"), dict):
+        out["layer_dense_donor"] = {
+            _require_safe_key(lk, "joint_plan.layer_dense_donor"): _require_safe_key(
+                dv, f"joint_plan.layer_dense_donor[{lk}]"
+            )
+            for lk, dv in sorted(
+                jp["layer_dense_donor"].items(),
+                key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+            )
+        }
+    if isinstance(jp.get("layer_dense_bytes"), dict):
+        out["layer_dense_bytes"] = {
+            _require_safe_key(lk, "joint_plan.layer_dense_bytes"): int(bv)
+            for lk, bv in sorted(
+                jp["layer_dense_bytes"].items(),
+                key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+            )
+            if not isinstance(bv, bool) and isinstance(bv, int) and bv >= 0
+        }
+    if "has_explicit_dense" in jp:
+        out["has_explicit_dense"] = bool(jp["has_explicit_dense"])
+    for field in ("embed", "lm_head"):
+        ainfo = jp.get(field)
+        if ainfo is None:
+            out[field] = None
+            continue
+        if not isinstance(ainfo, dict):
+            raise ValueError(f"joint_plan.{field}: expected mapping or null")
+        if "key" not in ainfo:
+            raise ValueError(f"joint_plan.{field}: missing required field 'key'")
+        clean_a: dict[str, Any] = {
+            "key": _require_safe_key(ainfo["key"], f"joint_plan.{field}.key"),
+            "bpw_x2": _require_int_field(ainfo, "bpw_x2", f"joint_plan.{field}"),
+            "codebook_id": _require_int_field(ainfo, "codebook_id", f"joint_plan.{field}"),
+            "size_bytes": _require_int_field(ainfo, "size_bytes", f"joint_plan.{field}"),
+        }
+        loss_val = ainfo.get("loss")
+        if loss_val is None:
+            clean_a["loss"] = None
+        elif not isinstance(loss_val, bool) and isinstance(loss_val, (int, float)) and math.isfinite(float(loss_val)):
+            clean_a["loss"] = float(loss_val)
+        sha_val = ainfo.get("sha256")
+        if sha_val is not None and sha_val != "":
+            if not isinstance(sha_val, str) or not _HEX64_RX.fullmatch(sha_val):
+                raise ValueError(f"joint_plan.{field}.sha256: invalid sha256={sha_val!r}")
+            clean_a["sha256"] = sha_val
+        raw_path = ainfo.get("path")
+        raw_fn = ainfo.get("filename")
+        if isinstance(raw_path, str) and raw_path.strip():
+            had_local = True
+            raw_fn = _CANONICAL_AUX_NAMES[field]
+        elif raw_path is not None:
+            raise ValueError(f"joint_plan.{field}.path: expected string or null")
+        if isinstance(raw_fn, str) and raw_fn:
+            if "/" in raw_fn or "\\" in raw_fn or not _is_safe_rel_component_file(raw_fn):
+                raise ValueError(f"joint_plan.{field}.filename: unsafe basename {raw_fn!r}")
+            clean_a["filename"] = raw_fn
+        out[field] = clean_a
+    mr = jp.get("max_rates")
+    out["max_rates"] = None if mr is None else int(mr)
+    if isinstance(jp.get("active_expert_tiers"), list):
+        out["active_expert_tiers"] = [
+            _require_safe_key(t, "joint_plan.active_expert_tiers") for t in jp["active_expert_tiers"]
+        ]
+    for ik in (
+        "dense_bytes_total", "embed_bytes", "lm_head_bytes", "moe_trellis_bytes",
+        "ragged_overhead_bytes", "total_bytes", "target_bytes", "headroom_bytes", "candidates_evaluated",
+    ):
+        iv = jp.get(ik)
+        if not isinstance(iv, bool) and isinstance(iv, int):
+            out[ik] = iv
+    return out, had_local
 
 
 def _require_safe_key(raw: Any, label: str) -> str:
@@ -173,7 +328,7 @@ def _sanitize_layer_entry(lk: str, ls: dict[str, Any], valid_sources: set[str]) 
 def _sanitize_recipe_for_hf(
     recipe: dict[str, Any],
     *,
-    base_manifest_sha: str,
+    base_manifest_sha: str | None = None,
     include_overlay_warnings: bool = True,
 ) -> dict[str, Any]:
     """Rebuild `recipe` strictly from the v1 publish schema allowlist so zero local paths or extra keys leak."""
@@ -190,7 +345,7 @@ def _sanitize_recipe_for_hf(
     else:
         safe_brev = None
 
-    has_local = False
+    has_local = bool(recipe.get("provenance_only") is True)
     raw_sources = recipe.get("sources") or {}
     clean_sources: dict[str, dict[str, Any]] = {}
     for dk, d in sorted(raw_sources.items()):
@@ -216,11 +371,16 @@ def _sanitize_recipe_for_hf(
     clean: dict[str, Any] = {
         "schema_version": UTQ_RECIPE_SCHEMA,
         "base_model": safe_bm,
-        "base_manifest_sha256": base_manifest_sha,
         "compat_fingerprint": compat_fp,
         "sources": clean_sources,
         "layers": clean_layers,
     }
+    if base_manifest_sha:
+        clean["base_manifest_sha256"] = base_manifest_sha
+    if isinstance(recipe.get("joint_plan"), dict):
+        clean_jp, jp_local = _sanitize_joint_plan(recipe["joint_plan"])
+        has_local = has_local or jp_local
+        clean["joint_plan"] = clean_jp
     if safe_brev is not None:
         clean["base_revision"] = safe_brev
     eh_sha = recipe.get("expert_hashes_sha256")
@@ -281,6 +441,8 @@ def _sanitize_recipe_for_hf(
     if comp_warnings:
         clean["warnings"] = list(dict.fromkeys(comp_warnings))
 
+    _assert_no_local_paths(clean)
     validate_recipe_doc(clean, allow_local=False, allow_redacted=has_local)
+    validate_joint_plan_entry(clean.get("joint_plan"), allow_local=False)
     clean["recipe_sha256"] = canonical_json_sha256(clean)
     return clean

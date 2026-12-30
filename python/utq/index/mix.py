@@ -33,11 +33,13 @@ from ._local_base import LocalCheckpointInfo, inspect_local_checkpoint, validate
 from ._local_finalize import (
     assert_disjoint_local_and_output, link_or_copy_file_atomic, stage_and_finalize_local_complete,
 )
+from ._joint_schema import assert_recipe_executable_for_mix
 from ._local_reuse import (
     LayerReadPlan, build_local_layer_read_plan, load_expert_hash_sidecar, read_local_projection_layouts,
 )
 from ._mix_shard import _mix_combined_shard  # noqa: F401
 from ._progress import MixHorizonTUI
+from ._sanitize import _sanitize_recipe_for_hf
 from .range_io import RemoteShardChangedError, close_thread_keepalive_conns
 
 
@@ -233,6 +235,7 @@ def mix_from_recipe(
 
         recipe = json.loads(pathlib.Path(recipe_or_path).expanduser().read_text(encoding="utf-8"))
     validate_recipe_doc(recipe, allow_local=allow_local, allow_redacted=False)
+    assert_recipe_executable_for_mix(recipe)
     recipe_sha = _recipe_canonical_sha(recipe)
     compat_fp = str(recipe["compat_fingerprint"])
     sources = recipe["sources"]
@@ -245,9 +248,7 @@ def mix_from_recipe(
     if local_checkpoint_dir is not None:
         jp = recipe.get("joint_plan")
         if isinstance(jp, dict) and (jp.get("has_explicit_dense") or jp.get("embed") is not None or jp.get("lm_head") is not None):
-            raise ValueError(
-                "local_checkpoint_dir cannot be combined with joint_plan recipes containing explicit dense/embed/lm_head donors."
-            )
+            raise ValueError("local_checkpoint_dir cannot be combined with joint_plan recipes containing explicit dense/embed/lm_head donors.")
         if dense_carrier_dir is not None:
             raise ValueError("Cannot combine local_checkpoint_dir with dense_carrier_dir")
         if base_dir is not None:
@@ -557,16 +558,21 @@ def mix_from_recipe(
             )
             active_tui.finish_aux("carrier aux")
 
-        write_json_atomic(odir / "utq_recipe.json", recipe)
+        bmsha = eff_base_msha or (str(recipe["base_manifest_sha256"]) if recipe.get("base_manifest_sha256") else None)
+        clean_recipe = _sanitize_recipe_for_hf(recipe, base_manifest_sha=bmsha, include_overlay_warnings=bool(finalize))
+        pkg_recipe_sha = str(clean_recipe["recipe_sha256"])
+        write_json_atomic(odir / "utq_recipe.json", clean_recipe)
         if finalize:
             assert eff_base_msha is not None
             active_tui.start_finalize()
             _check_pre_finalize_shards(odir, expected_filenames, expected_paths)
-            base_rev = str(recipe.get("base_revision") or f"utq-compat:{compat_fp[:16]}")
+            base_rev = str(clean_recipe.get("base_revision") or f"utq-compat:{compat_fp[:16]}")
             extra_cfg: dict[str, Any] = {
-                "base_model": str(recipe.get("base_model") or ""), "compat_fingerprint": compat_fp,
-                "recipe_sha256": recipe_sha, "base_manifest_sha256": eff_base_msha,
+                "base_model": str(clean_recipe.get("base_model") or ""), "compat_fingerprint": compat_fp,
+                "recipe_sha256": pkg_recipe_sha, "base_manifest_sha256": eff_base_msha,
             }
+            if recipe_sha != pkg_recipe_sha:
+                extra_cfg["input_recipe_sha256"] = recipe_sha
             finalize_utq_dir(
                 odir, model_dir=eff_base_dir, base_revision=base_rev,
                 expected_layers=exp_lids, extra_config=extra_cfg,

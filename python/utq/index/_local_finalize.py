@@ -197,11 +197,11 @@ def stage_and_finalize_local_complete(
 
     base_rev = str(
         local_info.utq_config.get("base_revision")
-        or recipe.get("base_revision")
+        or clean_recipe.get("base_revision")
         or f"sha256:{local_info.base_manifest_sha256[:16]}"
     )
     extra_cfg: dict[str, Any] = {
-        "base_model": str(local_info.utq_config.get("base_model") or recipe.get("base_model") or ""),
+        "base_model": str(local_info.utq_config.get("base_model") or clean_recipe.get("base_model") or ""),
         "compat_fingerprint": compat_fp,
         "recipe_sha256": packaged_recipe_sha,
     }
