@@ -17,6 +17,6 @@ include spec/utq.release.v1.schema.json
 recursive-include conformance *
 recursive-include python *.py *.md
 recursive-include reference *.py
-recursive-include tests *.py *.cpp *.cu
+recursive-include tests *.py *.cpp *.cu *.cuh
 exclude tests/bench_cuda_reconstruction.cu
 global-exclude __pycache__ *.py[cod] .DS_Store *.so *.dylib *.metallib

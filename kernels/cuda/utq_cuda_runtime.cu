@@ -589,6 +589,27 @@ static bool dispatch_moe_gu_swiglu_pair(
     }
 }
 
+template <bool DOWN>
+static bool launch_moe_group_decode(
+    cudaStream_t st, const CudaProj& pr, const CudaProj* up, const __nv_bfloat16* x,
+    const uint32_t* ids, const int4* groups, float* part, float* out, const int8_t* const lut[3],
+    int slots, int x_div, int split_k, uint32_t act_mode = 0, float limit = 0.0f, float beta = 0.0f
+) {
+    if (!pr.d_e_rate_cb) {
+        if (utq_pair_bit(pr.cb_id, pr.rate_x2) < 0) return false;
+    } else if (pr.pair_mask == 0u) {
+        return false;
+    }
+    // H and I are both projection input dimensions, padded to multiples of 128.
+    const dim3 grid(pr.N / (DOWN ? 64 : 32), slots, split_k);
+    const uint8_t tag = static_cast<uint8_t>((pr.cb_id << 5) | pr.rate_x2);
+    utq_moe_group_decode_kernel<DOWN><<<grid, DOWN ? 128 : 256, 0, st>>>(
+        pr.d_words, pr.d_srow, up ? up->d_words : nullptr, up ? up->d_srow : nullptr,
+        x, ids, groups, part, out, lut[0], lut[1], lut[2], int(pr.N), int(pr.K), int(pr.E),
+        slots, x_div, split_k, pr.d_e_rate_cb, pr.d_e_word_off, tag, act_mode, limit, beta);
+    return true;
+}
+
 static bool dispatch_moe_gu_swiglu(
     cudaStream_t st,
     const CudaProj& gpr, const CudaProj& upr,
@@ -596,9 +617,14 @@ static bool dispatch_moe_gu_swiglu(
     float* d_part, float* d_act, const int8_t* const d_li8[3],
     int n_slots, int x_div, int split_k,
     uint32_t act_mode, float swiglu_limit, float linear_beta,
-    const uint16_t* d_xraw = nullptr, const uint32_t* d_su = nullptr
+    const uint16_t* d_xraw, const uint32_t* d_su, const int4* groups
 ) {
-    if (!gpr.d_e_rate_cb) {
+    if (groups) {
+        if (!launch_moe_group_decode<false>(st, gpr, &upr, d_xrot, d_eids, groups, d_part, d_act, d_li8,
+                                            n_slots, x_div, split_k, act_mode, swiglu_limit, linear_beta)) {
+            return false;
+        }
+    } else if (!gpr.d_e_rate_cb) {
         if (!dispatch_moe_gu_swiglu_pair(
                 st, gpr.cb_id, gpr.rate_x2, gpr, upr, d_xrot, d_eids, d_part, d_act, d_li8,
                 n_slots, x_div, split_k, act_mode, swiglu_limit, linear_beta, d_xraw, d_su, 1u)) {
@@ -750,9 +776,14 @@ static bool dispatch_moe_down(
     const __nv_bfloat16* d_drot, const uint32_t* d_eids,
     float* d_part, float* d_sout, const int8_t* const d_li8[3],
     int n_slots, int split_k,
-    const float* d_act_f32 = nullptr, const uint32_t* d_su = nullptr
+    const float* d_act_f32, const uint32_t* d_su, const int4* groups
 ) {
-    if (!pr.d_e_rate_cb) {
+    if (groups) {
+        if (!launch_moe_group_decode<true>(st, pr, nullptr, d_drot, d_eids, groups, d_part, d_sout, d_li8,
+                                           n_slots, 1, split_k)) {
+            return false;
+        }
+    } else if (!pr.d_e_rate_cb) {
         if (!dispatch_moe_down_pair(
                 st, pr.cb_id, pr.rate_x2, pr, d_drot, d_eids, d_part, d_sout, d_li8,
                 n_slots, split_k, d_act_f32, d_su, 1u)) {
@@ -4214,6 +4245,11 @@ extern "C" int utq_cuda_dense_dims_ex(
     return 0;
 }
 
+static bool moe_group_decode_enabled() {
+    const char* value = std::getenv("UTQ_CUDA_MOE_GROUP_DECODE");
+    return !value || std::strcmp(value, "0") != 0;
+}
+
 static int select_moe_decode_sk(const UtqCudaCtx* ctx, uint32_t ctas_xy, uint32_t k_dim) {
     const uint32_t n_cb = k_dim >> 3;
     const uint32_t max_k_sk = std::max(1u, std::min(MOE_DECODE_MAX_SK, n_cb >> 7)); // >= 128 col-blocks (1024 K) per split
@@ -4353,6 +4389,7 @@ static int run_moe_dev_impl(
         if (int rc = scope.enter()) return rc;
         const uint32_t chunk_tok = std::max(1u, static_cast<uint32_t>(d.cap_slots / topk));
         const bool can_fuse_gu = lay.can_fuse_gu;
+        const bool group_decode = n_tokens > 2u && moe_group_decode_enabled();
 
         for (uint32_t tok0 = 0u; tok0 < n_tokens; tok0 += chunk_tok) {
             const uint32_t sub_tok   = std::min(chunk_tok, n_tokens - tok0);
@@ -4365,7 +4402,16 @@ static int run_moe_dev_impl(
             float*               sub_y     = d_y_out  ? (d_y_out  + static_cast<size_t>(tok0) * H) : nullptr;
             uint16_t*            sub_ybf16 = d_y_bf16 ? (d_y_bf16 + static_cast<size_t>(tok0) * eff_orig_h) : nullptr;
 
+            // Keep the single-token fused prep and the original Split-K choice for both modes.
+            // The gate scratch is idle for fused gate/up and reusable after the unfused epilogue.
+            const bool fuse_dn_prep = (sub_tok <= 2u && I <= 2048u && lay.down.su_shared != 0u);
+            int4* groups = group_decode && sub_tok > 2u ? reinterpret_cast<int4*>(d.d_gate) : nullptr;
+            auto build_groups = [&]() {
+                utq_moe_group_slots_kernel<<<(sub_slots + 3u) / 4u, 128, 0, st>>>(
+                    sub_eids, int(sub_slots), E, groups);
+            };
             if (can_fuse_gu) {
+                if (groups) build_groups();
                 const int sk_gu = select_moe_decode_sk(ctx, (I >> 5) * sk_slots, H);
                 const bool fuse_gu_prep = (sub_tok == 1u && sub_xbf16 != nullptr && H <= 4096u);
                 if (!fuse_gu_prep) {
@@ -4386,7 +4432,7 @@ static int run_moe_dev_impl(
                         lay.gate, lay.up, d.d_xrot, sub_eids, d.d_part, d.d_act, ctx->d_lut_i8,
                         int(sub_slots), int(topk), sk_gu, act_mode, swiglu_limit, linear_beta,
                         fuse_gu_prep ? reinterpret_cast<const uint16_t*>(sub_xbf16) : nullptr,
-                        fuse_gu_prep ? lay.gate.d_su : nullptr)) {
+                        fuse_gu_prep ? lay.gate.d_su : nullptr, groups)) {
                     return -3;
                 }
             } else {
@@ -4429,8 +4475,8 @@ static int run_moe_dev_impl(
             // 3. Down Prep -> BF16 (fused in-CTA when I <= 2048 & su_shared) + RPT=2 Roofline Down Decode
             const uint32_t dn_ctas_xy = (((H >> 5) + 1u) >> 1) * sk_slots;
             const int sk_dn = select_moe_decode_sk(ctx, dn_ctas_xy, I);
-            const bool fuse_dn_prep = (sub_tok <= 2u && I <= 2048u && lay.down.su_shared != 0u);
             if (!fuse_dn_prep) {
+                if (groups && !can_fuse_gu) build_groups();
                 utq_prep_bf16_su_kernel<<<dim3(I >> 7, (sub_slots + 3u) / 4u), 128, 0, st>>>(
                     reinterpret_cast<const float4*>(d.d_act), lay.down.d_su, sub_eids,
                     d.d_drot, int(I), int(sub_slots), int(lay.down.su_shared), E);
@@ -4438,7 +4484,8 @@ static int run_moe_dev_impl(
             if (!dispatch_moe_down(
                     st,
                     lay.down, d.d_drot, sub_eids, d.d_part, d.d_sout, ctx->d_lut_i8, int(sub_slots), sk_dn,
-                    fuse_dn_prep ? d.d_act : nullptr, fuse_dn_prep ? lay.down.d_su : nullptr)) {
+                    fuse_dn_prep ? d.d_act : nullptr, fuse_dn_prep ? lay.down.d_su : nullptr,
+                    fuse_dn_prep ? nullptr : groups)) {
                 return -3;
             }
 

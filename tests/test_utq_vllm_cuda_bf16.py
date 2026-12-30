@@ -134,6 +134,7 @@ class TestCudaBf16Host(unittest.TestCase):
             "static uint32_t dense_strip_rows(",
             "static uint32_t choose_dense_decode_sk(",
             "static bool fuse_dense_m1_prep(",
+            "static bool moe_group_decode_enabled(",
         ))
         program = """
 #include "utq_v1.h"
@@ -141,11 +142,20 @@ class TestCudaBf16Host(unittest.TestCase):
 #include <cassert>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 static constexpr uint32_t DENSE_ROOFLINE_MAX_SK = 12u;
 """ + policies + r"""
 int main() {
+    unsetenv("UTQ_CUDA_MOE_GROUP_DECODE");
+    assert(moe_group_decode_enabled());
+    setenv("UTQ_CUDA_MOE_GROUP_DECODE", "0", 1);
+    assert(!moe_group_decode_enabled());
+    setenv("UTQ_CUDA_MOE_GROUP_DECODE", "1", 1);
+    assert(moe_group_decode_enabled());
+    setenv("UTQ_CUDA_MOE_GROUP_DECODE", "", 1);
+    assert(moe_group_decode_enabled());
     const size_t small = dense_strip_budget(24 << 20), large = dense_strip_budget(128 << 20);
     assert(small == (8u << 19) && large == (64u << 19));
     assert(fuse_dense_m1_prep(1, 6656, 1376));
@@ -193,6 +203,45 @@ int main() {
 
 
 class TestVllmMoeBf16(unittest.TestCase):
+    def test_moe_prefill_crossover(self):
+        from utq._core.cuda_fp8 import VLLM_DENSE_FP8_DEFAULT, VLLM_MOE_FP8_DEFAULT
+        from utq.hf.moe import _default_hf_moe_prefill_threshold
+        from utq.vllm import UTQConfig, _utq_moe_forward_bf16_cuda
+
+        self.assertFalse(VLLM_DENSE_FP8_DEFAULT)
+        self.assertFalse(VLLM_MOE_FP8_DEFAULT)
+        env = {"UTQ_PREFILL_THRESHOLD": "48", "UTQ_MOE_PREFILL_THRESHOLD": "", "UTQ_MOE_PREFILL_MODE": "bf16"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(UTQConfig().moe_prefill_threshold, 48)
+            self.assertEqual(_default_hf_moe_prefill_threshold(), 48)
+            os.environ["UTQ_PREFILL_THRESHOLD"] = ""
+            self.assertEqual(UTQConfig().moe_prefill_threshold, 16)
+            self.assertEqual(_default_hf_moe_prefill_threshold(), 16)
+
+        torch = mock.MagicMock(bfloat16="bf16", int32="int32", float32="fp32")
+        torch.cuda.current_stream.return_value.cuda_stream = 123
+        rt = mock.Mock(has_moe_bf16_io_api=True)
+
+        def tensor(m, width, dtype):
+            return SimpleNamespace(shape=(m, width), dtype=dtype, is_cuda=False, device=0,
+                                   is_contiguous=lambda: True, data_ptr=lambda: 16)
+
+        sweep = (1, 4, 8, 16, 32, 64)
+        for threshold in (*sweep, 65):
+            env["UTQ_MOE_PREFILL_THRESHOLD"] = str(threshold)
+            with mock.patch.dict(os.environ, env):
+                config = UTQConfig()
+            self.assertEqual(config.prefill_threshold, 48)
+            self.assertEqual(config.moe_prefill_threshold, threshold)
+            with mock.patch.dict(sys.modules, torch=torch), mock.patch("utq.vllm._get_cuda_runtime", return_value=rt):
+                for m in sweep:
+                    _utq_moe_forward_bf16_cuda(
+                        tensor(m, 128, "bf16"), tensor(m, 4, "int32"), tensor(m, 4, "fp32"),
+                        0, 0, 8, 128, 128, 0, 0.0, 0.0, config.moe_prefill_threshold, config.moe_prefill_mode,
+                    )
+                    self.assertEqual(rt.moe_forward_dev_bf16_io.call_args.args[5:8],
+                                     (m, 4, 2 if m >= threshold else 0), (m, threshold))
+
     def test_glm_moe_config_tp(self):
         from utq.vllm import UTQConfig
 

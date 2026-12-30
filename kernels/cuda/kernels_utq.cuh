@@ -610,10 +610,12 @@ __device__ __forceinline__ T& utq_decode_shared() {
 // compact and 0-spill across sm_80..sm_120a. Invalid slots take an active specialization's
 // existing zero-fill path.
 template <uint32_t CB_MASK = 7u, typename Fn>
-__device__ __forceinline__ void utq_route_pair(uint32_t expert, uint32_t count, const uint8_t* tags, Fn run) {
+__device__ __forceinline__ void utq_route_pair(
+    uint32_t expert, uint32_t count, const uint8_t* tags, Fn run, uint8_t uniform_tag = 0u
+) {
     constexpr uint32_t EFF_MASK = (CB_MASK == 0u) ? 7u : CB_MASK;
     constexpr uint8_t FALLBACK_TAG = (EFF_MASK & 1u) ? 0x03u : ((EFF_MASK & 2u) ? 0x28u : 0x48u);
-    const uint8_t tag = (expert < count) ? tags[expert] : FALLBACK_TAG;
+    const uint8_t tag = (expert < count) ? (tags ? tags[expert] : uniform_tag) : FALLBACK_TAG;
     switch (tag) {
         case 0x02: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x02>{}); } return;
         case 0x03: if constexpr ((EFF_MASK & 1u) != 0u) { run(std::integral_constant<uint32_t, 0x03>{}); } return;
@@ -996,7 +998,7 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
     const int wm    = warp >> 1;
     const int wn    = warp & 1;
     const int m_tot = static_cast<int>(et.m_cnt);
-    const int n_sub = (m_tot + 31) >> 5; // 1..4
+    const int n_sub = (m_tot + 31) >> 5; // 1..2
 
     float acc[MAX_SUB][2][4];
     #pragma unroll
@@ -1026,7 +1028,9 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
         }
     };
 
-    auto mma_sub = [&](float (&dst)[2][4]) {
+    auto mma_sub = [&](int m_base, float (&dst)[2][4]) {
+        // Only skip warp-local MMA. All warps still stage weights and reach the CTA barriers.
+        if (wm == 1 && m_base + 16 >= m_tot) return;
         #pragma unroll
         for (int ks = 0; ks < 128; ks += 16) {
             const int mr0 = wm * 16 + g;
@@ -1084,7 +1088,7 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
         __syncthreads();
 
         // 2. Subtile 0 MMA against s_W
-        mma_sub(acc[0]);
+        mma_sub(0, acc[0]);
         __syncthreads();
 
         // 3. Subtiles 1..n_sub-1 reuse the already-decoded s_W[32][136] in SMEM without extra weight reads or LUT lookups.
@@ -1093,7 +1097,7 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
             if (ms < n_sub) {
                 load_sub_a(blk, ms * 32);
                 __syncthreads();
-                mma_sub(acc[ms]);
+                mma_sub(ms * 32, acc[ms]);
                 __syncthreads();
             }
         }
@@ -3762,6 +3766,221 @@ static __global__ void __launch_bounds__(256) utq_moe_splitk_down_reduce_kernel(
         sum += d_part[static_cast<size_t>(sk) * plane + base];
     }
     d_sout[base] = sum * (__ldg(s_row_all + static_cast<size_t>(e) * H + row) * LUT_UNIT_SCALE);
+}
+
+// One warp per slot. Every fourth occurrence starts a group in slot order.
+// Followers have x == -1. Invalid experts remain singletons for zero-fill.
+// The grid and storage depend only on the chunk size, including on graph replay.
+static __global__ void __launch_bounds__(128) utq_moe_group_slots_kernel(
+    const uint32_t* __restrict__ ids, int slots, uint32_t experts, int4* __restrict__ groups
+) {
+    const int slot = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (slot >= slots) return;
+    const uint32_t e = ids[slot];
+    int4 group = make_int4(slot, -1, -1, -1);
+    if (e < experts) {
+        int rank = 0;
+        for (int base = 0; base < slot; base += 32) {
+            const int i = base + lane;
+            rank += __popc(__ballot_sync(0xffffffffu, i < slot && ids[i] == e));
+        }
+        if (rank & 3) {
+            group.x = -1;
+        } else {
+            for (int base = slot + 1; base < slots && group.w < 0; base += 32) {
+                const int i = base + lane;
+                unsigned mask = __ballot_sync(0xffffffffu, i < slots && ids[i] == e);
+                while (mask && group.w < 0) {
+                    const int next = base + __ffs(mask) - 1;
+                    if (group.y < 0) group.y = next;
+                    else if (group.z < 0) group.z = next;
+                    else group.w = next;
+                    mask &= mask - 1;
+                }
+            }
+        }
+    }
+    if (lane == 0) groups[slot] = group;
+}
+
+template <int WARPS>
+union UtqMoeGroupScratch {
+    uint4 x[WARPS][4][16];  // sixteen 8-column tiles per warp and member
+    float sums[4][WARPS][2][32];
+};
+
+// Each lane owns two rows (down) or a gate/up pair. Decode each weight once,
+// then issue the same even/odd FMA chains for each member as in single-slot decode.
+template <uint32_t T, uint32_t CB, uint32_t R>
+__device__ __forceinline__ void utq_moe_group_tile(
+    const UtqLmHalf<R>& a, const UtqLmHalf<R>& b, const UtqLutSmem<CB>& lut,
+    const uint4 (&x)[4][16], int offset, int half, int lane, int members, float (&acc)[4][2][2]
+) {
+    uint32_t sa[8], sb[8];
+    a.template unpack<T>(half, lane, sa);
+    b.template unpack<T>(half, lane, sb);
+    float wa[8], wb[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        wa[j] = lut.lookup_i8_f32(sa[j]);
+        wb[j] = lut.lookup_i8_f32(sb[j]);
+    }
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if (m < 2 || m < members) {
+            const uint4 v = x[m][offset];
+            const uint32_t pairs[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float even = __uint_as_float(pairs[j] << 16);
+                const float odd = __uint_as_float(pairs[j] & 0xffff0000u);
+                acc[m][0][0] = fmaf(wa[2 * j], even, acc[m][0][0]);
+                acc[m][0][1] = fmaf(wa[2 * j + 1], odd, acc[m][0][1]);
+                acc[m][1][0] = fmaf(wb[2 * j], even, acc[m][1][0]);
+                acc[m][1][1] = fmaf(wb[2 * j + 1], odd, acc[m][1][1]);
+            }
+        }
+    }
+}
+
+template <uint32_t CB, uint32_t R, int WARPS>
+__device__ __forceinline__ void utq_moe_group_dot(
+    const uint32_t* words0, const uint32_t* words1, const int8_t* table,
+    const __nv_bfloat16* x, int4 group, int x_div, int K, int split_k,
+    UtqMoeGroupScratch<WARPS>& smem
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    auto& lut = utq_decode_shared<UtqLutSmem<CB>>();
+    lut.load(table, threadIdx.x);
+    __syncthreads();
+
+    // Partition in 8-column tiles before aligning the loads to half-groups.
+    // A boundary can cut a half-group, particularly with a three-way split.
+    const int tiles = K >> 3;
+    const int per_split = (tiles + split_k - 1) / split_k;
+    const int first = blockIdx.z * per_split;
+    const int last = min(first + per_split, tiles);
+    const int per_warp = (last - first + WARPS - 1) / WARPS;
+    const int begin = first + warp * per_warp;
+    const int end = min(begin + per_warp, last);
+    const int members = group.w >= 0 ? 4 : (group.z >= 0 ? 3 : 2);
+    float acc[4][2][2] = {};
+    for (int base = begin & ~3; base < end; base += 16) {
+        const int stop = min(base + 16, end);
+        // Two half-warps load a pair of rows. Each subsequent read broadcasts
+        // the same eight BF16 values to all lanes within this warp.
+        const int col = lane & 15;
+        #pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            const int m = pair * 2 + (lane >> 4);
+            const int slot = pair == 0 ? (lane < 16 ? group.x : group.y) : (lane < 16 ? group.z : group.w);
+            if (slot >= 0 && base + col < stop) {
+                const size_t row = static_cast<size_t>(slot / x_div) * tiles;
+                smem.x[warp][m][col] = __ldg(reinterpret_cast<const uint4*>(x) + row + base + col);
+            }
+        }
+        __syncwarp();
+        for (int cb = base; cb < stop; cb += 4) {
+            const int h = cb >> 2;
+            const auto a = UtqLmHalf<R>::load(words0, h, lane);
+            const auto b = UtqLmHalf<R>::load(words1, h, lane);
+            const int offset = cb - base;
+            if (cb >= begin)
+                utq_moe_group_tile<0>(a, b, lut, smem.x[warp], offset, h & 1, lane, members, acc);
+            if (cb + 1 >= begin && cb + 1 < stop)
+                utq_moe_group_tile<1>(a, b, lut, smem.x[warp], offset + 1, h & 1, lane, members, acc);
+            if (cb + 2 >= begin && cb + 2 < stop)
+                utq_moe_group_tile<2>(a, b, lut, smem.x[warp], offset + 2, h & 1, lane, members, acc);
+            if (cb + 3 < stop)
+                utq_moe_group_tile<3>(a, b, lut, smem.x[warp], offset + 3, h & 1, lane, members, acc);
+        }
+        __syncwarp();
+    }
+    __syncthreads();  // all warps have finished reading the activation storage
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) smem.sums[m][warp][p][lane] = acc[m][p][0] + acc[m][p][1];
+    }
+    __syncthreads();
+}
+
+template <bool DOWN>
+__global__ void __launch_bounds__(DOWN ? 128 : 256, 2) utq_moe_group_decode_kernel(
+    const uint32_t* words, const float* scales, const uint32_t* up, const float* up_scales,
+    const __nv_bfloat16* x, const uint32_t* ids, const int4* groups, float* part, float* out,
+    const int8_t* lut0, const int8_t* lut1, const int8_t* lut2,
+    int N, int K, int E, int slots, int x_div, int split_k,
+    const uint8_t* tags, const uint64_t* offsets, uint8_t uniform_tag,
+    uint32_t act_mode, float limit, float beta
+) {
+    constexpr int WARPS = DOWN ? 4 : 8;
+    const int4 group = groups[blockIdx.y];
+    if (group.x < 0) return;
+    const uint32_t e = ids[group.x];
+    const int rt = blockIdx.x * (DOWN ? 2 : 1);
+    __shared__ UtqMoeGroupScratch<WARPS> smem;
+    bool matched = false;
+    auto run = [&](auto pair) {
+        matched = true;
+        constexpr uint32_t tag = decltype(pair)::value;
+        constexpr uint32_t cb = tag >> 5;
+        constexpr uint32_t r = tag & 31u;
+        const auto* table = cb == 0 ? lut0 : (cb == 1 ? lut1 : lut2);
+        if (group.y < 0) {
+            // Retain the pipelined single-slot path, including sentinel stores.
+            if constexpr (DOWN) {
+                utq_moe_decode_down_cta<cb, r>(
+                    words, scales, x, ids, part, out, table, N, K, E, slots, split_k,
+                    nullptr, nullptr, tags, offsets);
+            } else {
+                utq_moe_decode_gu_swiglu_cta<cb, r>(
+                    words, scales, up, up_scales, x, ids, part, out, table, N, K, E, slots, x_div,
+                    split_k, act_mode, limit, beta, nullptr, nullptr, tags, offsets);
+            }
+            return;
+        }
+        const size_t stride = size_t(K >> 6) * UtqLmHalf<r>::GRP_STRIDE;
+        const size_t off = (offsets ? offsets[e] : size_t(e) * (N >> 5) * stride) + rt * stride;
+        const auto* second = DOWN ? words + off + stride : up + off;
+        utq_moe_group_dot<cb, r, WARPS>(words + off, second, table, x, group, x_div, K, split_k, smem);
+    };
+    utq_route_pair<7>(e, E, tags, run, uniform_tag);
+    if (group.y < 0 || !matched) return;
+
+    // One warp per member, reducing partial sums in the original warp order.
+    const int m = threadIdx.x >> 5;
+    if (m >= 4) return;
+    const int slot = m == 0 ? group.x : (m == 1 ? group.y : (m == 2 ? group.z : group.w));
+    if (slot < 0) return;
+    const int lane = threadIdx.x & 31;
+    float a = DOWN ? smem.sums[m][0][0][lane] : 0.0f;
+    float b = DOWN ? smem.sums[m][0][1][lane] : 0.0f;
+    #pragma unroll
+    for (int w = DOWN ? 1 : 0; w < WARPS; ++w) {
+        a += smem.sums[m][w][0][lane];
+        b += smem.sums[m][w][1][lane];
+    }
+    const int row = rt * 32 + lane;
+    const size_t dst = size_t(slot) * N + row;
+    if (split_k > 1) {
+        const size_t plane = size_t(slots) * N;
+        const size_t pos = blockIdx.z * plane + dst;
+        part[pos] = a;
+        part[pos + (DOWN ? 32 : split_k * plane)] = b;
+    } else {
+        const size_t i = size_t(e) * N + row;
+        const float av = a * (__ldg(scales + i) * LUT_UNIT_SCALE);
+        if constexpr (DOWN) {
+            out[dst] = av;
+            out[dst + 32] = b * (__ldg(scales + i + 32) * LUT_UNIT_SCALE);
+        } else {
+            const float bv = b * (__ldg(up_scales + i) * LUT_UNIT_SCALE);
+            out[dst] = utq_swiglu_act(av, bv, act_mode, limit, beta);
+        }
+    }
 }
 
 } // namespace utq

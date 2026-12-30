@@ -10,10 +10,9 @@ from typing import Any, Callable, Iterable
 
 from .._core.cuda_fp8 import is_deterministic_batch_active, resolve_dense_prefill_mode, resolve_moe_prefill_mode
 from .._core.cuda_ops import (
-    default_moe_prefill_threshold,
     default_prefill_threshold,
 )
-from .._core.env import env_base_model_dir
+from .._core.env import env_base_model_dir, env_int
 from .._core.model_specs import (
     detect_moe_activation,
     is_mtp_key,
@@ -60,6 +59,15 @@ _LOGGER = logging.getLogger("utq.vllm")
 
 def _pkg() -> Any:
     return sys.modules["utq.vllm"]
+
+
+# Kept outside utq._core so changing the serving default does not perturb encoder_tag.
+def _default_vllm_moe_prefill_threshold() -> int:
+    for env_name in ("UTQ_MOE_PREFILL_THRESHOLD", "UTQ_PREFILL_THRESHOLD"):
+        val = env_int(env_name, default=None, min_value=1, strict=False)
+        if val is not None:
+            return int(val)
+    return 16
 
 
 def _make_vllm_config_class(
@@ -126,7 +134,7 @@ def _make_vllm_config_class(
             self.moe_swiglu_limit = float(moe_swiglu_limit)
             self.moe_linear_beta = float(moe_linear_beta)
             eff_moe_thr = (
-                default_moe_prefill_threshold() if moe_prefill_threshold is None else int(moe_prefill_threshold)
+                _default_vllm_moe_prefill_threshold() if moe_prefill_threshold is None else int(moe_prefill_threshold)
             )
             self.moe_prefill_threshold = max(1, eff_moe_thr)
             eff_moe_mode = resolve_moe_prefill_mode(vllm_serving=True) if moe_prefill_mode is None else int(moe_prefill_mode)

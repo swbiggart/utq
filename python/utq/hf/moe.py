@@ -5,10 +5,20 @@ from __future__ import annotations
 import pathlib
 from typing import Any
 
-from .._core.cuda_binders import default_moe_prefill_mode, default_moe_prefill_threshold
+from .._core.cuda_binders import default_moe_prefill_mode
 from .._core.cuda_fp8 import UTQ_CUDA_MOE_PREFILL_BF16, UTQ_CUDA_MOE_PREFILL_FP8, is_deterministic_batch_active
 from .._core.cuda_ops import UtqCudaRuntime
+from .._core.env import env_int
 from .linear import _torch_nn_module_base
+
+
+# Kept outside utq._core so changing the serving default does not perturb encoder_tag.
+def _default_hf_moe_prefill_threshold() -> int:
+    for env_name in ("UTQ_MOE_PREFILL_THRESHOLD", "UTQ_PREFILL_THRESHOLD"):
+        val = env_int(env_name, default=None, min_value=1, strict=False)
+        if val is not None:
+            return int(val)
+    return 16
 
 
 class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
@@ -49,7 +59,7 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
         self.act_mode = int(act_mode)
         self.swiglu_limit = float(swiglu_limit)
         self.linear_beta = float(linear_beta)
-        eff_thresh = default_moe_prefill_threshold() if prefill_threshold is None else int(prefill_threshold)
+        eff_thresh = _default_hf_moe_prefill_threshold() if prefill_threshold is None else int(prefill_threshold)
         eff_mode = default_moe_prefill_mode() if prefill_mode is None else int(prefill_mode)
         if eff_mode not in (1, 2, 4):
             raise ValueError(f"Unsupported prefill_mode={eff_mode} (expected 1, 2, or 4)")

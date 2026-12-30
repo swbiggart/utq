@@ -1514,7 +1514,8 @@ utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
 | `UTQ_NO_TUI` | `0` | Set `1` to disable the live ANSI Horizon progress TUI on stderr and fall back to plain single-line logs |
 | `UTQ_RANGE_WORKERS` | `16` | Concurrent keep-alive HTTP Range workers for remote `utq mix` shard assembly (clamped to `1..32`) |
 | `UTQ_PREFILL_THRESHOLD` | 64 | Token threshold switching dense CUDA layers to dequant + `torch.mm` prefill |
-| `UTQ_MOE_PREFILL_THRESHOLD` | 8 (or `UTQ_PREFILL_THRESHOLD` if set) | Token threshold switching routed MoE CUDA layers to prefill dispatch |
+| `UTQ_MOE_PREFILL_THRESHOLD` | 16 (or `UTQ_PREFILL_THRESHOLD` if set) | Token threshold switching routed MoE CUDA layers to prefill dispatch |
+| `UTQ_CUDA_MOE_GROUP_DECODE` | 1 | Group up to four slots per expert during CUDA decode for three or more tokens (`0` disables) |
 | `UTQ_MOE_PREFILL_MODE` | `bf16` | Routed MoE CUDA prefill dispatch mode (`bf16`, `int8`, `fp8`, or `auto`; `fp8` requires SM89+ and falls back to `bf16` on un-warmed Graph capture or deterministic batching) |
 | `UTQ_DENSE_PREFILL_MODE` | `bf16` | Dense CUDA prefill dispatch mode (`bf16`, `fp8`, or `auto`; `fp8` uses cuBLASLt FP8 E4M3 via `utq_cuda_dense_linear_dev` for eager `m > 64` when `UTQ_CUDA_DENSE_FP8 != 0`, and falls back to `bf16` under CUDA Graph capture, post-capture stream mismatch, or deterministic batching) |
 | `UTQ_CUDA_DEQUANT_WORKSPACE_MIB` | 64 in the core runtime, device-dependent in vLLM | BF16 workspace in MiB within [8, 256]. vLLM targets half of L2 in power-of-two steps from 8 to 64 MiB. Without L2 data it uses 8 MiB on detected SM 121 devices and 64 MiB otherwise. |

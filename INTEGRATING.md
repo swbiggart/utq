@@ -89,13 +89,31 @@ Native C/C++ and Objective-C++ engines (for example TensorFold or custom CUDA/Me
 - **Runtime tuning and cache environment variables:**
   - `UTQ_CACHE_DIR`: Override the cache root for on-demand compiled native libraries (default `~/.cache/utq`).
   - `UTQ_PREFILL_THRESHOLD`: Token threshold switching dense layers from fused Split-K / TC decode to dequant + `torch.mm` prefill (default 64).
-  - `UTQ_MOE_PREFILL_THRESHOLD`: Token threshold switching routed MoE layers to prefill dispatch (default 8, or `UTQ_PREFILL_THRESHOLD` if set).
+  - `UTQ_MOE_PREFILL_THRESHOLD`: Token threshold switching routed MoE layers to prefill dispatch (default 16, or `UTQ_PREFILL_THRESHOLD` if set).
+  - `UTQ_CUDA_MOE_GROUP_DECODE`: Multi-token CUDA MoE decode grouping (`1` default, shares one weight decode across up to four slots routed to the same expert for chunks of three or more tokens; set `0` to disable; 1–2 token chunks keep the low-register single-slot and fused-preparation paths).
   - `UTQ_MOE_PREFILL_MODE`: Routed MoE prefill dispatch mode (`bf16` default, `int8`, `fp8`, or `auto`; deterministic batching flags unconditionally force `bf16`).
   - `UTQ_DENSE_PREFILL_MODE`: Dense CUDA prefill dispatch mode (`bf16` default, `fp8`, or `auto`; uses cuBLASLt FP8 E4M3 for eager `m > 64` when `UTQ_CUDA_DENSE_FP8 != 0`, falling back to `bf16` under CUDA Graph capture, post-capture stream mismatch, or deterministic batching).
   - `UTQ_CUDA_DEQUANT_WORKSPACE_MIB` sets the BF16 dequantization workspace in MiB within [8, 256]. The core runtime defaults to 64 MiB. vLLM targets half the device L2 cache in power-of-two steps from 8 to 64 MiB. If the cache size is unavailable, vLLM uses 8 MiB for a detected SM 121 device and 64 MiB otherwise.
   - `UTQ_CUDA_DECODE_SPLIT_K`: Optional fixed Split-K factor override in [1, 12] for dense decode (default unset = auto adaptive).
   - `UTQ_CUDA_PRE_CHUNK_SLOTS`: Optional max MoE prefill chunk slots in [512, 65536] for VRAM-adaptive prefill scratch (default unset = 32768 ceiling).
   - `UTQ_VLLM_MATERIALIZE_EMBEDDING`: Set `1` to materialize `kind: "embedding"` tables to BF16 in vLLM instead of using native compressed `utq_cuda_embed_lookup_bf16`.
+
+#### Measuring the MoE prefill threshold
+
+Use the same checkpoint, token inputs and routing IDs at each token count `C = 1, 4, 8, 16, 32, 64`.
+Set `UTQ_MOE_PREFILL_MODE=bf16` and `UTQ_CUDA_MOE_PREFILL_CUBLAS=0`. Start a fresh worker for each
+configuration so the layer settings and captured CUDA Graphs reflect the selected path.
+An explicit `moe_prefill_threshold` in the model configuration takes precedence over the environment.
+
+| Path | `UTQ_MOE_PREFILL_THRESHOLD` | `UTQ_CUDA_MOE_GROUP_DECODE` |
+| --- | --- | --- |
+| Single-slot decode | 65 | 0 |
+| Grouped decode | 65 | 1 |
+| BF16 Tensor Core prefill | 1 | 1 |
+
+Warm each shape before timing. Record median GPU time for repeated runs with CUDA events on the same stream,
+keeping eager and graph replay measurements separate. Prefill starts at the threshold, including equality.
+The threshold counts tokens entering the layer, before top-k expansion.
 
 #### Qwen4 replay
 
