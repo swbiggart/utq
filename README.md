@@ -8,11 +8,21 @@ With a [Qwen4-compatible runtime](#run-a-utq-checkpoint), check the fit and star
 
 ```bash
 pip install "utq[hub]"
-utq doctor swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G
-utq serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G
+utq doctor swbiggart/Qwen4-35B-A3B-UTQ-3.92bpw-16G
+utq serve swbiggart/Qwen4-35B-A3B-UTQ-3.92bpw-16G
 ```
 
 ## Qwen4-35B-A3B tiers
+
+| Tier | Eff. bpw | GPU decoder | Host-RAM PLE | Disk | Target hardware (BF16 KV budget) |
+|---|---:|---:|---:|---:|---|
+| [`3.92bpw-16G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.92bpw-16G) | 3.92 | 15.98 GiB | 19.07 GiB | 37.51 GiB | 24 GB GPU (256K planned, 48–64 GB host RAM, `utq 0.2.0+`) |
+
+Disk includes the offloaded FP8 PLE table and metadata. Planned context assumes BF16 KV cache (`5.78 GiB` at 256K) and 48–64 GB host RAM for resident FP8 PLE.
+
+### Legacy 0.2.0 checkpoints
+
+The following earlier `0.2.0` Qwen4 checkpoints remain published for backwards compatibility:
 
 | Tier | Non-PLE weights | Disk | Hardware | KV capacity |
 |---|---:|---:|---|---:|
@@ -321,7 +331,7 @@ Pre-encoded Qwen4 checkpoints, 16 GB GPU flags, oMLX trust settings, and PLE pla
 - **Decode.** A rolling 16-bit state indexes three analytic int8 Gaussian codebooks (1,664 bytes in
   `spec/luts.bin`). Tiles are 32×8 and decode independently.
 - **Stable ABI.** `utq.v1` rotates inputs only, so tensor parallelism needs no requantization. Additive
-  extensions (`rate_1p0`, `per_expert_bpw`, `nf4_ple_gs64`, `int8_gs64`, `nf4_mtp_gs64`) are declared in
+  extensions (`rate_1p0`, `rate_high`, `per_expert_bpw`, `nf4_ple_gs64`, `int8_gs64`, `nf4_mtp_gs64`) are declared in
   `required_features` and fail closed in readers that lack them.
 
 **Building a reader?** Run `python3 conformance/run.py` (39 vectors: 21 positive, 18 negative). See

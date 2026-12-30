@@ -69,6 +69,10 @@ Review the memory estimate and remove `--dry-run` to convert.
 
 Verified on UTQ 0.1.0 / 0.1.1 wheels across RTX 5090, RTX PRO 6000 Max-Q, RTX 4090, RTX 5080, H100 PCIe, A100 SXM4, RTX 3090, M5 Ultra, M5 Max, and M4 Pro (five NVIDIA architectures — sm_80, sm_86, sm_89, sm_90, sm_120 — plus Apple Silicon). Run `utq doctor` locally for a zero-download hardware check and exact serve command. Wheel digests and full receipts are in [verification.md](verification.md).
 
+### Current Qwen4-35B-A3B release (`3.92bpw-16G`)
+
+- **[Qwen4-35B-A3B-UTQ-3.92bpw-16G](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.92bpw-16G):** `3.92` effective `bpw` (`15.98 GiB` GPU decoder + `19.07 GiB` offloaded FP8 PLE, `37.51 GiB` total disk; `utq 0.2.0+` compatible). Planned for `24 GB` NVIDIA GPUs at `256K` BF16 KV (`5.78 GiB` KV cache) with `48–64 GB` host RAM for resident FP8 PLE. Live serving throughput and KV measurements will be added after target-GPU verification.
+
 ## Quick picks
 
 | You have | Pick | Why |
