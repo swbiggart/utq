@@ -25,7 +25,7 @@ static constexpr int TRELLIS_S = 65536;
 // Reduced-state lazy-emission scratch bounds:
 //  - scratch_cost: used by rate_x2 == 2 (buf_a = 128 KB + buf_b = 128 KB in L2 = 65536 floats/slot)
 //                  and rate_x2 in {3, 4} (buf_a = 64 KB SMEM, buf_b = 64 KB L2)
-//  - scratch_bp:   every rate_x2 in 2..12 needs <= 128 * 16384 = 2 MB/slot
+//  - scratch_bp:   every rate_x2 in 2..16 needs <= 128 * 16384 = 2 MB/slot
 //                  (rate_x2 == 2 packs two 2-bit drop_pairs per byte at index hi)
 static constexpr size_t COST_SLOT_FLOATS = 65536u;
 static constexpr size_t BP_SLOT_BYTES    = 128u * 16384u;
@@ -83,7 +83,7 @@ __host__ __device__ static constexpr bool use_sd_for_config() {
 
 // ============================================================================
 // Path A: 100% SMEM-Resident Lazy-Emission 1-Step Viterbi with LDS.128 float4
-//         (RATE_X2 in 9..12, 4.5..6.0 bpw)
+//         (RATE_X2 in 9..16, 4.5..8.0 bpw)
 //
 // Zero global cost-buffer traffic! Ping-pong `s_best_even[M0]` / `s_best_odd[M1]`
 // lives 100% in shared memory (8 KB at 6.0b .. 24 KB at 4.5b), enabling 2 CTAs/SM
@@ -105,9 +105,9 @@ __device__ __forceinline__ void viterbi_lazy_step_smem4(
     constexpr int      NQ        = B_CUR >> 2;
     constexpr int      M_CUR     = TRELLIS_S >> K_CUR;
     constexpr uint32_t MASK_PREV = static_cast<uint32_t>((TRELLIS_S >> K_PREV) - 1);
-    constexpr int      SH4_READ  = (K_CUR >= 6) ? 4 : 3;
-    constexpr int      SH4_WRITE = (K_PREV >= 6) ? 4 : 3;
-    static_assert(K_CUR >= 4 && K_CUR <= 6, "smem4 supports K_CUR in 4..6");
+    constexpr int      SH4_READ  = (K_CUR >= 6) ? K_CUR - 2 : 3;
+    constexpr int      SH4_WRITE = (K_PREV >= 6) ? K_PREV - 2 : 3;
+    static_assert(K_CUR >= 4 && K_CUR <= 8, "smem4 supports K_CUR in 4..8");
 
     const float4* __restrict__ prev4 = reinterpret_cast<const float4*>(s_best_prev);
     const int tid = static_cast<int>(threadIdx.x);
@@ -683,6 +683,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
     constexpr int k_odd  = static_cast<int>((RATE_X2 + 1u) >> 1);
     constexpr int M_EVEN = TRELLIS_S >> k_even;
     constexpr int M_ODD  = TRELLIS_S >> k_odd;
+    static_assert(RATE_X2 <= 16u, "branch must fit in one byte");
+    static_assert(RATE_X2 < 9u || (TILE_ELEMS / 2u) * (M_EVEN + M_ODD) <= BP_SLOT_BYTES);
     constexpr int N_WARPS = BLOCK_THREADS >> 5;
     constexpr bool USE_SD = use_sd_for_config<CB_ID, RATE_X2>();
     constexpr int SD_ELEMS = USE_SD ? ((RATE_X2 <= 8u) ? (4 * FULL) : (2 * FULL)) : 1;
@@ -693,7 +695,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
     __shared__ float    s_target[TILE_ELEMS];
     __shared__ float    s_swt[TILE_ROWS];
     __shared__ uint8_t  s_branches[TILE_ELEMS];
-    __shared__ uint32_t s_tw_ring[66];
+    __shared__ uint32_t s_tw_ring[RATE_X2 <= 12u ? 66 : nwords + 3u];
     __shared__ float    s_red_val[N_WARPS];
     __shared__ int      s_red_idx[N_WARPS];
     __shared__ int      s_ctrl[3];
@@ -758,8 +760,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS) utq_viterbi_colbloc
             float* s_best_even = s_dyn;
             float* s_best_odd  = s_dyn + M_EVEN;
             constexpr uint32_t MASK_ODD   = static_cast<uint32_t>(M_ODD - 1);
-            constexpr int      SH4_ODD_R  = (k_even >= 6) ? 4 : 3;
-            constexpr int      SH4_EVEN_W = (k_odd >= 6) ? 4 : 3;
+            constexpr int      SH4_ODD_R  = (k_even >= 6) ? k_even - 2 : 3;
+            constexpr int      SH4_EVEN_W = (k_odd >= 6) ? k_odd - 2 : 3;
 
             const int start_step = static_cast<int>(TILE_ELEMS) - warm_steps;
             if ((start_step & 1) == 0) {
@@ -1465,6 +1467,10 @@ static int configure_rate_smem(int rate_x2, bool use_wide_cta) {
         case 10: return configure_kernel_smem<CB_ID, 10u>(use_wide_cta);
         case 11: return configure_kernel_smem<CB_ID, 11u>(use_wide_cta);
         case 12: return configure_kernel_smem<CB_ID, 12u>(use_wide_cta);
+        case 13: return configure_kernel_smem<CB_ID, 13u>(use_wide_cta);
+        case 14: return configure_kernel_smem<CB_ID, 14u>(use_wide_cta);
+        case 15: return configure_kernel_smem<CB_ID, 15u>(use_wide_cta);
+        case 16: return configure_kernel_smem<CB_ID, 16u>(use_wide_cta);
         default: return -2;
     }
 }
@@ -1510,7 +1516,7 @@ static inline void launch_rate_kernel(
         utq_viterbi_colblock_kernel<CB_ID, RATE_X2, 256, 2><<<n_slots, 256, dyn_smem, stream>>>(
             d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter);
     } else {
-        // RATE_X2 in 9..12: 1024t when total_tiles <= SMs; 512t (2 CTAs/SM) otherwise!
+        // RATE_X2 in 9..16: 1024t when total_tiles <= SMs; 512t (2 CTAs/SM) otherwise!
         if (use_wide_cta) {
             utq_viterbi_colblock_kernel<CB_ID, RATE_X2, 1024, 1><<<n_slots, 1024, dyn_smem, stream>>>(
                 d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter);
@@ -1551,6 +1557,18 @@ static int dispatch_rate(
         case 10: launch_rate_kernel<CB_ID, 10u>(n_slots, use_wide_cta, d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter, stream); return 0;
         case 11: launch_rate_kernel<CB_ID, 11u>(n_slots, use_wide_cta, d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter, stream); return 0;
         case 12: launch_rate_kernel<CB_ID, 12u>(n_slots, use_wide_cta, d_W_cur, d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps, d_stats, d_tile_counter, stream); return 0;
+        case 13: launch_rate_kernel<CB_ID, 13u>(n_slots, use_wide_cta, d_W_cur,
+                      d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps,
+                      d_stats, d_tile_counter, stream); return 0;
+        case 14: launch_rate_kernel<CB_ID, 14u>(n_slots, use_wide_cta, d_W_cur,
+                      d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps,
+                      d_stats, d_tile_counter, stream); return 0;
+        case 15: launch_rate_kernel<CB_ID, 15u>(n_slots, use_wide_cta, d_W_cur,
+                      d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps,
+                      d_stats, d_tile_counter, stream); return 0;
+        case 16: launch_rate_kernel<CB_ID, 16u>(n_slots, use_wide_cta, d_W_cur,
+                      d_Wq, d_words, d_cost, d_bp, d_lut, d_row_swt, E, N, K, cb, warm_steps,
+                      d_stats, d_tile_counter, stream); return 0;
         default: return -2;
     }
 }
@@ -1685,7 +1703,8 @@ static int run_device_ldlq_impl(
     if (!ctx || !ctx->d_cost || !d_W_init || !d_lut || !d_Wq_out || !d_words_out) return -1;
     if (E <= 0 || N <= 0 || K <= 0) return -3;
     if ((N % static_cast<int>(TILE_ROWS)) != 0 || (K % static_cast<int>(HADAMARD_BLOCK)) != 0) return -3;
-    if (cb_id < 0 || cb_id > 2 || rate_x2 < 2 || rate_x2 > 12 || (rate_x2 <= 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
+    if (cb_id < 0 || cb_id > 2 || rate_x2 < 2 || rate_x2 > 16 ||
+        (rate_x2 >= 13 && cb_id == 0) || (rate_x2 <= 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
     if (d_L_ldlq != nullptr) {
         if (((reinterpret_cast<uintptr_t>(d_L_ldlq) | reinterpret_cast<uintptr_t>(d_W_init) |
               reinterpret_cast<uintptr_t>(d_Wq_out)) & 15u) != 0u) {
@@ -1730,7 +1749,7 @@ static int run_device_ldlq_impl(
         UTQ_CUDA_CHECK(cudaMemsetAsync(ctx->d_stats, 0, 2u * sizeof(int), stream));
     }
 
-    // 1 CTA/SM for 1-block/SM rates (3..7); 2 CTAs/SM for 2-block/SM rates (8..12)
+    // 1 CTA/SM for 1-block/SM rates (3..7); 2 CTAs/SM for 2-block/SM rates (8..16)
     const int max_conc = (rate_x2 <= 7) ? ctx->sm_count : (2 * ctx->sm_count);
     int active_slots = ctx->n_slots;
     if (active_slots > max_conc) active_slots = max_conc;
@@ -1901,7 +1920,8 @@ extern "C" int utq_enc_quantize_batch_ldlq(
         if (utq_enc_init(0, 0) != 0) return -1;
     }
     if ((N % static_cast<int>(TILE_ROWS)) != 0 || (K % static_cast<int>(HADAMARD_BLOCK)) != 0) return -3;
-    if (cb_id < 0 || cb_id > 2 || rate_x2 < 2 || rate_x2 > 12 || (rate_x2 <= 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
+    if (cb_id < 0 || cb_id > 2 || rate_x2 < 2 || rate_x2 > 16 ||
+        (rate_x2 >= 13 && cb_id == 0) || (rate_x2 <= 3 && cb_id != static_cast<int>(CB_GAUSS128_I8))) return -2;
 
     const int n_rt = N / static_cast<int>(TILE_ROWS);
     const int n_cb = K / static_cast<int>(TILE_COLS);

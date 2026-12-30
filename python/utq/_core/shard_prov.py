@@ -71,12 +71,7 @@ def write_text_atomic(path: pathlib.Path, content: str) -> None:
     tmp_path: pathlib.Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=dst.parent,
-            prefix=f".{dst.name}.",
-            suffix=".tmp",
-            delete=False,
+            mode="w", encoding="utf-8", dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp", delete=False,
         ) as tf:
             tmp_path = pathlib.Path(tf.name)
             tf.write(content)
@@ -327,6 +322,8 @@ class ShardProvenance:
         meta["hessian_fingerprint"] = self.hessian_fingerprint
         meta["codebook_map_json"] = _compact_json(cb_map)
         meta["bpw_x2_map_json"] = _compact_json(rate_map_proj)
+        if any(r >= 13 for r in rate_map_proj.values()):
+            meta["required_features_json"] = _compact_json(["rate_high"])
         meta["targets_json"] = _compact_json(target_stats)
         if self.expected_shapes is not None:
             if rate_map_proj != self.expected_proj_rates or cb_map != self.expected_proj_cbs:
@@ -443,6 +440,7 @@ class AuxShardProvenance:
             "aux_seed": format_seed_hex(self.seed),
             "aux_row_chunk": str(int(self.row_chunk)),
             "targets_json": _compact_json([target_stat]),
+            **({"required_features_json": '["rate_high"]'} if self.rate_x2 >= 13 else {}),
         }
         if self.weight_content_fp is not None:
             meta["weight_content_fp"] = self.weight_content_fp
@@ -536,26 +534,31 @@ class LayerShardAccumulator:
 
 
 def verify_pool_shard_integrity(pool_shard: pathlib.Path, *, inspect_fn: Callable[..., dict[str, Any]]) -> bool:
+    return _verified_pool_digest(pool_shard, inspect_fn) is not None
+
+
+def _verified_pool_digest(pool_shard: pathlib.Path, inspect_fn: Callable[..., dict[str, Any]]) -> str | None:
     sha_p = pool_shard.with_suffix(pool_shard.suffix + ".sha256")
     if not pool_shard.is_file() or not sha_p.is_file():
-        return False
+        return None
     try:
         expected_sha = sha_p.read_text(encoding="utf-8").strip().split()[0]
         insp = inspect_fn(pool_shard, compute_sha256=True)
-        return bool(expected_sha) and insp["sha256"] == expected_sha
+        return expected_sha if expected_sha and insp["sha256"] == expected_sha else None
     except Exception:
-        return False
+        return None
 
 
 def save_to_pool(
     shard_path: pathlib.Path, pool_shard: pathlib.Path, *, inspect_fn: Callable[..., dict[str, Any]]
-) -> None:
+) -> str:
     insp = inspect_fn(shard_path, compute_sha256=True)
     link_or_copy_atomic(shard_path, pool_shard)
     write_text_atomic(
         pool_shard.with_suffix(pool_shard.suffix + ".sha256"),
         f"{insp['sha256']}  {pool_shard.name}\n",
     )
+    return insp["sha256"]
 
 
 def try_resume_or_pool_shard(
@@ -569,31 +572,29 @@ def try_resume_or_pool_shard(
     inspect_fn: Callable[..., dict[str, Any]],
     pool_key_fn: Callable[..., str],
     pool_tags: tuple[str, ...] = (),
+    accept_fn: Callable[[pathlib.Path, str | None], bool] | None = None,
 ) -> str | None:
-    """Check atomic resume or shard-pool reuse; returns `'resume'`, `'pool'`, or `None`."""
+    """Check resume or pool reuse. Optional candidate validation receives the verified pool digest when available."""
     if not resume:
         return None
     if shard_path.is_file() and prov.matches_shard(shard_path, verify_fn=verify_fn):
-        return "resume"
+        if accept_fn is None or accept_fn(shard_path, None):
+            return "resume"
     if pool_dir is not None:
         for tag in (prov.encoder_tag, *pool_tags):
             expected = prov if tag == prov.encoder_tag else replace(prov, encoder_tag=tag)
             path = expected.pool_shard_path(pool_dir, layer_idx, pool_key_fn=pool_key_fn)
-            if not verify_pool_shard_integrity(path, inspect_fn=inspect_fn):
+            digest = _verified_pool_digest(path, inspect_fn)
+            if digest is None or not expected.matches_shard(path, verify_fn=verify_fn):
                 continue
-            if expected.matches_shard(path, verify_fn=verify_fn):
+            if accept_fn is None or accept_fn(path, digest):
                 link_or_copy_atomic(path, shard_path)
                 return "pool"
     return None
 
 
 __all__ = [
-    "AuxShardProvenance",
-    "LayerShardAccumulator",
-    "ShardProvenance",
-    "format_float_meta",
-    "format_seed_hex",
+    "AuxShardProvenance", "LayerShardAccumulator", "ShardProvenance", "format_float_meta", "format_seed_hex",
     "link_or_copy_atomic", "save_to_pool", "try_resume_or_pool_shard",
-    "verify_pool_shard_integrity",
-    "write_text_atomic",
+    "verify_pool_shard_integrity", "write_text_atomic",
 ]

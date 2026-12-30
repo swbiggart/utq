@@ -3,10 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from .._core.discovery import validate_stacked_moe_geometry
 from .coverage import validate_linears
+
+
+def loop_config(config: Any) -> Any:
+    """Resolve loop metadata on a text decoder or its enclosing configuration."""
+    if isinstance(config, dict):
+        config = SimpleNamespace(**config)
+    text = getattr(config, "text_config", None)
+    if isinstance(text, dict):
+        text = SimpleNamespace(**text)
+    for cfg in (text, config):
+        if getattr(cfg, "model_type", None) == "glm_loop" or (getattr(cfg, "loop_cycles", None) or 1) > 1:
+            return cfg
+    return None
+
+
+def is_looped(config: Any) -> bool:
+    return loop_config(config) is not None
 
 
 def _find_decoder_layers(model: Any) -> tuple[str, Any]:

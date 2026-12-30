@@ -161,6 +161,12 @@ def _apply_dense_updates(
     else:
         meta_out.pop("signs_alias_json", None)
 
+    features = json.loads(meta_out.get("required_features_json", "[]"))
+    if any(int(r) >= 13 for r in rate_map.values()):
+        if "rate_high" not in features:
+            meta_out["required_features_json"] = json.dumps([*features, "rate_high"])
+    elif "rate_high" in features:
+        meta_out["required_features_json"] = json.dumps([f for f in features if f != "rate_high"])
     for map_key, single_key, mapping in (
         ("codebook_map_json", "codebook_id", cb_map),
         ("bpw_x2_map_json", "bpw_x2", rate_map),

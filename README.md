@@ -1,6 +1,6 @@
 # utq
 
-Unified Trellis Quantization stores dense and MoE weights in `utq.v1` safetensors at 1.0–6.0 bits per weight (bpw).
+Unified Trellis Quantization stores dense and MoE weights in `utq.v1` safetensors at 1.0–8.0 bits per weight (bpw).
 
 ## Run
 

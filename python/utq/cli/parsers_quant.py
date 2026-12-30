@@ -8,6 +8,7 @@ from typing import Any
 from .._cli_util import add_discovery_approval_args, add_debug_flag, add_tui_flags
 from ..vision.cli_hooks import add_vision_option
 from .cmd_quant import _cmd_calibrate, _cmd_quantize
+from .common import add_disk_stream_args
 from .parsers_tune import add_pv_tune_flags
 
 
@@ -77,7 +78,7 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         dest="bpw",
         default=None,
         metavar="SPEC",
-        help="Uniform bits per weight in bpw (1.0-6.0 in 0.5 steps) or layer map (e.g. 0-3:3.5,4-39:2.5)",
+        help="Uniform bits per weight in bpw (1.0-8.0 in 0.5 steps) or layer map (e.g. 0-3:3.5,4-39:2.5)",
     )
     rate_grp.add_argument(
         "--plan",
@@ -96,7 +97,7 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         dest="dense_bpw",
         default=None,
         metavar="BPW",
-        help="Dense projection bits per weight in 1.0-6.0 bpw for --scope all (e.g. 4.0 or 5.0; defaults to --bpw)",
+        help="Dense projection bits per weight in 1.0-8.0 bpw for --scope all (e.g. 4.0 or 5.0; defaults to --bpw)",
     )
     s_q.add_argument(
         "--dense-hessian-dir",
@@ -120,14 +121,14 @@ def register_quantize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         dest="embed_bpw",
         default=None,
         metavar="BPW",
-        help="Quantize embed_tokens at half-bit bpw in 1.0-6.0 (e.g. 4.0) into model-utq-embed.safetensors",
+        help="Quantize embed_tokens at half-bit bpw in 1.0-8.0 (e.g. 4.0) into model-utq-embed.safetensors",
     )
     s_q.add_argument(
         "--lm-head-bpw",
         dest="lm_head_bpw",
         default=None,
         metavar="BPW",
-        help="Quantize lm_head at half-bit bpw in 1.0-6.0 (e.g. 5.0 or 6.0) into model-utq-lm_head.safetensors",
+        help="Quantize lm_head at half-bit bpw in 1.0-8.0 (e.g. 5.0 or 6.0) into model-utq-lm_head.safetensors",
     )
     s_q.add_argument(
         "--lm-head-hessian",
@@ -280,6 +281,8 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
             "Examples:\n"
             "  utq calibrate ./model --corpus calib.jsonl --target 4=./out "
             "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
+            "  utq calibrate ./source --corpus docs.jsonl --target 4=./out --stream-from-disk "
+            "--activation-dir ./scratch --activation-cap-gib 128 --cal-len 2048\n"
             "  utq calibrate ./model --corpus calib.jsonl --chat-template on "
             "--hessians-only --save-hessians-dir ./hessians\n"
             "  utq calibrate ./model --corpus calib.jsonl "
@@ -360,6 +363,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
             "(requires --save-hessians-dir; conflicts with --target)"
         ),
     )
+    add_disk_stream_args(s_cal)
     s_cal.add_argument(
         "--stream-layers",
         action="store_true",
@@ -385,7 +389,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         dest="dense_bpw",
         default=None,
         metavar="BPW",
-        help="Default dense projection bits per weight in 1.0-6.0 bpw for --scope all (e.g. 4.0 or 5.0)",
+        help="Default dense projection bits per weight in 1.0-8.0 bpw for --scope all (e.g. 4.0 or 5.0)",
     )
     s_cal.add_argument(
         "--dense-hessian-dir",
@@ -407,7 +411,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         default=None,
         metavar="BPW",
         help=(
-            "Default embed_tokens bits per weight in 1.0-6.0 bpw (e.g. 4.0) "
+            "Default embed_tokens bits per weight in 1.0-8.0 bpw (e.g. 4.0) "
             "quantized inline into model-utq-embed.safetensors"
         ),
     )
@@ -416,7 +420,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         dest="lm_head_bpw",
         default=None,
         metavar="BPW",
-        help="Default lm_head bits per weight in 1.0-6.0 bpw (e.g. 6.0) quantized inline into model-utq-lm_head.safetensors",
+        help="Default lm_head precision (1.0-8.0 bpw, e.g. 6.0) quantized inline into model-utq-lm_head.safetensors",
     )
     s_cal.add_argument(
         "--lm-head-hessian",
@@ -486,7 +490,7 @@ def register_calibrate_parser(sub: argparse._SubParsersAction[Any]) -> argparse.
         help="Documents to sample (default: 2048 for diverse, 64 otherwise)",
     )
     cal_adv.add_argument(
-        "--tokens-per-doc",
+        "--tokens-per-doc", "--cal-len",
         dest="tokens_per_doc",
         type=int,
         default=None,

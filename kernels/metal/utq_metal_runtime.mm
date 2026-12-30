@@ -51,26 +51,26 @@ struct ProjOffsets {
 static constexpr uint32_t MAX_READER_VERSION = 1u;
 
 static inline bool valid_cb_rate(uint32_t cb, uint32_t r) {
-    if (r < 2u || r > 12u) return false;
+    if (r < 2u || r > 16u) return false;
     return (r <= 7u) ? (cb == 0u) : (cb == 1u || cb == 2u);
 }
 
 static inline uint32_t pair_bit(uint32_t cb, uint32_t r) {
     if (cb == 0u) return r - 2u;
     if (cb == 1u) return 6u + (r - 8u);
-    return 11u + (r - 8u);
+    return 15u + (r - 8u);
 }
 
 static inline void decode_pair_bit(uint32_t bit, uint32_t* out_cb, uint32_t* out_r) {
     if (bit < 6u) {
         *out_cb = 0u;
         *out_r  = bit + 2u;
-    } else if (bit < 11u) {
+    } else if (bit < 15u) {
         *out_cb = 1u;
         *out_r  = (bit - 6u) + 8u;
     } else {
         *out_cb = 2u;
-        *out_r  = (bit - 11u) + 8u;
+        *out_r  = (bit - 15u) + 8u;
     }
 }
 
@@ -87,6 +87,11 @@ struct LoadedMoeLayer {
     ProjOffsets gate, up, down;
     bool use_lane_major = false;
     bool loaded = false;
+};
+
+struct LoadedDense {
+    uint32_t N, K, orig_n, orig_k, bpw_x2, cb;
+    id<MTLBuffer> words, scales, signs;
 };
 
 struct UtqMetalCtx {
@@ -106,6 +111,7 @@ struct UtqMetalCtx {
     std::map<std::string, id<MTLComputePipelineState>> pso_cache;
     std::set<std::string> missing_psos;
     std::map<uint32_t, LoadedMoeLayer> layers;
+    std::vector<LoadedDense> dense;
     uint64_t wired_bytes = 0;
     uint64_t limit_bytes = 0;
     uint64_t fingerprint = 0xCBF29CE484222325ull;
@@ -384,12 +390,12 @@ static bool parse_u32_str(id obj, uint32_t* out) {
     return false;
 }
 
-extern "C" int utq_metal_load_moe_shard(
-    UtqMetalCtx* ctx, uint32_t layer_idx, const char* shard_path,
+static int load_shard(
+    UtqMetalCtx* ctx, uint32_t layer_idx, const char* shard_path, const char* dense_prefix,
     uint32_t req_rate_x2, uint32_t req_cb_id, char* err_buf, size_t err_cap
 ) {
     if (!ctx || !shard_path) { set_err(err_buf, err_cap, "Invalid args"); return -1; }
-    if (ctx->layers.find(layer_idx) != ctx->layers.end()) {
+    if (!dense_prefix && ctx->layers.find(layer_idx) != ctx->layers.end()) {
         set_err(err_buf, err_cap, "Duplicate layer_idx");
         return -1;
     }
@@ -411,7 +417,7 @@ extern "C" int utq_metal_load_moe_shard(
         }
         const uint64_t data_start = 8ull + hlen;
         const bool aligned_16kb = ((data_start % ALIGN_BYTES) == 0u);
-        if (!aligned_16kb) {
+        if (!dense_prefix && !aligned_16kb) {
             fprintf(stderr,
                     "[utq-metal] WARN: %s data_start=%llu is not 16KB aligned; falling back to buffered MTLBuffer\n",
                     shard_path, (unsigned long long)data_start);
@@ -427,7 +433,7 @@ extern "C" int utq_metal_load_moe_shard(
 
         // Strict metadata validation: min_reader_version, required_features_json, mul_const, bit_order
         uint32_t meta_rate = 0, meta_cb = 0xFFFFFFFFu;
-        bool has_per_expert_feature = false;
+        bool has_per_expert_feature = false, declares_high = false, uses_high = false;
         NSDictionary* meta = root[@"__metadata__"];
         if (!meta || ![meta isKindOfClass:[NSDictionary class]]) {
             munmap(map, fsize); close(fd);
@@ -435,6 +441,12 @@ extern "C" int utq_metal_load_moe_shard(
             return -5;
         }
         {
+            if (dense_prefix && ((meta[@"schema_version"] && ![meta[@"schema_version"] isEqual:@"utq.v1"]) ||
+                                 (meta[@"format"] && ![meta[@"format"] isEqual:@"utq.v1"]))) {
+                munmap(map, fsize); close(fd);
+                set_err(err_buf, err_cap, "Unsupported dense shard format");
+                return -5;
+            }
             if (id mv = meta[@"min_reader_version"]) {
                 uint32_t mver = 0;
                 if (!parse_u32_str(mv, &mver) || mver < 1u || mver > MAX_READER_VERSION) {
@@ -465,6 +477,8 @@ extern "C" int utq_metal_load_moe_shard(
                     NSString* fs = (NSString*)feat;
                     if ([fs isEqualToString:@"per_expert_bpw"]) {
                         has_per_expert_feature = true;
+                    } else if ([fs isEqualToString:@"rate_high"]) {
+                        declares_high = true;
                     } else if (![fs isEqualToString:@"lsb_ring"] &&
                                ![fs isEqualToString:@"packed_1bit_u32_signs"] &&
                                ![fs isEqualToString:@"embedding"] &&
@@ -562,7 +576,7 @@ extern "C" int utq_metal_load_moe_shard(
                 return -5;
             }
             if (meta[@"bpw_x2"] != nil) {
-                if (!parse_u32_str(meta[@"bpw_x2"], &meta_rate) || meta_rate < 2u || meta_rate > 12u) {
+                if (!parse_u32_str(meta[@"bpw_x2"], &meta_rate) || meta_rate < 2u || meta_rate > 16u) {
                     munmap(map, fsize); close(fd);
                     set_err(err_buf, err_cap, "Invalid bpw_x2 in shard metadata");
                     return -5;
@@ -624,7 +638,7 @@ extern "C" int utq_metal_load_moe_shard(
             rate_map = (NSDictionary*)parsed;
             for (id rk in rate_map) {
                 uint32_t rv_u32 = 0u;
-                if (!parse_u32_str(rate_map[rk], &rv_u32) || rv_u32 < 2u || rv_u32 > 12u) {
+                if (!parse_u32_str(rate_map[rk], &rv_u32) || rv_u32 < 2u || rv_u32 > 16u) {
                     munmap(map, fsize); close(fd);
                     set_err(err_buf, err_cap, "Invalid entry in bpw_x2_map_json");
                     return -5;
@@ -663,10 +677,10 @@ extern "C" int utq_metal_load_moe_shard(
         }
         if (meta_cb != 0xFFFFFFFFu && req_cb_id != 0xFFFFFFFFu && meta_cb != req_cb_id) {
             munmap(map, fsize); close(fd);
-            set_err(err_buf, err_cap, "CLI cb_id conflicts with shard metadata");
+            set_err(err_buf, err_cap, "Caller codebook_id conflicts with shard metadata");
             return -5;
         }
-        if ((rate_x2 != 0u && (rate_x2 < 2u || rate_x2 > 12u)) ||
+        if ((rate_x2 != 0u && (rate_x2 < 2u || rate_x2 > 16u)) ||
             (cb_id != 0xFFFFFFFFu && cb_id > 2u)) {
             munmap(map, fsize); close(fd);
             set_err(err_buf, err_cap, "Invalid rate_x2 / cb_id");
@@ -675,7 +689,7 @@ extern "C" int utq_metal_load_moe_shard(
 
         size_t plen = fsize - size_t(data_start);
         size_t alen = (plen + ALIGN_BYTES - 1u) & ~size_t(ALIGN_BYTES - 1u);
-        if (ctx->limit_bytes > 0u && (ctx->wired_bytes + plen) > ctx->limit_bytes) {
+        if (!dense_prefix && ctx->limit_bytes > 0u && (ctx->wired_bytes + plen) > ctx->limit_bytes) {
             munmap(map, fsize); close(fd);
             set_err(err_buf, err_cap, "Wired memory limit exceeded");
             return -6;
@@ -724,6 +738,27 @@ extern "C" int utq_metal_load_moe_shard(
                 static constexpr char kSufTrellisFlat[] = ".trellis_flat";
                 static constexpr char kSufExpertBpw[]   = ".expert_bpw_x2";
                 static constexpr char kSufExpertCb[]    = ".expert_codebook_id";
+                if (ends_with(kSufTrellis)) {
+                    NSArray* shape = info[@"shape"];
+                    uint32_t nw = 0;
+                    if (![shape isKindOfClass:[NSArray class]] || !parse_u32_str(shape.lastObject, &nw) ||
+                        nw < 8u || nw > 64u || nw % 4u) {
+                        munmap(map, fsize); close(fd);
+                        set_err(err_buf, err_cap, "Invalid trellis width");
+                        return -5;
+                    }
+                    uses_high |= nw >= 52u;
+                } else if (ends_with(kSufExpertBpw)) {
+                    const auto* rates = static_cast<const uint8_t*>(map) + data_start;
+                    for (uint64_t i = s; i < e; ++i) {
+                        if (rates[i] < 2u || rates[i] > 16u) {
+                            munmap(map, fsize); close(fd);
+                            set_err(err_buf, err_cap, "Invalid per-expert precision");
+                            return -5;
+                        }
+                        uses_high |= rates[i] >= 13u;
+                    }
+                }
                 if (ends_with(kSufTrellis))
                     trellis_pfxs.insert(kstr.substr(0, kstr.size() - (sizeof(kSufTrellis) - 1u)));
                 else if (ends_with(kSufTrellisFlat))
@@ -732,6 +767,11 @@ extern "C" int utq_metal_load_moe_shard(
                     rate_pfxs.insert(kstr.substr(0, kstr.size() - (sizeof(kSufExpertBpw) - 1u)));
                 else if (ends_with(kSufExpertCb))
                     cb_pfxs.insert(kstr.substr(0, kstr.size() - (sizeof(kSufExpertCb) - 1u)));
+            }
+            if (uses_high != declares_high) {
+                munmap(map, fsize); close(fd);
+                set_err(err_buf, err_cap, "rate_high declaration disagrees with tensor precisions");
+                return -5;
             }
             std::sort(spans.begin(), spans.end());
             uint64_t cur_off = 0ull;
@@ -793,9 +833,10 @@ extern "C" int utq_metal_load_moe_shard(
                     }
                 }
             }
-            if (!trellis_pfxs.empty() && cb_id == 0xFFFFFFFFu && !cb_map) {
+            if (!trellis_pfxs.empty() && cb_id == UTQ_CODEBOOK_AUTO && !cb_map) {
                 munmap(map, fsize); close(fd);
-                set_err(err_buf, err_cap, "Invalid or missing rate_x2 / cb_id");
+                set_err(err_buf, err_cap,
+                        "Missing codebook_id and codebook_map_json in shard. Pass an explicit codebook_id.");
                 return -5;
             }
         }
@@ -832,7 +873,8 @@ extern "C" int utq_metal_load_moe_shard(
             id su_raw = direct_su_raw;
             if (su_alias_map && su_alias_map[ns_pfx]) {
                 id al = su_alias_map[ns_pfx];
-                if (![al isKindOfClass:[NSString class]] || [(NSString*)al length] == 0) {
+                if (![al isKindOfClass:[NSString class]] || [(NSString*)al length] == 0 ||
+                    (dense_prefix && ![(NSString*)al hasSuffix:@".signs"])) {
                     load_err = "Invalid signs_alias_json target for " + pfx;
                     return false;
                 }
@@ -861,6 +903,7 @@ extern "C" int utq_metal_load_moe_shard(
             if (![sr[@"dtype"] isKindOfClass:[NSString class]] || ![sr[@"dtype"] isEqualToString:@"F32"]) return false;
 
             if (tf_raw) {
+                if (dense_prefix) return false;
                 if (!has_per_expert_feature) {
                     load_err = "trellis_flat requires \"per_expert_bpw\" feature (" + pfx + ")";
                     return false;
@@ -961,7 +1004,7 @@ extern "C" int utq_metal_load_moe_shard(
                         load_err = "Invalid per-expert (cb_id, rate_x2) in " + pfx;
                         return false;
                     }
-                    h_rcb[e] = static_cast<uint8_t>((ec_v << 4u) | er_v);
+                    h_rcb[e] = static_cast<uint8_t>((ec_v << 5u) | er_v);
                     dst.h_rate[e] = static_cast<uint8_t>(er_v);
                     dst.h_word_off[e] = off_words;
                     const uint64_t exp_words = tiles_per_exp * uint64_t(er_v) * 4ull;
@@ -996,10 +1039,11 @@ extern "C" int utq_metal_load_moe_shard(
             NSDictionary* tw = (NSDictionary*)tw_raw;
             if (![tw[@"dtype"] isKindOfClass:[NSString class]] || ![tw[@"dtype"] isEqualToString:@"U32"]) return false;
             NSArray* sh = tw[@"shape"];
-            if (!sh || ![sh isKindOfClass:[NSArray class]] || [sh count] != 4) return false;
-            uint32_t E = 0u, n_rt = 0u, n_cb = 0u, nw = 0u;
-            if (!parse_shape_dim_u32(sh[0], &E) || !parse_shape_dim_u32(sh[1], &n_rt) ||
-                !parse_shape_dim_u32(sh[2], &n_cb) || !parse_shape_dim_u32(sh[3], &nw)) {
+            const NSUInteger lead = dense_prefix ? 0 : 1;
+            if (![sh isKindOfClass:[NSArray class]] || [sh count] != lead + 3) return false;
+            uint32_t E = 1u, n_rt = 0u, n_cb = 0u, nw = 0u;
+            if ((lead && !parse_shape_dim_u32(sh[0], &E)) || !parse_shape_dim_u32(sh[lead], &n_rt) ||
+                !parse_shape_dim_u32(sh[lead + 1], &n_cb) || !parse_shape_dim_u32(sh[lead + 2], &nw)) {
                 load_err = "Malformed or out-of-range trellis shape entry";
                 return false;
             }
@@ -1011,7 +1055,7 @@ extern "C" int utq_metal_load_moe_shard(
                 return false;
             }
             uint32_t p_rate = nw / 4u;
-            if (p_rate < 2u || p_rate > 12u) return false;
+            if (p_rate < 2u || p_rate > 16u) return false;
             if (req_rate_x2 != 0u && p_rate != req_rate_x2) {
                 load_err = "CLI rate_x2 conflicts with per-projection trellis width (" + pfx + ")";
                 return false;
@@ -1043,7 +1087,7 @@ extern "C" int utq_metal_load_moe_shard(
                     return false;
                 }
                 if (req_cb_id != 0xFFFFFFFFu && p_cb != req_cb_id) {
-                    load_err = "CLI cb_id conflicts with per-projection codebook_map_json (" + pfx + ")";
+                    load_err = "Caller codebook_id conflicts with per-projection codebook_map_json (" + pfx + ")";
                     return false;
                 }
             } else {
@@ -1058,14 +1102,11 @@ extern "C" int utq_metal_load_moe_shard(
             if ((N % TILE_ROWS) != 0u || (K % HADAMARD_BLOCK) != 0u) return false;
 
             NSArray* srsh = sr[@"shape"];
-            if (!srsh || ![srsh isKindOfClass:[NSArray class]] || [srsh count] != 2) {
-                load_err = "Bad MoE scales shape";
-                return false;
-            }
-            uint32_t sr_e = 0u, sr_n = 0u;
-            if (!parse_shape_dim_u32(srsh[0], &sr_e) || !parse_shape_dim_u32(srsh[1], &sr_n) ||
+            uint32_t sr_e = 1u, sr_n = 0u;
+            if (![srsh isKindOfClass:[NSArray class]] || [srsh count] != lead + 1 ||
+                (lead && !parse_shape_dim_u32(srsh[0], &sr_e)) || !parse_shape_dim_u32(srsh[lead], &sr_n) ||
                 sr_e != E || sr_n != N) {
-                load_err = "Bad MoE scales shape";
+                load_err = "Bad projection scales shape";
                 return false;
             }
 
@@ -1092,7 +1133,7 @@ extern "C" int utq_metal_load_moe_shard(
                 if (!checked_mul_u64(uint64_t(K / 32u), 4ull, &su_bytes)) return false;
                 dst.su_shared = 1u;
                 if (!check_bounds(su, su_bytes, &dst.su_off)) return false;
-            } else if ([sush count] == 2) {
+            } else if (!dense_prefix && [sush count] == 2) {
                 if (!parse_shape_dim_u32(sush[0], &su_d0) || !parse_shape_dim_u32(sush[1], &su_d1) ||
                     su_d0 != E || su_d1 != (K / 32u)) return false;
                 if (!checked_mul_u64(uint64_t(E), uint64_t(K / 32u), &tmp_u64) ||
@@ -1110,6 +1151,57 @@ extern "C" int utq_metal_load_moe_shard(
             dst.pair_mask = (1u << pair_bit(p_cb, p_rate));
             return true;
         };
+
+        if (dense_prefix) {
+            ProjOffsets pr;
+            NSString* name = [NSString stringWithUTF8String:dense_prefix];
+            if (!name || !load_proj(dense_prefix, pr)) {
+                munmap(map, fsize); close(fd);
+                set_err(err_buf, err_cap, load_err.empty() ? "Invalid dense projection" : load_err.c_str());
+                return -7;
+            }
+            LoadedDense d = {pr.N, pr.K, pr.N, pr.K, pr.rate_x2, pr.cb_id, nil, nil, nil};
+            if (id raw = meta[@"orig_shapes_json"]) {
+                NSData* data = [raw isKindOfClass:[NSString class]]
+                    ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
+                id shapes = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                bool valid = [shapes isKindOfClass:[NSDictionary class]];
+                NSArray* dims = valid ? shapes[name] : nil;
+                if (!valid || (dims && (![dims isKindOfClass:[NSArray class]] || dims.count != 2 ||
+                    !parse_shape_dim_u32(dims[0], &d.orig_n) || !d.orig_n || d.orig_n > d.N ||
+                    !parse_shape_dim_u32(dims[1], &d.orig_k) || !d.orig_k || d.orig_k > d.K))) {
+                    munmap(map, fsize); close(fd);
+                    set_err(err_buf, err_cap, "Invalid dense orig_shapes_json");
+                    return -7;
+                }
+            }
+            // load_proj already checked each byte span against the mapped payload.
+            const size_t words = size_t(d.N / 32u) * (d.K / 8u) * (4u * d.bpw_x2) * sizeof(uint32_t);
+            const size_t scales = size_t(d.N) * sizeof(float), signs = size_t(d.K / 32u) * sizeof(uint32_t);
+            const size_t bytes = words + scales + signs;
+            if (ctx->limit_bytes && (bytes > ctx->limit_bytes || ctx->wired_bytes > ctx->limit_bytes - bytes)) {
+                munmap(map, fsize); close(fd);
+                set_err(err_buf, err_cap, "Wired memory limit exceeded");
+                return -6;
+            }
+            auto copy = [&](size_t off, size_t len) -> id<MTLBuffer> {
+                if (len > ctx->dev.maxBufferLength) return nil;
+                return [ctx->dev newBufferWithBytes:map_pbase + off length:len options:MTLResourceStorageModeShared];
+            };
+            d.words = copy(pr.trellis_off, words);
+            d.scales = copy(pr.srow_off, scales);
+            d.signs = copy(pr.su_off, signs);
+            uint64_t fp = fnv1a_update(ctx->fingerprint, static_cast<const uint8_t*>(map) + 8, size_t(hlen));
+            munmap(map, fsize); close(fd);
+            if (!d.words || !d.scales || !d.signs || ctx->dense.size() >= INT32_MAX) {
+                set_err(err_buf, err_cap, "Cannot allocate dense projection");
+                return -2;
+            }
+            ctx->dense.push_back(d);
+            ctx->wired_bytes += bytes;
+            ctx->fingerprint = fnv1a_update(fp, dense_prefix, strlen(dense_prefix));
+            return int(ctx->dense.size() - 1);
+        }
 
         LoadedMoeLayer lay;
         lay.map_base = map; lay.map_len = fsize; lay.fd = fd;
@@ -1356,6 +1448,95 @@ extern "C" int utq_metal_load_moe_shard(
         lay.loaded = true;
         ctx->layers[layer_idx] = lay;
         ctx->wired_bytes += plen;
+        return 0;
+    }
+}
+
+extern "C" int utq_metal_load_moe_shard(
+    UtqMetalCtx* ctx, uint32_t layer_idx, const char* shard_path,
+    uint32_t bpw_x2, uint32_t codebook_id, char* err_buf, size_t err_cap
+) {
+    return load_shard(ctx, layer_idx, shard_path, nullptr, bpw_x2, codebook_id, err_buf, err_cap);
+}
+
+extern "C" int utq_metal_load_dense_proj(
+    UtqMetalCtx* ctx, const char* shard_path, const char* proj_prefix,
+    uint32_t bpw_x2, uint32_t codebook_id, char* err_buf, size_t err_cap
+) {
+    if (!proj_prefix || !*proj_prefix) { set_err(err_buf, err_cap, "Missing projection prefix"); return -1; }
+    return load_shard(ctx, 0, shard_path, proj_prefix, bpw_x2, codebook_id, err_buf, err_cap);
+}
+
+extern "C" int utq_metal_dense_dims(
+    const UtqMetalCtx* ctx, int handle,
+    uint32_t* out_n, uint32_t* out_k, uint32_t* out_orig_n, uint32_t* out_orig_k
+) {
+    if (!ctx || handle < 0 || size_t(handle) >= ctx->dense.size()) return -1;
+    const auto& d = ctx->dense[handle];
+    if (out_n) *out_n = d.N;
+    if (out_k) *out_k = d.K;
+    if (out_orig_n) *out_orig_n = d.orig_n;
+    if (out_orig_k) *out_orig_k = d.orig_k;
+    return 0;
+}
+
+extern "C" int utq_metal_dense_forward_f32(
+    UtqMetalCtx* ctx, int handle, const float* x_in, uint32_t n_tokens,
+    uint32_t execution_mode, float* y_out, double* out_gpu_us
+) {
+    if (!ctx || handle < 0 || size_t(handle) >= ctx->dense.size() || !x_in || !y_out || !n_tokens ||
+        execution_mode != UTQ_EXEC_DECODE || uintptr_t(x_in) % alignof(float) || uintptr_t(y_out) % alignof(float))
+        return -1;
+    @autoreleasepool {
+        const auto& d = ctx->dense[handle];
+        const size_t limit = ctx->dev.maxBufferLength;
+        if (n_tokens > limit / sizeof(float) / std::max(d.N, d.K)) return -1;
+        const size_t x_bytes = size_t(n_tokens) * d.K * sizeof(float);
+        const size_t y_bytes = size_t(n_tokens) * d.N * sizeof(float);
+        // At most 32 MiB of dequantized weights, or one 32-row tile for very wide matrices.
+        const size_t tile_bytes = 32ull * d.K * sizeof(float);
+        if (tile_bytes > limit) return -2;
+        const size_t tiles = std::max<size_t>(1, std::min<size_t>(32u << 20, limit) / tile_bytes);
+        const uint32_t chunk = std::min<size_t>(d.N, 32 * tiles);
+        auto unpack = get_pso(ctx, "utq_dense_unpack_f32", nullptr, 0);
+        auto linear = get_pso(ctx, "utq_dense_linear_f32", nullptr, 0);
+        if (!unpack || !linear || unpack.threadExecutionWidth != 32 || unpack.maxTotalThreadsPerThreadgroup < 512 ||
+            !ctx->lut_i8[d.cb]) return -3;
+        const auto opts = MTLResourceStorageModeShared;
+        id<MTLBuffer> x = [ctx->dev newBufferWithBytes:x_in length:x_bytes options:opts];
+        id<MTLBuffer> y = [ctx->dev newBufferWithLength:y_bytes options:opts];
+        id<MTLBuffer> w = [ctx->dev newBufferWithLength:size_t(chunk) * d.K * sizeof(float) options:opts];
+        if (!x || !y || !w) return -2;
+        id<MTLCommandBuffer> cb = [ctx->q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return -3;
+        const uint32_t shifts[] = {25, 23, 22};
+        for (uint32_t first = 0; first < d.N; first += chunk) {
+            const uint32_t rows = std::min(chunk, d.N - first);
+            const uint32_t params[] = {d.N, d.K, first, rows, d.bpw_x2, shifts[d.cb]};
+            [enc setComputePipelineState:unpack];
+            [enc setBuffer:d.words offset:0 atIndex:0];
+            [enc setBuffer:d.scales offset:0 atIndex:1];
+            [enc setBuffer:d.signs offset:0 atIndex:2];
+            [enc setBuffer:ctx->lut_i8[d.cb] offset:0 atIndex:3];
+            [enc setBuffer:w offset:0 atIndex:4];
+            [enc setBytes:params length:sizeof(params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(d.K / 128, rows / 32, 1)
+                 threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+            [enc setComputePipelineState:linear];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:params length:sizeof(params) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(rows, n_tokens, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -4;
+        if (out_gpu_us) *out_gpu_us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+        memcpy(y_out, y.contents, y_bytes);
         return 0;
     }
 }

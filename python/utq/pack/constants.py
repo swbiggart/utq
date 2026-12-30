@@ -129,6 +129,7 @@ UTQ_FORMAT_VERSION = 1
 UTQ_MIN_READER_VERSION = 1
 UTQ_MAX_READER_VERSION = 1
 UTQ_FEATURE_PER_EXPERT = "per_expert_bpw"
+UTQ_FEATURE_RATE_HIGH = "rate_high"
 UTQ_FEATURE_RATE_1P0 = "rate_1p0"
 UTQ_FEATURE_INT8_GS64 = "int8_gs64"
 UTQ_FEATURE_NF4_PLE_GS64 = "nf4_ple_gs64"
@@ -141,6 +142,7 @@ UTQ_KNOWN_FEATURES: frozenset[str] = frozenset({
     "tied_weights",
     UTQ_FEATURE_PER_EXPERT,
     UTQ_FEATURE_RATE_1P0,
+    UTQ_FEATURE_RATE_HIGH,
     UTQ_FEATURE_INT8_GS64,
     UTQ_FEATURE_NF4_PLE_GS64,
     UTQ_FEATURE_NF4_MTP_GS64,
@@ -221,6 +223,10 @@ DEFAULT_CB_SCALE: dict[int, float] = {
     10: 1.16,
     11: 1.16,
     12: 1.22,
+    13: 1.28,
+    14: 1.18,
+    15: 1.18,
+    16: 1.18,
 }
 
 DTYPE_ITEMSIZE: dict[str, int] = {
@@ -244,17 +250,17 @@ DTYPE_ITEMSIZE: dict[str, int] = {
 
 
 def default_codebook_for_bpw_x2(rate_x2: int) -> int:
-    """Return canonical codebook ID for a bpw_x2 in 2..12 (1.0..6.0 bpw)."""
-    if rate_x2 < 2 or rate_x2 > 12:
-        raise ValueError(f"Unsupported bpw_x2={rate_x2} (expected 2..12)")
+    """Return canonical codebook ID for a bpw_x2 in 2..16 (1.0..8.0 bpw)."""
+    if rate_x2 < 2 or rate_x2 > 16:
+        raise ValueError(f"Unsupported bpw_x2={rate_x2} (expected 2..16)")
     if rate_x2 <= 7:
         return 0  # gauss128_i8 (1.0-3.5 bpw)
-    return 2      # gauss1024_i8 (4.0-6.0 bpw, strictly optimal across Gate A & Gate C)
+    return 2      # gauss1024_i8 (4.0-8.0 bpw)
 
 
 def valid_bpw_codebook(rate_x2: int, cb_id: int) -> bool:
     """Return True iff `(bpw_x2, cb_id)` has a compiled CUDA + Metal 4 kernel in `utq.v1`."""
-    if rate_x2 < 2 or rate_x2 > 12:
+    if rate_x2 < 2 or rate_x2 > 16:
         return False
     if rate_x2 <= 7:
         return cb_id == 0

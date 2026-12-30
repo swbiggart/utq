@@ -122,9 +122,13 @@ class TestCalibrateAllocExtStdlib(unittest.TestCase):
             self.assertNotEqual(hm, h1)
 
     def test_empirical_rate_curve_strict_convexity_and_custom_validation(self) -> None:
+        from utq.index._joint_donors import EMPIRICAL_CURVE_1_6
+
         curve = resolve_distortion_curve("empirical")
+        self.assertEqual(curve, EMPIRICAL_CURVE_1_6)
+        self.assertEqual([curve[r] for r in range(13, 17)], [0.0052, 0.0035, 0.00335, 0.00334])
         self.assertEqual(curve, EMPIRICAL_DISTORTION_CURVE)
-        gains = [curve[r] - curve[r + 1] for r in range(3, 12)]
+        gains = [curve[r] - curve[r + 1] for r in range(2, 16)]
         self.assertTrue(all(g > 0.0 for g in gains))
         self.assertTrue(all(a > b for a, b in zip(gains, gains[1:])), f"Not strictly convex: {gains}")
         with self.assertRaises(ValueError):

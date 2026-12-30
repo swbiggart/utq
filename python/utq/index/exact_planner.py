@@ -67,6 +67,8 @@ def plan_exact_per_expert_mix(
     fixed_overhead_gib: float = 0.0,
     rare_prior: float = _defaults.RARE_PRIOR,
     traffic_power: float = _defaults.TRAFFIC_POWER,
+    sensitivity_file: str | pathlib.Path | None = None,
+    sensitivity_blend: float | None = None,
     protect_early_layers: int | str = "auto",
     role_weights: dict[str, float] | None = None,
     min_hits: int = 200,
@@ -75,6 +77,7 @@ def plan_exact_per_expert_mix(
     allow_local: bool = True,
     include_ragged_u8_overhead: bool = True,
     moe_only_overhead: bool = False,
+    _resident_overheads: dict[str, int] | None = None,
     dense_carrier_dir: str | pathlib.Path | None = None,
     require_complete_budget: bool = False,
     local_checkpoint_dir: str | pathlib.Path | None = None,
@@ -214,12 +217,14 @@ def plan_exact_per_expert_mix(
     shard_ov_by_tier, base_ov, ov_extra = compute_layer_shard_overheads(
         sources=sources, common_layers=common_layers, e_by_layer=e_by_layer, step_bytes_lr=step_bytes_lr,
         bpw_x2s=bpw_x2s, roles_by_layer=roles_by_layer, layer_projs_fn=_layer_projs,
-        source_keys=source_keys, moe_only_overhead=moe_only_overhead, carrier_ov_by_layer=carrier_ov,
+        source_keys=source_keys, moe_only_overhead=moe_only_overhead,
+        carrier_ov_by_layer=_resident_overheads or carrier_ov,
     )
 
     protect_early_layers = _defaults.protected_count(protect_early_layers, n_layers)
     traffic = _defaults.layer_traffic(
         index_doc, e_by_layer, source_keys, domain_blend, router_profile, rare_prior, traffic_power,
+        sensitivity_file=sensitivity_file, sensitivity_blend=sensitivity_blend,
     )
     h_star, imputed_curves = load_imputed_isotonic_h_err(
         source_stats, source_keys, common_layers, roles_by_layer, e_by_layer, bpw_x2s=bpw_x2s, min_hits=min_hits

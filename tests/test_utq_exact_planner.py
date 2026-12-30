@@ -419,14 +419,18 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
             cuda = cuda_encoder_source_tag(pkg_dir, UTQ_ROOT)
             metal = metal_encoder_source_tag(pkg_dir, UTQ_ROOT)
-            self.assertEqual(cuda, "185d710a87e2")
-            self.assertEqual(metal, "metal_5f0a3ee9b97a")
+            self.assertEqual(cuda, "512dc5aeecf7")
+            self.assertEqual(metal, "metal_8af6e58e81e5")
         with temporary_env({"UTQ_SCALE_REFIT": "0"}):
             self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), cuda)
             self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), metal)
         from utq.pack.constants import canonical_equivalent_encoder_tag, encoder_tags_equivalent
 
-        for old, current in (("06690f57d415", cuda), ("metal_9c4152df5267", metal)):
+        for old, current in (
+            ("137edd42b440", cuda), ("metal_c4473a6e1f7e", metal),
+            ("06690f57d415", cuda), ("185d710a87e2", cuda), ("c05597651ee3", cuda), ("757f9a13464d", cuda),
+            ("metal_9c4152df5267", metal), ("metal_5f0a3ee9b97a", metal),
+        ):
             self.assertTrue(encoder_tags_equivalent([old, current]))
             self.assertEqual(canonical_equivalent_encoder_tag([old, current]), current)
         for ctag in ("06690f57d415", cuda):

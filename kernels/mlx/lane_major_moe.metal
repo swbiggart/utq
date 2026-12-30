@@ -238,7 +238,7 @@
         const uint grp = g4 >> 1;
         const uint t   = ((g4 & 1u) << 2) + sg;
         {
-            uint lo32, hi32;
+            uint lo32; ulong hi32;
             UtqLmTileLoHiDev<R>::run(wg + w_rt_off + ulong(grp) * ulong(grp_stride), t, lane, lo32, hi32);
             threadgroup half* dw = sm.u.k.s_W + lane * LD + sg * 8u;
             *reinterpret_cast<threadgroup half4*>(dw) = half4(
@@ -267,7 +267,7 @@
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
-            uint lo32, hi32;
+            uint lo32; ulong hi32;
             UtqLmTileLoHiDev<R>::run(wu + w_rt_off + ulong(grp) * ulong(grp_stride), t, lane, lo32, hi32);
             threadgroup half* dw = sm.u.k.s_W + lane * LD + sg * 8u;
             *reinterpret_cast<threadgroup half4*>(dw) = half4(
@@ -392,7 +392,7 @@
     for (uint g4 = 0u; g4 < n_g4; ++g4) {
         const uint grp = g4 >> 1;
         const uint t   = ((g4 & 1u) << 2) + sg;
-        uint lo32, hi32;
+        uint lo32; ulong hi32;
         UtqLmTileLoHiDev<R>::run(words + w_rt_off + ulong(grp) * ulong(grp_stride), t, lane, lo32, hi32);
         threadgroup half* dw = sm.u.k.s_W + lane * LD + sg * 8u;
         *reinterpret_cast<threadgroup half4*>(dw) = half4(

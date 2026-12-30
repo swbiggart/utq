@@ -113,6 +113,8 @@ def quantize_vision_tower(
         "vision_codebook_id": str(cb), "vision_warm_steps": str(warm_steps), "vision_row_chunk": str(row_chunk),
         "vision_damp": str(damp), "vision_block_ldl": str(block_ldl),
     }
+    if rx2 >= 13:
+        meta["required_features_json"] = _json(["rate_high"])
     path = assert_safe_output_dir(Path(out_dir), "quantize_vision_tower") / VISION_SHARD_NAME
     summary = {"shard": path.name, "bpw_x2": rx2, "codebook_id": cb, "vision_weights_sha256": digest,
                "vision_tensor_count": len(records)}

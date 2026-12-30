@@ -39,8 +39,8 @@ static constexpr float    SCALE_FACTOR     = 128.0f;
 
 enum CodebookId : uint32_t {
     CB_GAUSS128_I8  = 0u, // 64 positive mags  -> 128 signed int8 entries  (shift=25), 1.0-3.5 bpw
-    CB_GAUSS512_I8  = 1u, // 256 positive mags -> 512 signed int8 entries  (shift=23), 4.0-6.0 bpw
-    CB_GAUSS1024_I8 = 2u, // 512 positive mags -> 1024 signed int8 entries (shift=22), 4.0-6.0 bpw
+    CB_GAUSS512_I8  = 1u, // 256 positive mags -> 512 signed int8 entries  (shift=23), 4.0-8.0 bpw
+    CB_GAUSS1024_I8 = 2u, // 512 positive mags -> 1024 signed int8 entries (shift=22), 4.0-8.0 bpw
 };
 
 enum ActMode : uint32_t {
@@ -115,7 +115,7 @@ UTQ_HD uint32_t pad_up(uint32_t x, uint32_t align) {
 }
 
 // ============================================================================
-// Exact Little-Endian LSB-First Circular Ring Bit-Unpack (bpw_x2 = 2..12)
+// Exact Little-Endian LSB-First Circular Ring Bit-Unpack (bpw_x2 = 2..16)
 //
 // Input ring array `tw_ring[0 .. nwords + 1]` (nwords = 4 * bpw_x2):
 //   tw_ring[0]          = tw[nwords - 1]  (circular tail-biting prefix)
@@ -124,7 +124,7 @@ UTQ_HD uint32_t pad_up(uint32_t x, uint32_t align) {
 //
 // Right-shift trellis transition:
 //   s_i = (s_{i-1} >> k_i) | (b_i << (16 - k_i))
-// Lane `lane` (0..31) extracts 8 sequential 16-bit states from ONE 64-bit window
+// Lane `lane` (0..31) extracts 8 sequential 16-bit states from the ring
 // starting at ring bit `b0 = 16 + 4 * lane * bpw_x2 + k_even` with ZERO branches!
 // ============================================================================
 template <uint32_t BPW_X2>
@@ -133,6 +133,18 @@ UTQ_HD void lane_states_ring(const uint32_t* tw_ring, uint32_t lane, uint32_t (&
     constexpr uint32_t k_odd  = (BPW_X2 + 1u) >> 1;
     constexpr bool TWO_WORD = (BPW_X2 == 2u || BPW_X2 == 3u || BPW_X2 == 4u || BPW_X2 == 5u || BPW_X2 == 6u || BPW_X2 == 8u);
     const uint32_t b0   = 16u + 4u * lane * BPW_X2 + k_even;
+    // A complete lane spans up to 72 bits. Each pair fits in two adjacent words.
+    if constexpr (BPW_X2 >= 13u) {
+        for (uint32_t pair = 0u; pair < 4u; ++pair) {
+            const uint32_t pos = b0 + pair * BPW_X2;
+            const uint32_t wi = pos >> 5;
+            const uint64_t window = uint64_t(tw_ring[wi]) | (uint64_t(tw_ring[wi + 1u]) << 32);
+            const uint32_t pair_bits = uint32_t(window >> (pos & 31u));
+            s[2u * pair] = pair_bits & 0xffffu;
+            s[2u * pair + 1u] = (pair_bits >> k_odd) & 0xffffu;
+        }
+        return;
+    }
     const uint32_t widx = b0 >> 5;
     const uint32_t off  = b0 & 31u;
     const uint32_t t0   = tw_ring[widx];
@@ -172,6 +184,18 @@ UTQ_HD void lane_states_rt(const uint32_t* tw, uint32_t bpw_x2, uint32_t lane, u
         return (idx <= nwords) ? tw[idx - 1u] : 0u;
     };
     const uint32_t b0   = 16u + 4u * lane * bpw_x2 + k_even;
+    // A complete lane spans up to 72 bits. Each pair fits in two adjacent words.
+    if (bpw_x2 >= 13u) {
+        for (uint32_t pair = 0u; pair < 4u; ++pair) {
+            const uint32_t pos = b0 + pair * bpw_x2;
+            const uint32_t wi = pos >> 5;
+            const uint64_t window = uint64_t(ring_word(wi)) | (uint64_t(ring_word(wi + 1u)) << 32);
+            const uint32_t pair_bits = uint32_t(window >> (pos & 31u));
+            s[2u * pair] = pair_bits & 0xffffu;
+            s[2u * pair + 1u] = (pair_bits >> k_odd) & 0xffffu;
+        }
+        return;
+    }
     const uint32_t widx = b0 >> 5;
     const uint32_t off  = b0 & 31u;
     const uint64_t lo64 = (static_cast<uint64_t>(ring_word(widx + 1u)) << 32) | static_cast<uint64_t>(ring_word(widx));
@@ -347,6 +371,10 @@ inline float default_cb_scale(uint32_t bpw_x2) {
         case 10u: return 1.16f;
         case 11u: return 1.16f;
         case 12u: return 1.22f;
+        case 13u: return 1.28f;
+        case 14u:
+        case 15u:
+        case 16u: return 1.18f;
         default:  return 1.10f;
     }
 }

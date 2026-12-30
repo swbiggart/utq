@@ -16,7 +16,7 @@ from .._core.paths import (
 )
 from .constants import (
     CB_SPECS, UTQ_BIT_ORDER, UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_NF4_MTP_GS64,
-    UTQ_FEATURE_NF4_PLE_GS64, UTQ_FEATURE_PER_EXPERT, UTQ_FEATURE_RATE_1P0,
+    UTQ_FEATURE_NF4_PLE_GS64, UTQ_FEATURE_PER_EXPERT, UTQ_FEATURE_RATE_1P0, UTQ_FEATURE_RATE_HIGH,
     UTQ_FORMAT_VERSION, UTQ_MAX_PASSTHROUGH_SHARD_BYTES, UTQ_MIN_READER_VERSION,
     UTQ_MUL_CONST, UTQ_SCALE_FACTOR, infer_tensor_kind, valid_bpw_codebook,
 )
@@ -106,10 +106,11 @@ def finalize_utq_dir(
     shard_tensor_keys: dict[str, tuple[str, ...]] = {}
 
     has_any_per_expert = False
-    has_any_rate_1p0 = False
+    has_any_rate_1p0 = has_rate_high = False
     utq_shard_headers: list[tuple[str, dict[str, Any]]] = []
     for sp in utq_shards:
         ver_sp = verify_utq_safetensors(sp, strict_utq=True)
+        has_rate_high |= ver_sp["has_rate_high"]
         flat_map = ver_sp.get("flat_info", {})
         if flat_map:
             has_any_per_expert = True
@@ -468,6 +469,8 @@ def finalize_utq_dir(
         cfg_extra_feats.append(UTQ_FEATURE_PER_EXPERT)
     if has_any_rate_1p0:
         cfg_extra_feats.append(UTQ_FEATURE_RATE_1P0)
+    if has_rate_high:
+        cfg_extra_feats.append(UTQ_FEATURE_RATE_HIGH)
     if aux_recorded["int8_gs64"]:
         cfg_extra_feats.append(UTQ_FEATURE_INT8_GS64)
     if stamp_ple_dtype == "nf4_gs64":

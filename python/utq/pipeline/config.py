@@ -241,11 +241,14 @@ def _load_layer_hessians(
                 if isinstance(obj, dict):
                     hits = obj.get("hits")
                     loaded: dict[str, Any] = {}
+                    owners = [v.untyped_storage().data_ptr() for v in obj.values()
+                              if isinstance(v, torch.Tensor) and not shapes_only]
                     for k, v in obj.items():
                         if k == "hits" and shapes_only:
                             continue
                         if isinstance(v, torch.Tensor) and v.ndim == 3 and hits is not None and not shapes_only:
-                            loaded[k] = compute_heff_shrinkage(v, hits, shrink_alpha=shrink_alpha)
+                            unique = owners.count(v.untyped_storage().data_ptr()) == 1 and v.is_contiguous()
+                            loaded[k] = compute_heff_shrinkage(v, hits, shrink_alpha=shrink_alpha, inplace=unique)
                         else:
                             loaded[k] = v
                     return loaded
@@ -283,7 +286,7 @@ def _load_layer_hessians(
                             continue
                         raw = np.fromfile(bp, dtype=np.float64)
                         h_raw = torch.from_numpy(raw.reshape(E, K, K))
-                        out[hkey] = compute_heff_shrinkage(h_raw, hits_t, shrink_alpha=shrink_alpha)
+                        out[hkey] = compute_heff_shrinkage(h_raw, hits_t, shrink_alpha=shrink_alpha, inplace=True)
                         del h_raw, raw
 
     if dense_hessian_dir is not None:

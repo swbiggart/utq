@@ -7,6 +7,7 @@ import gzip
 import json
 import math
 import tempfile
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -16,6 +17,10 @@ from ..pack import canonical_json_sha256
 from ._helpers import _sha256_file
 
 Document = tuple[str, str, list[int]]
+
+# Cached candidates can reach different lazy wrappers during model construction.
+# Keep the guard local to loading so workers still run inference in parallel.
+_LOAD_LOCK = threading.Lock()
 
 
 def available_gib() -> float:
@@ -182,7 +187,6 @@ def _empty_cache(cuda, gpu):
 def score_checkpoint(root: Path, base: Path | None, gpu: int | tuple[int, ...], docs: list[Document], records) -> dict:
     import torch
 
-    from ..hf import load
     from ._tune_search import summarize
 
     gpus = (gpu,) if isinstance(gpu, int) else gpu
@@ -193,7 +197,10 @@ def score_checkpoint(root: Path, base: Path | None, gpu: int | tuple[int, ...], 
         for g in reversed(gpus):
             cleanup.callback(_empty_cache, torch.cuda, g)
         cleanup.callback(gc.collect)
-        model = load(root, base_dir=base, device=device, dtype=torch.bfloat16, return_tokenizer=False, **options)
+        with _LOAD_LOCK:
+            from ..hf import load
+
+            model = load(root, base_dir=base, device=device, dtype=torch.bfloat16, return_tokenizer=False, **options)
         logits = None
         try:
             for g in getattr(model, "_utq_cuda_runtimes", {}):

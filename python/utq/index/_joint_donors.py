@@ -36,6 +36,11 @@ EMPIRICAL_CURVE_1_6: dict[int, float] = {
     10: 0.0362,
     11: 0.0186,
     12: 0.0096,
+    # Measured gauss1024_i8 SNR approaches the signed int8 grid floor above 7 bpw.
+    13: 0.0052,
+    14: 0.0035,
+    15: 0.00335,
+    16: 0.00334,
 }
 
 
@@ -50,6 +55,12 @@ class AuxDonorSpec:
     loss: float | None = None
     path: str | None = None
     sha256: str | None = None
+    resident_bytes: int | None = None
+
+    @property
+    def cost_bytes(self) -> int:
+        """Keep the file size pin independent of the tuning budget."""
+        return self.size_bytes if self.resident_bytes is None else self.resident_bytes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,6 +74,7 @@ class DenseDonorSpec:
     layer_losses: dict[str, float] | None = None
     local_dir: str | None = None
     layer_shas: dict[str, str] | None = None
+    layer_bpw_x2: dict[str, int] | None = None
 
 
 def _detect_3d_rate_cb(shard_path: pathlib.Path) -> tuple[int, int] | None:
@@ -159,7 +171,7 @@ def discover_aux_donors(
     used_keys: set[str] = set()
     for item in donor_specs:
         if isinstance(item, AuxDonorSpec):
-            if item.size_bytes <= 0 or not valid_mix_bpw_codebook(item.bpw_x2, item.codebook_id):
+            if not 0 < item.cost_bytes <= item.size_bytes or not valid_mix_bpw_codebook(item.bpw_x2, item.codebook_id):
                 raise ValueError(f"{kind} donor {item.key!r}: invalid size or (bpw_x2, codebook_id)")
             out.append(item)
             used_keys.add(item.key)
@@ -299,28 +311,28 @@ def resolve_joint_donor_pool(
     def _aux_step_ratio(cands: Sequence[AuxDonorSpec]) -> float:
         if len(cands) >= 2:
             steps = [
-                (cands[i + 1].size_bytes - cands[i].size_bytes) / float(cands[i + 1].bpw_x2 - cands[i].bpw_x2)
+                (cands[i + 1].cost_bytes - cands[i].cost_bytes) / float(cands[i + 1].bpw_x2 - cands[i].bpw_x2)
                 for i in range(len(cands) - 1)
-                if cands[i + 1].bpw_x2 > cands[i].bpw_x2 and cands[i + 1].size_bytes > cands[i].size_bytes
+                if cands[i + 1].bpw_x2 > cands[i].bpw_x2 and cands[i + 1].cost_bytes > cands[i].cost_bytes
             ]
             if steps:
                 return max(0.05, float(statistics.median(steps)) / avg_moe_step)
         if cands:
-            return max(0.05, (cands[0].size_bytes / float(max(1, cands[0].bpw_x2))) / avg_moe_step)
+            return max(0.05, (cands[0].cost_bytes / float(max(1, cands[0].bpw_x2))) / avg_moe_step)
         return 1.0
 
     emb_w = float(embed_weight) if embed_weight is not None else 4.0 * _aux_step_ratio(res_embed)
     lm_w = float(lm_head_weight) if lm_head_weight is not None else 18.0 * _aux_step_ratio(res_lm)
     embed_opts: list[tuple[AuxDonorSpec | None, int, float]] = (
         [
-            (e, e.size_bytes, float(e.loss) if e.loss is not None else emb_w * scale_h * EMPIRICAL_CURVE_1_6[e.bpw_x2])
+            (e, e.cost_bytes, float(e.loss) if e.loss is not None else emb_w * scale_h * EMPIRICAL_CURVE_1_6[e.bpw_x2])
             for e in res_embed
         ]
         if res_embed else [(None, 0, 0.0)]
     )
     lm_opts: list[tuple[AuxDonorSpec | None, int, float]] = (
         [
-            (h, h.size_bytes, float(h.loss) if h.loss is not None else lm_w * scale_h * EMPIRICAL_CURVE_1_6[h.bpw_x2])
+            (h, h.cost_bytes, float(h.loss) if h.loss is not None else lm_w * scale_h * EMPIRICAL_CURVE_1_6[h.bpw_x2])
             for h in res_lm
         ]
         if res_lm else [(None, 0, 0.0)]
@@ -328,7 +340,7 @@ def resolve_joint_donor_pool(
     dense_losses: dict[str, list[float]] = {
         lk: [
             float(d.layer_losses[lk]) if (d.layer_losses is not None and lk in d.layer_losses)
-            else float(dense_weight) * scale_h * EMPIRICAL_CURVE_1_6[d.bpw_x2]
+            else float(dense_weight) * scale_h * EMPIRICAL_CURVE_1_6[(d.layer_bpw_x2 or {}).get(lk, d.bpw_x2)]
             for d in resolved_dense
         ]
         for lk in common_layers
@@ -426,6 +438,7 @@ def assemble_joint_recipe(
     include_ragged_u8_overhead: bool,
     allow_local: bool,
     cand_done: int,
+    direct: Sequence[tuple[int, list[int]]] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct exact layers, assert strict byte cap, validate, and seal a joint `utq.recipe.v1`."""
     layers_recipe, layer_dense_donor, layer_dense_bytes = {}, {}, {}
@@ -433,12 +446,15 @@ def assemble_joint_recipe(
     total_w_rx2 = total_pw = 0.0
     max_layer_buckets, active_tier_keys = 1, set()
     for l_idx, lk in enumerate(common_layers):
-        jl, sid = chosen_jm[l_idx]
-        di, sub, uv, jm = best_meta[l_idx][jl][sid]
         e_dim = e_by_layer[lk]
-        unit_t = reconstruct_joint_layer_units(
-            layer_unit_mults[l_idx], layer_unit_losses[l_idx], bpw_x2s, best_base_rx2, sub, uv, jm, e_dim, tie_mode
-        )
+        if direct is not None:
+            di, unit_t = direct[l_idx]
+        else:
+            jl, sid = chosen_jm[l_idx]
+            di, sub, uv, jm = best_meta[l_idx][jl][sid]
+            unit_t = reconstruct_joint_layer_units(
+                layer_unit_mults[l_idx], layer_unit_losses[l_idx], bpw_x2s, best_base_rx2, sub, uv, jm, e_dim, tie_mode
+            )
         dspec = resolved_dense[di]
         layer_dense_donor[lk], layer_dense_bytes[lk] = dspec.key, int(dspec.layer_bytes[lk])
         used_dense += int(dspec.layer_bytes[lk])
@@ -469,8 +485,8 @@ def assemble_joint_recipe(
         else:
             layers_recipe[lk] = {"mode": "per_expert", "num_experts": e_dim, "projections": proj_out}
 
-    embed_b = chosen_e.size_bytes if chosen_e is not None else 0
-    lm_b = chosen_h.size_bytes if chosen_h is not None else 0
+    embed_b = chosen_e.cost_bytes if chosen_e is not None else 0
+    lm_b = chosen_h.cost_bytes if chosen_h is not None else 0
     kv_bytes, fixed_ov_bytes = int(round(float(kv_gib) * _GIB)), int(round(float(fixed_overhead_gib) * _GIB))
     used_moe_bytes = used_trellis + used_dense + (used_ragged if include_ragged_u8_overhead else 0)
     used_total_bytes = fixed_non_routed_bytes + comp_bytes + kv_bytes + fixed_ov_bytes + used_moe_bytes + embed_b + lm_b
@@ -485,19 +501,27 @@ def assemble_joint_recipe(
     moe_gib, comp_gib = used_moe_bytes / _GIB, (comp_bytes + embed_b + lm_b) / _GIB
     weights_gib = moe_gib + comp_gib + (fixed_non_routed_bytes / _GIB)
     est_res_gib = weights_gib + float(kv_gib) + float(fixed_overhead_gib)
+    def aux_pin(donor):
+        if donor is None:
+            return None
+        pin = dataclasses.asdict(donor)
+        pin.pop("resident_bytes")
+        return pin
+
     joint_meta: dict[str, Any] = {
         "dense_donors": {
             d.key: {
                 "bpw_x2": d.bpw_x2, "codebook_id": d.codebook_id,
                 **({"local_dir": d.local_dir} if d.local_dir else {}),
                 **({"layer_shas": d.layer_shas} if d.layer_shas else {}),
+                **({"layer_bpw_x2": d.layer_bpw_x2} if d.layer_bpw_x2 else {}),
             }
             for d in resolved_dense
         },
         "layer_dense_donor": layer_dense_donor, "layer_dense_bytes": layer_dense_bytes,
         "has_explicit_dense": has_explicit_dense,
-        "embed": dataclasses.asdict(chosen_e) if chosen_e is not None else None,
-        "lm_head": dataclasses.asdict(chosen_h) if chosen_h is not None else None,
+        "embed": aux_pin(chosen_e),
+        "lm_head": aux_pin(chosen_h),
         "max_rates": int(max_rates) if max_rates is not None else None,
         "active_expert_tiers": sorted(active_tier_keys),
         "dense_bytes_total": int(used_dense), "embed_bytes": int(embed_b), "lm_head_bytes": int(lm_b),
@@ -509,7 +533,7 @@ def assemble_joint_recipe(
         "schema_version": UTQ_RECIPE_SCHEMA, "base_model": str(index_doc["base_model"]),
         "compat_fingerprint": str(index_doc["compat_fingerprint"]),
         "author": next(iter(authors)) if len(authors) == 1 else "multi-author",
-        "granularity": "expert", "planner": "joint_exact_dp",
+        "granularity": "expert", "planner": "joint_lagrangian" if direct is not None else "joint_exact_dp",
         "budget_scope": (
             "total_resident" if (bool(selected_components) or int(fixed_non_routed_bytes) > 0) else "routed_shards_only"
         ),

@@ -60,9 +60,11 @@ def dequantize_utq_tensor(
         raise ValueError(f"Expected 3D or 4D trellis tensor, got {tuple(trellis_u32.shape)}")
 
     E_all, n_rt, n_cb, nwords = tw.shape
-    if nwords % 4 != 0 or not (8 <= nwords <= 48):
+    if nwords % 4 != 0 or not (8 <= nwords <= 64):
         raise ValueError(f"Invalid trellis nwords={nwords}")
     rate_x2 = nwords // 4
+    if rate_x2 >= 13 and cb_id not in (1, 2):
+        raise ValueError(f"Invalid (bpw_x2={rate_x2}, cb_id={cb_id}) pairing")
     if rate_x2 == 2 and cb_id != 0:
         raise ValueError(f"Invalid (bpw_x2={rate_x2}, cb_id={cb_id}) pairing (1.0 bpw requires cb_id=0)")
     k_even = rate_x2 >> 1
@@ -122,7 +124,12 @@ def dequantize_utq_tensor(
     states_list = []
     for pair in range(4):
         for sh in (pair * rate_x2, pair * rate_x2 + k_odd):
-            if sh + 16 <= 32:
+            if sh + 16 > 64:
+                pos = b0 + sh
+                wi = pos >> 5
+                window = tw_ring[..., wi] | (tw_ring[..., wi + 1] << 32)
+                st = (window >> (pos & 31)) & 0xFFFF
+            elif sh + 16 <= 32:
                 st = (lo32 >> sh) & 0xFFFF
             elif sh >= 32:
                 st = (hi32 >> (sh - 32)) & 0xFFFF

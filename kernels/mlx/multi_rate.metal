@@ -152,28 +152,28 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
     float acc_g = 0.0f, acc_u = 0.0f;
     uint active_sk = 0u;
 
-    if (0 < K_ACT && rcb == ((uint(C0) << 4u) | uint(R0))) {
+    if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
         active_sk = UtqMrDecGuSlot<(0 < K_ACT), uint(C0), uint(R0), uint(S0), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (1 < K_ACT && rcb == ((uint(C1) << 4u) | uint(R1))) {
+    } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
         active_sk = UtqMrDecGuSlot<(1 < K_ACT), uint(C1), uint(R1), uint(S1), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (2 < K_ACT && rcb == ((uint(C2) << 4u) | uint(R2))) {
+    } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
         active_sk = UtqMrDecGuSlot<(2 < K_ACT), uint(C2), uint(R2), uint(S2), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (3 < K_ACT && rcb == ((uint(C3) << 4u) | uint(R3))) {
+    } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
         active_sk = UtqMrDecGuSlot<(3 < K_ACT), uint(C3), uint(R3), uint(S3), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (4 < K_ACT && rcb == ((uint(C4) << 4u) | uint(R4))) {
+    } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
         active_sk = UtqMrDecGuSlot<(4 < K_ACT), uint(C4), uint(R4), uint(S4), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (5 < K_ACT && rcb == ((uint(C5) << 4u) | uint(R5))) {
+    } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
         active_sk = UtqMrDecGuSlot<(5 < K_ACT), uint(C5), uint(R5), uint(S5), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (6 < K_ACT && rcb == ((uint(C6) << 4u) | uint(R6))) {
+    } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
         active_sk = UtqMrDecGuSlot<(6 < K_ACT), uint(C6), uint(R6), uint(S6), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
-    } else if (7 < K_ACT && rcb == ((uint(C7) << 4u) | uint(R7))) {
+    } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
         active_sk = UtqMrDecGuSlot<(7 < K_ACT), uint(C7), uint(R7), uint(S7), NTHREADS, USE_HALF>::run(
             x_in, su_in, wg_flat, wu_flat, g_off, u_off, lut_all, s_lut, rt, pad_H, orig_H, tid, sg, lane, acc_g, acc_u);
     }
@@ -246,28 +246,28 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
     acc[0] = 0.0f;
     uint active_sk = 0u;
 
-    if (0 < K_ACT && rcb == ((uint(C0) << 4u) | uint(R0))) {
+    if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
         active_sk = UtqMrDecProjSlot<(0 < K_ACT), uint(C0), uint(R0), uint(S0), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (1 < K_ACT && rcb == ((uint(C1) << 4u) | uint(R1))) {
+    } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
         active_sk = UtqMrDecProjSlot<(1 < K_ACT), uint(C1), uint(R1), uint(S1), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (2 < K_ACT && rcb == ((uint(C2) << 4u) | uint(R2))) {
+    } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
         active_sk = UtqMrDecProjSlot<(2 < K_ACT), uint(C2), uint(R2), uint(S2), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (3 < K_ACT && rcb == ((uint(C3) << 4u) | uint(R3))) {
+    } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
         active_sk = UtqMrDecProjSlot<(3 < K_ACT), uint(C3), uint(R3), uint(S3), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (4 < K_ACT && rcb == ((uint(C4) << 4u) | uint(R4))) {
+    } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
         active_sk = UtqMrDecProjSlot<(4 < K_ACT), uint(C4), uint(R4), uint(S4), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (5 < K_ACT && rcb == ((uint(C5) << 4u) | uint(R5))) {
+    } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
         active_sk = UtqMrDecProjSlot<(5 < K_ACT), uint(C5), uint(R5), uint(S5), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (6 < K_ACT && rcb == ((uint(C6) << 4u) | uint(R6))) {
+    } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
         active_sk = UtqMrDecProjSlot<(6 < K_ACT), uint(C6), uint(R6), uint(S6), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
-    } else if (7 < K_ACT && rcb == ((uint(C7) << 4u) | uint(R7))) {
+    } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
         active_sk = UtqMrDecProjSlot<(7 < K_ACT), uint(C7), uint(R7), uint(S7), NTHREADS, USE_HALF>::run(
             x_in, su_in, w_flat, w_off, lut_all, s_lut, rt, n_rt, pad_K, orig_K, tid, sg, lane, acc);
     }
@@ -338,21 +338,21 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
     alignas(16) threadgroup half a[BM * LD];
 
     bool matched = true;
-    if (0 < K_ACT && rcb == ((uint(C0) << 4u) | uint(R0))) {
+    if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
         UtqMrPreLutSlot<(0 < K_ACT), uint(C0)>::run(lut_all, s_lut, tid);
-    } else if (1 < K_ACT && rcb == ((uint(C1) << 4u) | uint(R1))) {
+    } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
         UtqMrPreLutSlot<(1 < K_ACT), uint(C1)>::run(lut_all, s_lut, tid);
-    } else if (2 < K_ACT && rcb == ((uint(C2) << 4u) | uint(R2))) {
+    } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
         UtqMrPreLutSlot<(2 < K_ACT), uint(C2)>::run(lut_all, s_lut, tid);
-    } else if (3 < K_ACT && rcb == ((uint(C3) << 4u) | uint(R3))) {
+    } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
         UtqMrPreLutSlot<(3 < K_ACT), uint(C3)>::run(lut_all, s_lut, tid);
-    } else if (4 < K_ACT && rcb == ((uint(C4) << 4u) | uint(R4))) {
+    } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
         UtqMrPreLutSlot<(4 < K_ACT), uint(C4)>::run(lut_all, s_lut, tid);
-    } else if (5 < K_ACT && rcb == ((uint(C5) << 4u) | uint(R5))) {
+    } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
         UtqMrPreLutSlot<(5 < K_ACT), uint(C5)>::run(lut_all, s_lut, tid);
-    } else if (6 < K_ACT && rcb == ((uint(C6) << 4u) | uint(R6))) {
+    } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
         UtqMrPreLutSlot<(6 < K_ACT), uint(C6)>::run(lut_all, s_lut, tid);
-    } else if (7 < K_ACT && rcb == ((uint(C7) << 4u) | uint(R7))) {
+    } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
         UtqMrPreLutSlot<(7 < K_ACT), uint(C7)>::run(lut_all, s_lut, tid);
     } else {
         matched = false;
@@ -381,21 +381,21 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
         threadgroup half* dst = weights + tid * LD;
         if (rt_ok) {
             const ulong gi = rt_grp_base + ulong(k);
-            if (0 < K_ACT && rcb == ((uint(C0) << 4u) | uint(R0))) {
+            if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
                 UtqMrPreUnpackSlot<(0 < K_ACT), uint(C0), uint(R0)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (1 < K_ACT && rcb == ((uint(C1) << 4u) | uint(R1))) {
+            } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
                 UtqMrPreUnpackSlot<(1 < K_ACT), uint(C1), uint(R1)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (2 < K_ACT && rcb == ((uint(C2) << 4u) | uint(R2))) {
+            } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
                 UtqMrPreUnpackSlot<(2 < K_ACT), uint(C2), uint(R2)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (3 < K_ACT && rcb == ((uint(C3) << 4u) | uint(R3))) {
+            } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
                 UtqMrPreUnpackSlot<(3 < K_ACT), uint(C3), uint(R3)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (4 < K_ACT && rcb == ((uint(C4) << 4u) | uint(R4))) {
+            } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
                 UtqMrPreUnpackSlot<(4 < K_ACT), uint(C4), uint(R4)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (5 < K_ACT && rcb == ((uint(C5) << 4u) | uint(R5))) {
+            } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
                 UtqMrPreUnpackSlot<(5 < K_ACT), uint(C5), uint(R5)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (6 < K_ACT && rcb == ((uint(C6) << 4u) | uint(R6))) {
+            } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
                 UtqMrPreUnpackSlot<(6 < K_ACT), uint(C6), uint(R6)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (7 < K_ACT && rcb == ((uint(C7) << 4u) | uint(R7))) {
+            } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
                 UtqMrPreUnpackSlot<(7 < K_ACT), uint(C7), uint(R7)>::run(w_exp, gi, s_lut, dst, lane);
             }
         } else {

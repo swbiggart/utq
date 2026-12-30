@@ -5,7 +5,7 @@
     constexpr uint R      = uint(RATE_X2);
     constexpr uint nwords = 4u * R;
     constexpr uint B      = 4u * R;
-    constexpr ulong BMASK = (1ul << B) - 1ul;
+    constexpr ulong BMASK = ~0ul >> (64u - B);
 
     const uint n_groups_tot = params[0];
     const uint grp_idx = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
@@ -205,7 +205,7 @@
         for (uint grp = grp0; grp < grp1; ++grp) {
             const device uint* gp = w_base + ulong(grp) * ulong(grp_stride);
             for (uint t = 0u; t < 8u; ++t) {
-                uint lo32, hi32;
+                uint lo32; ulong hi32;
                 UtqLmTileLoHiDev<R>::run(gp, t, lane, lo32, hi32);
                 uint st[8];
                 utq_lm_lohi_to_s8<R>(lo32, hi32, st);

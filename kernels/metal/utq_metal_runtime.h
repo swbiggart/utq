@@ -70,6 +70,31 @@ int utq_metal_load_moe_shard(
     size_t err_cap
 );
 
+// Load a named 2D projection from a utq.v1 shard. The context retains a copy of
+// just its packed tensors until destruction. Returns a nonnegative handle or a
+// negative status with an optional diagnostic. Both auto-read sentinels apply.
+// Valid bpw_x2 values are 2..7 for codebook 0 and 8..16 for codebooks 1 and 2.
+int utq_metal_load_dense_proj(
+    UtqMetalCtx* ctx, const char* shard_path, const char* proj_prefix,
+    uint32_t bpw_x2, uint32_t codebook_id, char* err_buf, size_t err_cap
+);
+
+// Padded dimensions (N divisible by 32, K by 128) and optional logical dimensions.
+int utq_metal_dense_dims(
+    const UtqMetalCtx* ctx, int proj_handle,
+    uint32_t* out_n, uint32_t* out_k, uint32_t* out_orig_n, uint32_t* out_orig_k
+);
+
+// Synchronous FP32 Y[M,N] = X[M,K] @ W.T for M = n_tokens >= 1. Use padded,
+// row-major host buffers and zero-fill input padding. Pass UTQ_EXEC_DECODE for
+// all batch sizes. GPU timing is optional. Serialize calls on the same context.
+// Returns 0 on success, -1 for invalid arguments, -2 for allocation failure,
+// -3 for dispatch errors, or -4 for a device error.
+int utq_metal_dense_forward_f32(
+    UtqMetalCtx* ctx, int proj_handle, const float* x_in, uint32_t n_tokens,
+    uint32_t execution_mode, float* y_out, double* out_gpu_us
+);
+
 // Execute one full routed MoE layer (gate + up + SwiGLU/SiTU + down + weighted top-k sum).
 // Phase dispatch is keyed strictly on explicit `execution_mode`:
 //   - `UTQ_EXEC_DECODE` (0): deterministic 2-pass Split-K decode GEMV (BF16 x_rot, bit-exact spec verify!)

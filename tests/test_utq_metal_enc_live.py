@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from test_utq_metal_enc import (
-    ALL_15_VALID_MODES,
+    ALL_VALID_MODES,
     CAN_RUN_LIVE_METAL,
     HAS_SAFETENSORS,
     HAS_TORCH,
@@ -43,7 +43,32 @@ class TestUtqMetalEncoderLive(unittest.TestCase):
         if getattr(cls, "_ref_tmpdir", None) is not None:
             cls._ref_tmpdir.cleanup()
 
-    def test_all_15_valid_modes_exact_viterbi_and_decode_ref_parity(self) -> None:
+    def test_high_precision_gaussian_snr(self) -> None:
+        import utq_decode_ref
+
+        weights = np.random.default_rng(20260416).standard_normal((1, 1024, 128)).astype(np.float32)
+        lut, rms = build_signed_i8_lut(2)
+        previous = 0.0
+        for r in range(12, 17):
+            scale = DEFAULT_CB_SCALE[r] / rms
+            positive = np.frombuffer(lut, np.int8)[:CB_SPECS[2][1]].astype(np.float64) * scale
+            quantized, words, _, _ = self.enc.quantize_numpy_ldlq(
+                weights, None, False, positive.astype(np.float32), 2, r, warm_steps=64, collect_stats=True,
+            )
+            _, raw = utq_decode_ref.decode_codes_and_wrot_bytes(
+                words.astype("<u4").tobytes(), list(words.shape[1:]), np.full(1024, scale * 128, "<f4").tobytes(),
+                2, luts=utq_decode_ref.load_canonical_luts(),
+            )
+            decoded = np.frombuffer(raw, "<f4").reshape(weights.shape)
+            np.testing.assert_allclose(quantized, decoded, atol=1e-6, rtol=0)
+            snr = 10 * np.log10(np.sum(weights ** 2) / np.sum((weights - decoded) ** 2))
+            if r <= 14:
+                self.assertGreater(snr, previous, f"{r / 2} bpw")
+            else:
+                self.assertGreaterEqual(snr - previous, -0.05, f"{r / 2} bpw")
+            previous = snr
+
+    def test_all_valid_modes_exact_viterbi_and_decode_ref_parity(self) -> None:
         import utq_decode_ref
 
         rng = np.random.default_rng(20260416)
@@ -51,7 +76,7 @@ class TestUtqMetalEncoderLive(unittest.TestCase):
         W = rng.standard_normal((E, N, K)).astype(np.float32)
         luts_ref = utq_decode_ref.load_canonical_luts()
 
-        for cb_id, rate_x2 in ALL_15_VALID_MODES:
+        for cb_id, rate_x2 in ALL_VALID_MODES:
             self.assertTrue(valid_bpw_codebook(rate_x2, cb_id))
             raw_lut, rms = build_signed_i8_lut(cb_id)
             _, half, _ = CB_SPECS[cb_id]
@@ -103,7 +128,7 @@ class TestUtqMetalEncoderLive(unittest.TestCase):
 
         # Verify invalid (cb_id, rate_x2) pairs and mismatched LUT lengths fail closed before C memcpy
         lut_dummy = np.ones(512, dtype=np.float32)
-        for bad_cb, bad_rx2 in ((1, 5), (2, 7), (0, 8), (0, 12), (0, 2), (2, 13)):
+        for bad_cb, bad_rx2 in ((1, 5), (2, 7), (0, 8), (0, 12), (0, 2), (2, 17)):
             with self.assertRaises(ValueError):
                 self.enc.quantize_numpy_ldlq(W, None, False, lut_dummy, bad_cb, bad_rx2, warm_steps=64)
         with self.assertRaises(ValueError):

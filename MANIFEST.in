@@ -13,6 +13,7 @@ include kernels/vllm/aux_quant_ops.cu
 recursive-include kernels/metal *.metal *.h *.mm
 recursive-include kernels/mlx *.metal
 recursive-include spec *.md *.bin *.sha256
+include spec/utq.release.v1.schema.json
 recursive-include conformance *
 recursive-include python *.py *.md
 recursive-include reference *.py

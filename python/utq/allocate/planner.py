@@ -277,7 +277,7 @@ def plan_allocation_from_headers(
         if cb_id_override is not None and not valid_bpw_codebook(r, int(cb_id_override)):
             raise ValueError(
                 f"Invalid --codebook-id={cb_id_override} for allocated bpw {0.5 * r:.1f} on {u.unit_id} "
-                "(cb=0 requires 1.0..3.5 bpw; cb=1/2 require 4.0..6.0 bpw)"
+                "(cb=0 requires 1.0..3.5 bpw; cb=1/2 require 4.0..8.0 bpw)"
             )
 
     quant_bytes = sum(u.total_bytes() for u in units)

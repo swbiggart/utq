@@ -15,7 +15,7 @@
 //
 // utq.v1 — Production Apple Silicon Metal 3.2+ / Metal 4 Kernels (Unified MoE + Dense Linear)
 //   - Codebooks: cb=0 (gauss128_i8, 128B/256B), cb=1 (gauss512_i8, 512B/1KB), cb=2 (gauss1024_i8, 1KB/2KB)
-//   - Rates: rate_x2 = 2..12 (1.0..6.0 bpw in 0.5 bpw steps), exact LSB-first circular ring
+//   - Rates: rate_x2 = 2..16 (1.0..8.0 bpw in 0.5 bpw steps), exact LSB-first circular ring
 //   - Phase-keyed execution (keyed on explicit `is_prefill` flag, NOT row count!):
 //       * Decode / Spec-Verify (MSL 3.2+): deterministic 2-pass Split-K GEMV (`W_f16 = m_i8 * 2^-7`, `X_rot` in BF16!)
 //       * Prefill (MSL 4.0+): decode-once grouped Apple Silicon Metal 4 NAX INT8 `matmul2d` (`W_i8 = m_i8`, `g=128` i8 act)
@@ -103,24 +103,33 @@ struct UtqExt16;
 
 template <uint SH>
 struct UtqExt16<SH, 0u> {
-    static inline uint run(uint lo32, uint) { return (lo32 >> SH) & 0xFFFFu; }
+    static inline uint run(uint lo32, ulong) { return (lo32 >> SH) & 0xFFFFu; }
 };
 
 template <uint SH>
 struct UtqExt16<SH, 1u> {
-    static inline uint run(uint, uint hi32) { return (hi32 >> (SH - 32u)) & 0xFFFFu; }
+    static inline uint run(uint, ulong hi32) { return (hi32 >> (SH - 32u)) & 0xFFFFu; }
 };
 
 template <uint SH>
 struct UtqExt16<SH, 2u> {
-    static inline uint run(uint lo32, uint hi32) {
+    static inline uint run(uint lo32, ulong hi32) {
         return ((lo32 >> SH) | (hi32 << (32u - SH))) & 0xFFFFu;
     }
 };
 
 template <uint SH>
-inline uint utq_ext16(uint lo32, uint hi32) {
+inline uint utq_ext16(uint lo32, ulong hi32) {
     return UtqExt16<SH>::run(lo32, hi32);
+}
+
+// At 7–8 bpw the last state extends past bit 63. Read only words inside this tile.
+template <uint R, typename Ptr>
+inline ulong utq_upper_bits(Ptr tw, uint wi, uint off, uint high) {
+    if (R < 14u) return high;
+    const ulong a = wi + 1u < 4u * R ? tw[wi + 1u] : 0u;
+    const ulong b = wi + 2u < 4u * R ? tw[wi + 2u] : 0u;
+    return ulong(high) | (((a | (b << 32)) >> off) << 32);
 }
 
 template <uint NWORDS, bool WIDE = (NWORDS > 32u)>
@@ -186,7 +195,9 @@ inline void utq_lane_states_shfl(const device uint* tw_g, uint lane, thread uint
     const uint t1   = ring.read(widx + 1u);
     const uint rsh  = 31u - off;
     const uint lo32 = (t0 >> off) | ((t1 << rsh) << 1u);
-    const uint hi32 = UtqHi32<TWO_WORD>::build(ring, widx, t1, off, rsh);
+    const uint high = UtqHi32<TWO_WORD>::build(ring, widx, t1, off, rsh);
+    const ulong tail = RATE_X2 >= 14 ? (ulong(ring.read(widx + 2u)) | (ulong(ring.read(widx + 3u)) << 32)) : 0ul;
+    const ulong hi32 = ulong(high) | ((tail >> off) << 32);
 
     s[0] = utq_ext16<0u>(lo32, hi32);
     s[1] = utq_ext16<k_odd>(lo32, hi32);
@@ -203,7 +214,7 @@ inline void utq_lane_states_shfl(const device uint* tw_g, uint lane, thread uint
 //   - Exact 1.000x byte count: 8 tiles * (4*R) u32 = R coalesced 128B planes [R][32].
 //   - Zero wire break: transcoded in-place at load time by utq_transcode_v1_to_lm_r{R}.
 //   - R in 2..8:  LSB-packed lane slices `own[0..7]` across W[0..R-1] (1 shfl/tile; 2 for R=2,3).
-//   - R in 9..12: Suffix-plane layout: W[0..7] = top 32b of own[0..7], W[8..R-1] = low (4R-32)b.
+//   - R in 9..16: Suffix-plane layout: W[0..7] = top 32b of own[0..7], W[8..R-1] = low (4R-32)b.
 // ============================================================================
 template <uint BITS>
 struct UtqMask32 {
@@ -276,7 +287,7 @@ struct UtqLmLoHi;
 
 template <uint RATE_X2, uint T>
 struct UtqLmLoHi<RATE_X2, T, false> {
-    static inline void run(thread const uint* W, uint lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(thread const uint* W, uint lane, thread uint& lo32, thread ulong& hi32) {
         constexpr uint B = 4u * RATE_X2;
         constexpr uint P = 16u - (RATE_X2 >> 1);
         const uint own  = UtqLmBitExtract<B, T>::run(W);
@@ -288,22 +299,22 @@ struct UtqLmLoHi<RATE_X2, T, false> {
 
 template <uint RATE_X2, uint T>
 struct UtqLmLoHi<RATE_X2, T, true> {
-    static inline void run(thread const uint* W, uint lane, thread uint& lo32, thread uint& hi32) {
+    static inline void run(thread const uint* W, uint lane, thread uint& lo32, thread ulong& hi32) {
         constexpr uint S  = 4u * (RATE_X2 - 8u);
         constexpr uint P  = 16u - (RATE_X2 >> 1);
         constexpr uint PS = P + S;
         const uint hi   = W[T];
         const uint pre  = UtqLmBitExtract<S, T>::run(W + 8u);
         const uint prev = simd_shuffle(hi, (lane + 31u) & 31u) >> (32u - P);
-        lo32 = prev | (pre << P) | (hi << PS);
-        hi32 = hi >> (32u - PS);
+        lo32 = prev | (pre << P) | uint(ulong(hi) << PS);
+        hi32 = (ulong(pre) >> (32u - P)) | ((ulong(hi) << S) >> (32u - P));
     }
 };
 
 template <uint RATE_X2, uint T>
 inline void utq_lm_tile_states(thread const uint* W, uint lane, thread uint (&s)[8]) {
     constexpr uint k_odd = (RATE_X2 + 1u) >> 1;
-    uint lo32, hi32;
+    uint lo32; ulong hi32;
     UtqLmLoHi<RATE_X2, T>::run(W, lane, lo32, hi32);
     s[0] = utq_ext16<0u>(lo32, hi32);
     s[1] = utq_ext16<k_odd>(lo32, hi32);
@@ -338,7 +349,7 @@ template <uint RATE_X2>
 struct UtqLmPackGroup<RATE_X2, true> {
     static inline void run(const thread ulong (&own)[8], thread uint (&out_w)[RATE_X2]) {
         constexpr uint S     = 4u * (RATE_X2 - 8u);
-        constexpr uint SMASK = (1u << S) - 1u;
+        constexpr uint SMASK = ~0u >> (32u - S);
         for (uint p = 8u; p < RATE_X2; ++p) out_w[p] = 0u;
         for (uint t = 0u; t < 8u; ++t) {
             out_w[t] = uint(own[t] >> S);
@@ -362,7 +373,7 @@ inline void utq_transcode_v1_to_lm_impl(
     if (grp_idx >= p.n_groups_tot) return;
     constexpr uint nwords = 4u * RATE_X2;
     constexpr uint B      = 4u * RATE_X2;
-    constexpr ulong BMASK = (1ul << B) - 1ul;
+    constexpr ulong BMASK = ~0ul >> (64u - B);
     device uint* g_ptr = words_all + ulong(grp_idx) * ulong(32u * RATE_X2);
 
     const uint bit0 = lane * B;
@@ -582,7 +593,7 @@ inline void utq_decode_splitk_impl(
     if (rt >= n_rt || g >= p.n_groups) return;
 
     const uint e = expert_ids ? expert_ids[g] : g;
-    if (RAGGED && e_rate_cb[e] != uchar((CB_ID << 4u) | RATE_X2)) return;
+    if (RAGGED && e_rate_cb[e] != uchar((CB_ID << 5u) | RATE_X2)) return;
 
     for (uint i = lane; i < LUT_SZ; i += 32u) sm.s_lut[i] = lut_f16[i];
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -708,7 +719,7 @@ inline void utq_decode_lm_splitk_impl(
     if (rt >= n_rt || g >= p.n_groups) return;
 
     const uint e = expert_ids ? expert_ids[g] : g;
-    if (RAGGED && e_rate_cb[e] != uchar((CB_ID << 4u) | RATE_X2)) return;
+    if (RAGGED && e_rate_cb[e] != uchar((CB_ID << 5u) | RATE_X2)) return;
 
     for (uint i = lane; i < LUT_SZ; i += 32u) sm.s_lut[i] = lut_f16[i];
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -905,7 +916,7 @@ inline void utq_prefill_nax_i8_impl(
     const uint rt   = tg.x;
     const uint n_rt = p.N >> 5;
     if (rt >= n_rt || et.m_cnt == 0u) return;
-    if (RAGGED && e_rate_cb[et.expert] != uchar((CB_ID << 4u) | RATE_X2)) return;
+    if (RAGGED && e_rate_cb[et.expert] != uchar((CB_ID << 5u) | RATE_X2)) return;
 
     const device char4* lut4 = reinterpret_cast<const device char4*>(lut_i8);
     threadgroup char4* slut4 = reinterpret_cast<threadgroup char4*>(sm.s_lut);
@@ -964,7 +975,8 @@ inline void utq_prefill_nax_i8_impl(
             const uint t0   = tw[i0];
             const uint t1   = v1 ? tw[i1] : 0u;
             const uint lo32 = UtqPreFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-            const uint hi32 = UtqPreHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+            const uint high = UtqPreHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+            const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
             const char4 w0 = char4(
                 sm.s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
                 sm.s_lut[(utq_ext16<k_odd>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
@@ -1172,7 +1184,8 @@ inline void utq_prefill_nax_i8_t64_impl(
                 const uint t0   = tw[i0];
                 const uint t1   = v1 ? tw[i1] : 0u;
                 const uint lo32 = UtqPreFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-                const uint hi32 = UtqPreHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                const uint high = UtqPreHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
                 const char4 w0 = char4(
                     sm.s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
                     sm.s_lut[(utq_ext16<k_odd>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
@@ -1309,7 +1322,7 @@ inline void utq_prefill_nax_i8_lm_impl(
     const uint rt   = tg.x;
     const uint n_rt = p.N >> 5;
     if (rt >= n_rt || et.m_cnt == 0u) return;
-    if (RAGGED && e_rate_cb[et.expert] != uchar((CB_ID << 4u) | RATE_X2)) return;
+    if (RAGGED && e_rate_cb[et.expert] != uchar((CB_ID << 5u) | RATE_X2)) return;
 
     const device char4* lut4 = reinterpret_cast<const device char4*>(lut_i8);
     threadgroup char4* slut4 = reinterpret_cast<threadgroup char4*>(sm.s_lut);
@@ -1705,7 +1718,7 @@ inline float utq_dec_rag_lm_rate(
     return acc;
 }
 
-// Single-launch fused multi-rate ragged decode (all cb=0..2, rate_x2=2..12; uniform per TG)
+// Single-launch fused multi-rate ragged decode (all cb=0..2, rate_x2=2..16; uniform per TG)
 kernel void utq_dec_rag_multi_sk_b1(
     const device uint*   words_all [[buffer(0)]],
     const device float*  s_row_all [[buffer(1)]],
@@ -1723,7 +1736,7 @@ kernel void utq_dec_rag_multi_sk_b1(
     if (rt >= n_rt || g >= p.n_groups) return;
     const uint e = expert_ids ? expert_ids[g] : g;
     const uint rcb = uint(e_rate_cb[e]);
-    const uint cb_id = rcb >> 4u, r = rcb & 0xFu;
+    const uint cb_id = rcb >> 5u, r = rcb & 31u;
     const uint shift = (cb_id == 0u) ? 25u : ((cb_id == 1u) ? 23u : 22u);
     const uint lut_off = (cb_id == 0u) ? 0u : ((cb_id == 1u) ? 128u : 640u);
     const uint lut_sz  = (cb_id == 0u) ? 128u : ((cb_id == 1u) ? 512u : 1024u);
@@ -1752,6 +1765,10 @@ kernel void utq_dec_rag_multi_sk_b1(
             case 10u: acc = utq_dec_rag_can_rate<10u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
             case 11u: acc = utq_dec_rag_can_rate<11u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
             case 12u: acc = utq_dec_rag_can_rate<12u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
+            case 13u: acc = utq_dec_rag_can_rate<13u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
+            case 14u: acc = utq_dec_rag_can_rate<14u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
+            case 15u: acc = utq_dec_rag_can_rate<15u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
+            case 16u: acc = utq_dec_rag_can_rate<16u>(w_base, x_g, sm.s_lut, shift, cb0, cb1, lane); break;
             default:  acc = NAN; break;
         }
     }
@@ -1781,7 +1798,7 @@ kernel void utq_dec_lm_rag_multi_sk_b1(
     if (rt >= n_rt || g >= p.n_groups) return;
     const uint e = expert_ids ? expert_ids[g] : g;
     const uint rcb = uint(e_rate_cb[e]);
-    const uint cb_id = rcb >> 4u, r = rcb & 0xFu;
+    const uint cb_id = rcb >> 5u, r = rcb & 31u;
     const uint shift = (cb_id == 0u) ? 25u : ((cb_id == 1u) ? 23u : 22u);
     const uint lut_off = (cb_id == 0u) ? 0u : ((cb_id == 1u) ? 128u : 640u);
     const uint lut_sz  = (cb_id == 0u) ? 128u : ((cb_id == 1u) ? 512u : 1024u);
@@ -1810,6 +1827,10 @@ kernel void utq_dec_lm_rag_multi_sk_b1(
             case 10u: acc = utq_dec_rag_lm_rate<10u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
             case 11u: acc = utq_dec_rag_lm_rate<11u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
             case 12u: acc = utq_dec_rag_lm_rate<12u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
+            case 13u: acc = utq_dec_rag_lm_rate<13u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
+            case 14u: acc = utq_dec_rag_lm_rate<14u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
+            case 15u: acc = utq_dec_rag_lm_rate<15u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
+            case 16u: acc = utq_dec_rag_lm_rate<16u>(w_base, x_g, sm.s_lut, shift, grp0, grp1, lane); break;
             default:  acc = NAN; break;
         }
     }
@@ -1858,7 +1879,8 @@ inline void utq_pre_can_unpack_blk(
         const uint t0   = tw[i0];
         const uint t1   = v1 ? tw[i1] : 0u;
         const uint lo32 = UtqPreFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-        const uint hi32 = UtqPreHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+        const uint high = UtqPreHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+        const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
         const char4 w0 = char4(
             s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> shift],
             s_lut[(utq_ext16<k_odd>(lo32, hi32) * UTQ_MUL_CONST) >> shift],
@@ -1942,12 +1964,12 @@ kernel void utq_pre_i8_rag_multi(
     if (rt >= n_rt || et.m_cnt == 0u) return;
 
     const uint rcb = uint(e_rate_cb[et.expert]);
-    const uint cb_id = rcb >> 4u, r = rcb & 0xFu;
+    const uint cb_id = rcb >> 5u, r = rcb & 31u;
     const uint shift = (cb_id == 0u) ? 25u : ((cb_id == 1u) ? 23u : 22u);
     const uint lut_off = (cb_id == 0u) ? 0u : ((cb_id == 1u) ? 128u : 640u);
     const uint lut_sz  = (cb_id == 0u) ? 128u : ((cb_id == 1u) ? 512u : 1024u);
 
-    threadgroup UtqPreSm<1024u, 12u> sm;
+    threadgroup UtqPreSm<1024u, 16u> sm;
     const device char4* lut4 = reinterpret_cast<const device char4*>(lut_i8_packed + lut_off);
     threadgroup char4* slut4 = reinterpret_cast<threadgroup char4*>(sm.s_lut);
     for (uint i = tid; i < (lut_sz >> 2); i += 128u) slut4[i] = lut4[i];
@@ -1955,7 +1977,7 @@ kernel void utq_pre_i8_rag_multi(
 
     const uint n_cb = p.K >> 3, n_b128 = p.K >> 7, m_cnt = min(et.m_cnt, 32u);
     const device uint* w_base = words_all + e_word_off[et.expert] + ulong(rt) * ulong(n_cb) * ulong(4u * r);
-    threadgroup uint* s_tw_sg = sm.s_tw + sg * 4u * 48u;
+    threadgroup uint* s_tw_sg = sm.s_tw + sg * 4u * 64u;
 
     tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
         const_cast<device int8_t*>(Q_i8) + size_t(et.m_start) * size_t(p.K),
@@ -1993,6 +2015,10 @@ kernel void utq_pre_i8_rag_multi(
             case 10u: utq_pre_can_unpack_blk<10u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
             case 11u: utq_pre_can_unpack_blk<11u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
             case 12u: utq_pre_can_unpack_blk<12u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
+            case 13u: utq_pre_can_unpack_blk<13u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
+            case 14u: utq_pre_can_unpack_blk<14u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
+            case 15u: utq_pre_can_unpack_blk<15u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
+            case 16u: utq_pre_can_unpack_blk<16u>(w_base, blk, sg, lane, s_tw_sg, sm.s_lut, sm.s_W, shift); break;
             default:  over = true; break;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2075,7 +2101,7 @@ kernel void utq_pre_i8_lm_rag_multi(
     if (rt >= n_rt || et.m_cnt == 0u) return;
 
     const uint rcb = uint(e_rate_cb[et.expert]);
-    const uint cb_id = rcb >> 4u, r = rcb & 0xFu;
+    const uint cb_id = rcb >> 5u, r = rcb & 31u;
     const uint shift = (cb_id == 0u) ? 25u : ((cb_id == 1u) ? 23u : 22u);
     const uint lut_off = (cb_id == 0u) ? 0u : ((cb_id == 1u) ? 128u : 640u);
     const uint lut_sz  = (cb_id == 0u) ? 128u : ((cb_id == 1u) ? 512u : 1024u);
@@ -2128,6 +2154,10 @@ kernel void utq_pre_i8_lm_rag_multi(
             case 10u: utq_pre_lm_unpack_blk<10u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
             case 11u: utq_pre_lm_unpack_blk<11u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
             case 12u: utq_pre_lm_unpack_blk<12u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
+            case 13u: utq_pre_lm_unpack_blk<13u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
+            case 14u: utq_pre_lm_unpack_blk<14u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
+            case 15u: utq_pre_lm_unpack_blk<15u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
+            case 16u: utq_pre_lm_unpack_blk<16u>(w_base, blk, grp_off, half_id, lane, sm.s_lut, s_W_row, shift); break;
             default:  over = true; break;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2338,6 +2368,10 @@ DEF_UTQ_TRANSCODE(9)
 DEF_UTQ_TRANSCODE(10)
 DEF_UTQ_TRANSCODE(11)
 DEF_UTQ_TRANSCODE(12)
+DEF_UTQ_TRANSCODE(13)
+DEF_UTQ_TRANSCODE(14)
+DEF_UTQ_TRANSCODE(15)
+DEF_UTQ_TRANSCODE(16)
 
 #define DEF_UTQ_RATE_SET(CB, R) \
   DEF_UTQ_DEC(CB, R, 1) \
@@ -2361,6 +2395,10 @@ DEF_UTQ_RATE_SET(1, 9)
 DEF_UTQ_RATE_SET(1, 10)
 DEF_UTQ_RATE_SET(1, 11)
 DEF_UTQ_RATE_SET(1, 12)
+DEF_UTQ_RATE_SET(1, 13)
+DEF_UTQ_RATE_SET(1, 14)
+DEF_UTQ_RATE_SET(1, 15)
+DEF_UTQ_RATE_SET(1, 16)
 
 // cb=2 (gauss1024_i8): 4.0, 4.5, 5.0, 5.5, 6.0 bpw
 DEF_UTQ_RATE_SET(2, 8)
@@ -2368,6 +2406,10 @@ DEF_UTQ_RATE_SET(2, 9)
 DEF_UTQ_RATE_SET(2, 10)
 DEF_UTQ_RATE_SET(2, 11)
 DEF_UTQ_RATE_SET(2, 12)
+DEF_UTQ_RATE_SET(2, 13)
+DEF_UTQ_RATE_SET(2, 14)
+DEF_UTQ_RATE_SET(2, 15)
+DEF_UTQ_RATE_SET(2, 16)
 
 // ============================================================================
 // 5. FUSED MoE GLUE KERNELS (Model-Accurate SwiGLU + Deterministic Reduce)
@@ -2427,4 +2469,82 @@ kernel void utq_moe_reduce_f32(
         acc = fma(slot_out[src_row * p.H + col], weights[orig_slot], acc);
     }
     y_out[ulong(tok) * p.H + col] = acc;
+}
+
+// Dense FP32 projection. Decode one 32 x 128 block per threadgroup. Preserve the
+// Python dequantizer's order (scale before H128, signs after) without rounding
+// activations to BF16. Store transposed tiles for contiguous reads across rows.
+struct UtqDenseParams { uint N, K, first, rows, bpw_x2, shift; };
+
+kernel void utq_dense_unpack_f32(
+    const device uint* words [[buffer(0)]],
+    const device float* scales [[buffer(1)]],
+    const device uint* signs [[buffer(2)]],
+    const device char* lut [[buffer(3)]],
+    device float* weights [[buffer(4)]],
+    constant UtqDenseParams& p [[buffer(5)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float rotated[128][32];
+    const uint row = tg.y * 32u + lane;
+    const ulong tile = ulong((p.first >> 5) + tg.y) * (p.K >> 3) + tg.x * 16u + sg;
+    const device uint* src = words + tile * (4u * p.bpw_x2);
+    uint st[8];
+    switch (p.bpw_x2) {
+#define UTQ_DENSE_CASE(R) case R: utq_lane_states_shfl<R>(src, lane, st); break
+        UTQ_DENSE_CASE(2);
+        UTQ_DENSE_CASE(3);
+        UTQ_DENSE_CASE(4);
+        UTQ_DENSE_CASE(5);
+        UTQ_DENSE_CASE(6);
+        UTQ_DENSE_CASE(7);
+        UTQ_DENSE_CASE(8);
+        UTQ_DENSE_CASE(9);
+        UTQ_DENSE_CASE(10);
+        UTQ_DENSE_CASE(11);
+        UTQ_DENSE_CASE(12);
+        UTQ_DENSE_CASE(13);
+        UTQ_DENSE_CASE(14);
+        UTQ_DENSE_CASE(15);
+        UTQ_DENSE_CASE(16);
+#undef UTQ_DENSE_CASE
+        default: return;
+    }
+    const float scale = scales[p.first + row];
+    for (uint i = 0; i < 8; ++i) {
+        const uint idx = (st[i] * UTQ_MUL_CONST) >> p.shift;
+        rotated[sg * 8u + i][lane] = (float(lut[idx]) * (1.0f / 128.0f)) * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Sylvester H[i,j] = (-1)^popcount(i & j) / sqrt(128).
+    float acc[8] = {};
+    for (uint i = 0; i < 128; ++i) {
+        const float w = rotated[i][lane];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const bool neg = (popcount(i & (sg * 8u + j)) & 1u) != 0u;
+            acc[j] = fma(w, neg ? -UTQ_HAD128_INV : UTQ_HAD128_INV, acc[j]);
+        }
+    }
+    for (uint j = 0; j < 8; ++j) {
+        const uint k = tg.x * 128u + sg * 8u + j;
+        const bool neg = ((signs[k >> 5] >> (k & 31u)) & 1u) != 0u;
+        weights[ulong(k) * p.rows + row] = neg ? -acc[j] : acc[j];
+    }
+}
+
+kernel void utq_dense_linear_f32(
+    const device float* x [[buffer(0)]],
+    const device float* weights [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant UtqDenseParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    float acc = 0.0f;
+    for (uint k = 0; k < p.K; ++k) {
+        acc = fma(x[ulong(gid.y) * p.K + k], weights[ulong(k) * p.rows + gid.x], acc);
+    }
+    y[ulong(gid.y) * p.N + p.first + gid.x] = acc;
 }

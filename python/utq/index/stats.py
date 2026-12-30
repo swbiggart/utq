@@ -176,6 +176,7 @@ def compute_source_stats(
     out_path: str | pathlib.Path | None = None,
     base_model: str | None = None,
     device: str = "cpu",
+    overwrite: bool = False,
     on_progress: Any | None = None,
 ) -> dict[str, Any]:
     """Compute and emit `utq_stats.json` (`utq.stats.v1`) for an already-encoded source checkpoint directory.
@@ -192,6 +193,20 @@ def compute_source_stats(
     h_dir = pathlib.Path(hessian_dir).expanduser().resolve() if hessian_dir is not None else None
     if h_dir is not None and ref_dir is None:
         raise ValueError("hessian_dir requires high_ref_dir (cannot compute hessian_weighted_error without a reference)")
+
+    dst = pathlib.Path(out_path) if out_path is not None else (ddir / "utq_stats.json")
+    if ref_dir is None and not overwrite and dst.is_file():
+        try:
+            previous = json.loads(dst.read_bytes())
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"{dst} is not valid JSON ({exc}). Use a separate --output or pass --overwrite to replace it."
+            ) from exc
+        if isinstance(previous, dict) and previous.get("metric_source") == "encoder_measurement":
+            raise ValueError(
+                f"{dst} contains encoder_measurement statistics. Use a separate --output or pass --overwrite "
+                "to replace them with scale_energy_proxy."
+            )
 
     from ._helpers import _list_utq_candidate_shards
 
@@ -328,7 +343,6 @@ def compute_source_stats(
             cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
             eff_base = cfg.get("base_model") or cfg.get("base_model_id")
     eff_base = str(eff_base or ddir.name)
-    dst = pathlib.Path(out_path) if out_path is not None else (ddir / "utq_stats.json")
     if ref_dir is None or not used_devices or "cpu" in used_devices:
         eff_device = "cpu"
     elif len(used_devices) == 1:

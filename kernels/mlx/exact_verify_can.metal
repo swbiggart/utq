@@ -140,7 +140,8 @@ struct UtqExactCanLoop<CB_ID, RATE_X2, SK_TG, B_TOK, true> {
                     const uint t0 = tw[i0];
                     const uint t1 = v1 ? tw[i1] : 0u;
                     const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-                    const uint hi32 = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                    const uint high = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                    const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
 
                     const half4 w0 = half4(
                         s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT],
@@ -248,7 +249,8 @@ struct UtqExactCanLoop<CB_ID, RATE_X2, SK_TG, B_TOK, false> {
                     const uint t0 = tw[i0];
                     const uint t1 = v1 ? tw[i1] : 0u;
                     const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-                    const uint hi32 = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                    const uint high = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+                    const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
 
                     const float4 w0 = float4(
                         float(s_lut[(utq_ext16<0u>(lo32, hi32) * UTQ_MUL_CONST) >> SHIFT]),

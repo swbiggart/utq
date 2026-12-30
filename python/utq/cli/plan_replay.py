@@ -65,6 +65,7 @@ _NON_BUDGET_KEYS = (
     "deterministic", "seed", "antithetic_mlp", "capture_lm_head_fisher", "no_lm_head_fisher",
 )
 _CUSTOM_OPTS = {
+    "tokens_per_doc": ("--tokens-per-doc", "--cal-len"),
     "tensor_parallel_size": ("-tp", "--tensor-parallel-size"), "aux_sim": ("--aux-sim", "--no-aux-sim"),
     "packaging_mode": ("--packaging-mode", "--low-disk"),
     "pv_tune": ("--pv-tune", "--no-pv-tune"), "deterministic": ("--deterministic", "--no-deterministic"),

@@ -545,6 +545,7 @@ required = (
     "/conformance/vectors/v1/manifest.json",
     "/reference/utq_decode_ref.py",
     "/spec/luts.bin",
+    "/spec/utq.release.v1.schema.json",
     "/tools/build_public_panel_v1.py",
     "/tools/repack_wire_names.py",
     "/tools/build_reuse_hashes.py",
@@ -556,6 +557,7 @@ required = (
     "/kernels/mlx/nax_w8a16.metal",
     "/kernels/mlx/nax_int8.metal",
     "/kernels/mlx/multi_rate.metal",
+    "/python/utq/release.py",
     "/python/utq/_native.py",
     "/python/utq/_native_mlx.py",
     "/python/utq/_core/__init__.py",
@@ -759,15 +761,16 @@ PY
       UTQ_CUDA_RUNTIME_LIB="" UTQ_CUDA_ENCODER_LIB="" UTQ_SCALE_REFIT=1 PATH="/usr/bin:/bin" \
         "${smoke_venv}/bin/python" - "${src_ctag}" <<'PY'
 import importlib.resources
+import json
 import pathlib
 import sys
 import utq
-from utq import _native
+from utq import _native, release
 from utq.encode import cuda
 from utq.pack.constants import encoder_tags_equivalent
 
 enc = cuda.ensure_libutq_enc()
-assert enc == pathlib.Path(utq.__file__).parent / "_libs" / "libutq_trellis_enc.so", enc
+assert enc == (pathlib.Path(utq.__file__).parent / "_libs" / "libutq_trellis_enc.so").resolve(), enc
 cuda._load_cdll(enc)
 tag = cuda.get_encoder_source_tag()
 assert tag != sys.argv[1] and encoder_tags_equivalent([tag, sys.argv[1]]), tag
@@ -784,6 +787,10 @@ for hdr in ("utq_v1.h", "utq_cuda_runtime.h", "utq_metal_runtime.h"):
     assert (inc_dir / hdr).is_file(), f"Missing header {hdr} in {inc_dir}"
 guide = importlib.resources.files("utq.cli").joinpath("agent_guide.md").read_text(encoding="utf-8")
 assert "UTQ Operator Guide" in guide, "Missing bundled utq/cli/agent_guide.md in wheel"
+assert importlib.resources.files("utq").joinpath("release.py").is_file(), "Missing utq/release.py"
+schema = importlib.resources.files("utq").joinpath("_spec").joinpath("utq.release.v1.schema.json")
+version = json.loads(schema.read_text(encoding="utf-8"))["properties"]["schema_version"]["const"]
+assert version == release.SCHEMA_VERSION == "utq.release.v1", "Incompatible release schema"
 assert importlib.resources.files("utq.mlx").joinpath("exact_verify.py").is_file(), "Missing utq/mlx/exact_verify.py"
 for res_name in ("dual_rate.metal", "dual_prefill.metal", "exact_verify_lm.metal", "exact_verify_can.metal"):
     assert importlib.resources.files("utq").joinpath("_native_mlx").joinpath(res_name).is_file(), (
@@ -1003,6 +1010,18 @@ PY
     fi
   done
 
+  "${PYTHON_BIN}" - "${stage}/python/utq/_libs/libutq_metal_runtime.dylib" <<'PY'
+import subprocess, sys
+
+required = {"utq_metal_load_dense_proj", "utq_metal_dense_dims", "utq_metal_dense_forward_f32"}
+output = subprocess.check_output(["nm", "-gU", sys.argv[1]], text=True)
+symbols = {line.split()[-1] for line in output.splitlines() if " T " in line}
+missing = sorted(name for name in required if "_" + name not in symbols)
+if missing:
+    sys.exit(f"ERROR: Missing exported Metal C ABI symbols: {missing}")
+print("  PASS: All Metal dense C ABI symbols exported.")
+PY
+
   local py="${PYTHON_BIN}"
   local bvenv="${workdir}/build-venv"
   if ! "${py}" -c "import build, setuptools, wheel" >/dev/null 2>&1; then
@@ -1029,11 +1048,12 @@ PY
     UTQ_SCALE_REFIT=1 UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
       "${smoke_venv}/bin/python" - "${src_mtag}" <<'PY'
 import importlib.resources
+import json
 import pathlib
 import platform
 import sys
 import utq
-from utq import _native
+from utq import _native, release
 from utq.encode import metal as metal_enc
 
 inc_dir = pathlib.Path(utq.get_include())
@@ -1041,6 +1061,10 @@ for hdr in ("utq_v1.h", "utq_cuda_runtime.h", "utq_metal_runtime.h"):
     assert (inc_dir / hdr).is_file(), f"Missing header {hdr} in {inc_dir}"
 guide = importlib.resources.files("utq.cli").joinpath("agent_guide.md").read_text(encoding="utf-8")
 assert "UTQ Operator Guide" in guide, "Missing bundled utq/cli/agent_guide.md in wheel"
+assert importlib.resources.files("utq").joinpath("release.py").is_file(), "Missing utq/release.py"
+schema = importlib.resources.files("utq").joinpath("_spec").joinpath("utq.release.v1.schema.json")
+version = json.loads(schema.read_text(encoding="utf-8"))["properties"]["schema_version"]["const"]
+assert version == release.SCHEMA_VERSION == "utq.release.v1", "Incompatible release schema"
 assert importlib.resources.files("utq.mlx").joinpath("exact_verify.py").is_file(), "Missing utq/mlx/exact_verify.py"
 for res_name in ("dual_rate.metal", "dual_prefill.metal", "exact_verify_lm.metal", "exact_verify_can.metal"):
     assert importlib.resources.files("utq").joinpath("_native_mlx").joinpath(res_name).is_file(), (

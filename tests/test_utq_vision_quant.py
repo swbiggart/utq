@@ -141,9 +141,9 @@ class VisionTests(unittest.TestCase):
         return json.loads((self.out / "utq_config.json").read_text())
 
     def test_header_only_and_precision(self):
-        for i in range(2, 13):
+        for i in range(2, 17):
             self.assertEqual(parse_vision_bpw(str(i / 2)), i)
-        for bad in (True, False, "nan", "inf", 0, 6.5, 2.3, "1.50000001", ""):
+        for bad in (True, False, "nan", "inf", 0, 8.5, 2.3, "1.50000001", ""):
             with self.assertRaisesRegex(ValueError, "--vision-bpw"):
                 parse_vision_bpw(bad)
         with self.assertRaisesRegex(ValueError, "codebook"):

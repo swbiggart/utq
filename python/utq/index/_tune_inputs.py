@@ -9,10 +9,15 @@ from pathlib import Path
 
 from .._core.compat import is_moe_shard_header, shard_compat_fingerprint_from_header
 from .._core.geometry import GIB, bpw_to_bpw_x2
+from .._core.model_specs import LM_HEAD_PREFIXES
 from .._core.overlay import base_manifest_sha256
-from .._core.paths import read_safetensors_header, require_safe_rel_path, same_dir_path
+from .._core.paths import assert_contained_file, read_safetensors_header, require_safe_rel_path, same_dir_path
+from .._core.shard import _scan_checkpoint_shard_keys
 from ..pack import validate_index_doc, validate_recipe_doc
 from ..pack.index_schemas import check_source_stats_coverage
+from ..pack.ple_fp8 import (
+    _scan_dir_shard_keys, _validate_ple_group_headers, extract_ple_embedding_dtype_from_config, is_ple_ngram_tensor_key,
+)
 from ._helpers import _sha256_file
 
 
@@ -48,6 +53,9 @@ class TuneConfig:
     verify_winner: bool = False
     dry_run: bool = False
     gpus_per_worker: int = 1
+    ple_mode: str = "auto"
+    include_decoupled_lm_head: bool = False
+    allow_cross_hessian: bool = False
 
     @property
     def gpu_groups(self) -> tuple[tuple[int, ...], ...]:
@@ -56,7 +64,59 @@ class TuneConfig:
 
     @property
     def budget(self) -> int:
-        return int(min(self.target_gib, self.hard_vram_cap_gib) * GIB)
+        return self.planner_budget(0)
+
+    def planner_budget(self, ple_bytes: int) -> int:
+        return min(int(self.target_gib * GIB), int(self.hard_vram_cap_gib * GIB) + ple_bytes)
+
+
+def require_bf16_head(source: Path) -> None:
+    head_keys = {f"{prefix}.weight" for prefix in LM_HEAD_PREFIXES}
+    for name, keys in _scan_checkpoint_shard_keys(source).items():
+        if matches := head_keys.intersection(keys):
+            header, _, _ = read_safetensors_header(require_safe_rel_path(source, name, "head shard"))
+            if any(header.get(key, {}).get("dtype") == "BF16" for key in matches):
+                return
+    raise ValueError("--include-decoupled-lm-head requires a separate BF16 lm_head.weight in the base")
+
+
+def _check_ple(cfg: TuneConfig) -> None:
+    source = cfg.ple_dir or cfg.base_dir
+    headers = {}
+    for name, keys in _scan_dir_shard_keys(source, "tuning PLE").items():
+        matches = [key for key in keys if is_ple_ngram_tensor_key(key)]
+        if not matches:
+            continue
+        header, _, _ = read_safetensors_header(require_safe_rel_path(source, name, "tuning PLE"))
+        for key in matches:
+            if key not in header or key in headers:
+                raise ValueError(f"Missing or duplicate PLE tensor {key} in {source}")
+            headers[key] = header[key]
+    weights = [info for key, info in headers.items() if key.endswith(".weight")]
+    allowed = {"bf16": {"BF16"}, "fp8": {"F8_E4M3"}, "nf4_gs64": {"BF16", "F16", "F32", "F8_E4M3"}}
+    types = {w["dtype"] for w in weights}
+    if not types or not types <= allowed[cfg.ple_mode]:
+        raise ValueError(f"--ple-mode {cfg.ple_mode} requires {sorted(allowed[cfg.ple_mode])} PLE weights, "
+                         f"found {sorted(types)} in {source}")
+    errors = []
+    base = json.loads(require_safe_rel_path(cfg.base_dir, "config.json", "tuning base").read_text(encoding="utf-8"))
+    text = base.get("text_config")
+    parts = (text if isinstance(text, dict) else base).get("split_ngram_parts")
+    config = base
+    if cfg.ple_dir:
+        path = assert_contained_file(source, "config.json", "tuning PLE")
+        config = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    declared = extract_ple_embedding_dtype_from_config(config)
+    if declared is None and "F8_E4M3" in types:
+        declared = "float8_e4m3fn"
+    _validate_ple_group_headers(
+        headers, expected_split_parts=parts if type(parts) is int and parts > 0 else None,
+        declared_ple_dtype=declared, errors=errors,
+    )
+    if errors:
+        raise ValueError("Invalid PLE source: " + "; ".join(errors))
+    if cfg.ple_mode == "nf4_gs64" and any(w["shape"][1] % 64 for w in weights):
+        raise ValueError("--ple-mode nf4_gs64 requires PLE widths divisible by 64")
 
 
 def _check_paths(cfg: TuneConfig, inputs: list[Path]) -> None:
@@ -100,6 +160,12 @@ def preflight(cfg: TuneConfig) -> tuple[dict, list[dict]]:
         raise TuneUsageError("The byte budget must be positive")
     if cfg.packaging_mode not in ("complete", "overlay") or cfg.passthrough_quant not in ("none", "int8_gs64"):
         raise TuneUsageError("Invalid packaging or passthrough mode")
+    if cfg.ple_mode not in ("auto", "fp8", "bf16", "nf4_gs64"):
+        raise TuneUsageError("Invalid --ple-mode")
+    if cfg.ple_mode == "bf16" and cfg.ple_dir:
+        raise TuneUsageError("--ple-mode bf16 uses the base weights and cannot take --ple-dir")
+    if cfg.packaging_mode == "overlay" and cfg.ple_mode != "auto":
+        raise TuneUsageError("Explicit --ple-mode requires complete packaging")
     if cfg.packaging_mode == "overlay" and (cfg.ple_dir or cfg.passthrough_quant != "none"):
         raise TuneUsageError("--ple-dir and passthrough quantization require complete packaging")
     if not (cfg.base_dir / "config.json").is_file() or not cfg.xval.is_file():
@@ -145,12 +211,27 @@ def preflight(cfg: TuneConfig) -> tuple[dict, list[dict]]:
     for directory in dirs:
         if not directory.is_dir():
             raise ValueError(f"Missing input directory: {directory}")
+    if cfg.ple_mode != "auto":
+        _check_ple(cfg)
+    if cfg.include_decoupled_lm_head:
+        require_bf16_head(cfg.base_dir)
     candidates = []
     for number, path in enumerate(choices):
         if cfg.source and not any(path.glob("model-utq-L*.safetensors")):
             raise ValueError(f"No dense layer shards in {path}")
         for bf16 in ([False, True] if cfg.include_bf16_embed_lm_head and path else [False]):
             candidates.append(dict(number=number, name=path.name if path else "base", bf16_embed_lm_head=bf16))
+        if cfg.include_decoupled_lm_head and path and (path / "model-utq-embed.safetensors").is_file():
+            candidates.append(dict(number=number, name=path.name, bf16_embed_lm_head=False, bf16_lm_head=True))
+    if len(cfg.dense_carrier) > 1:
+        joint = dict(number=len(choices), name="joint", joint=True, bf16_embed_lm_head=False)
+        candidates.append(joint)
+        if cfg.include_bf16_embed_lm_head:
+            candidates.append(dict(joint, bf16_embed_lm_head=True))
+        if any(c.get("bf16_lm_head") for c in candidates):
+            candidates.append(dict(joint, bf16_lm_head=True))
+    if cfg.include_decoupled_lm_head and not any(c.get("bf16_lm_head") for c in candidates):
+        raise TuneUsageError("--include-decoupled-lm-head requires a quantized embedding donor")
     return index, candidates
 
 

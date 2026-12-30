@@ -6,7 +6,7 @@ Offline contract tests (source discovery, provenance hashing, LUT/mode validatio
 resolution, CLI `--device` and toolchain error mapping) run on every host with Python stdlib only.
 Live Apple Silicon Metal GPU tests are strictly opt-in (`UTQ_RUN_METAL_GPU_TESTS=1`) so default
 lint / unittest discovery never touches a GPU or writes `~/.cache/utq`; when enabled, they verify
-bit-exact FMA Viterbi parity (0 word diffs, 0 Wq diffs) across all 15 valid `(cb_id, rate_x2)`
+bit-exact FMA Viterbi parity (0 word diffs, 0 Wq diffs) across all 24 valid `(cb_id, rate_x2)`
 pairs, odd/even warmup steps, Block-8 LDLQ, and Dense + MoE end-to-end `utq quantize` +
 `utq verify --strict-align --check-sha256` + `utq.decode` / `utq_decode_ref` roundtrip.
 """
@@ -43,6 +43,7 @@ from utq.encode.metal import (  # noqa: E402
 from utq.pack import (  # noqa: E402
     CB_SPECS,
     UTQ_MUL_CONST,
+    valid_bpw_codebook,
 )
 
 try:
@@ -68,23 +69,7 @@ except ImportError:
 RUN_LIVE_METAL = os.environ.get("UTQ_RUN_METAL_GPU_TESTS", "").strip().lower() in ("1", "true", "yes")
 CAN_RUN_LIVE_METAL = RUN_LIVE_METAL and is_metal_encoder_available() and HAS_NUMPY
 
-ALL_15_VALID_MODES: tuple[tuple[int, int], ...] = (
-    (0, 3),
-    (0, 4),
-    (0, 5),
-    (0, 6),
-    (0, 7),
-    (1, 8),
-    (1, 9),
-    (1, 10),
-    (1, 11),
-    (1, 12),
-    (2, 8),
-    (2, 9),
-    (2, 10),
-    (2, 11),
-    (2, 12),
-)
+ALL_VALID_MODES = tuple((c, r) for r in range(2, 17) for c in range(3) if valid_bpw_codebook(r, c))
 
 
 def _run_cli_inproc(argv: list[str]) -> tuple[int, str, str]:
@@ -193,7 +178,7 @@ extern "C" int utq_ref_viterbi_tiles(
     else if (cb_id == 2) { shift = 22u; half = 512u; }
     else return -2;
 
-    if (rate_x2 < 2 || rate_x2 > 12) return -2;
+    if (rate_x2 < 2 || rate_x2 > 16) return -2;
     const uint32_t k_even = static_cast<uint32_t>(rate_x2 >> 1);
     const uint32_t k_odd  = static_cast<uint32_t>((rate_x2 + 1) >> 1);
     const uint32_t nwords = 4u * static_cast<uint32_t>(rate_x2);
@@ -439,7 +424,7 @@ class TestUtqMetalEncoderOffline(unittest.TestCase):
                     get_metal_encoder_source_tag()
 
     def test_lut_length_and_mode_validation_before_c_call(self) -> None:
-        for cb_id, rate_x2 in ALL_15_VALID_MODES:
+        for cb_id, rate_x2 in ALL_VALID_MODES:
             _, half, _ = CB_SPECS[cb_id]
             _validate_cb_rate_lut(cb_id, rate_x2, (half,))
             # Too short, too long, and 2D LUT shapes must fail closed with ValueError
@@ -447,7 +432,7 @@ class TestUtqMetalEncoderOffline(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _validate_cb_rate_lut(cb_id, rate_x2, bad_shape)
 
-        for bad_cb, bad_rx2 in ((1, 5), (2, 7), (0, 8), (0, 12), (0, 2), (2, 13), (3, 5), (-1, 5)):
+        for bad_cb, bad_rx2 in ((1, 5), (2, 7), (0, 8), (0, 12), (0, 2), (2, 17), (3, 5), (-1, 5)):
             with self.assertRaises(ValueError):
                 _validate_cb_rate_lut(bad_cb, bad_rx2, (512,))
 

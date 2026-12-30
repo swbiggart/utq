@@ -10,7 +10,7 @@ _RT_CACHE: dict[int, Any] = {}
 
 
 def _valid_pair(cb_id: int, rate_x2: int) -> bool:
-    return (cb_id == 0 and 2 <= rate_x2 <= 7) or (cb_id in (1, 2) and 8 <= rate_x2 <= 12)
+    return (cb_id == 0 and 2 <= rate_x2 <= 7) or (cb_id in (1, 2) and 8 <= rate_x2 <= 16)
 
 
 def _get_cuda_rt(device_id: int) -> Any | None:

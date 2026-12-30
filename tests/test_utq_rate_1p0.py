@@ -121,27 +121,27 @@ class TestUtqRate1p0(unittest.TestCase):
         self.assertFalse(valid_bpw_codebook(2, 2))
         self.assertFalse(valid_bpw_codebook(1, 0))
         self.assertFalse(valid_bpw_codebook(0, 0))
-        self.assertFalse(valid_bpw_codebook(13, 2))
+        self.assertFalse(valid_bpw_codebook(17, 2))
 
         self.assertTrue(utq_decode_ref.valid_rate_cb(2, 0))
         self.assertFalse(utq_decode_ref.valid_rate_cb(2, 1))
         self.assertFalse(utq_decode_ref.valid_rate_cb(2, 2))
         self.assertFalse(utq_decode_ref.valid_rate_cb(1, 0))
-        self.assertFalse(utq_decode_ref.valid_rate_cb(13, 2))
+        self.assertFalse(utq_decode_ref.valid_rate_cb(17, 2))
 
         with self.assertRaises(ValueError):
             default_codebook_for_bpw_x2(1)
         with self.assertRaises(ValueError):
-            default_codebook_for_bpw_x2(13)
+            default_codebook_for_bpw_x2(17)
 
-        # Allocate & CLI bpw parsers accept 1.0 bpw and reject < 1.0 or > 6.0
+        # Allocate & CLI bpw parsers accept 1.0 bpw and reject < 1.0 or > 8.0
         from utq._core.shard import parse_bpw_map
 
         for raw in ("1", "1.0", "1.00", 1, 1.0):
             self.assertEqual(bpw_to_bpw_x2(raw), 2)
         self.assertEqual(parse_bpw_map("1.0", [0, 1]), {0: 2, 1: 2})
         self.assertEqual(parse_bpw_map("0-1:1.0,2:3.0", [0, 1, 2]), {0: 2, 1: 2, 2: 6})
-        for bad in ("0.5", 0.5, "0", "6.5", 6.5):
+        for bad in ("0.5", 0.5, "0", "8.5", 8.5):
             with self.assertRaises(ValueError):
                 bpw_to_bpw_x2(bad)
         with self.assertRaises(ValueError):
@@ -287,16 +287,18 @@ class TestUtqRate1p0(unittest.TestCase):
                 base_dir / "model.safetensors",
                 [TensorWriteSpec("model.norm.weight", "F32", [16], struct.pack("<16f", *[1.0] * 16))],
             )
-            for tag, rx2, expect_feat in (("complete_1p0", 2, True), ("complete_1p5", 3, False)):
+            for rx2 in (2, 3, 12, 13, 14, 15, 16):
+                tag, expect_feat = f"complete_{rx2}", rx2 == 2
+                features = [UTQ_FEATURE_RATE_1P0] if expect_feat else (["rate_high"] if rx2 >= 13 else [])
                 cdir = root / tag
                 cdir.mkdir()
                 _write_moe_source_shard(
                     cdir / "model-utq-L000.safetensors",
                     rate_x2=rx2,
-                    cb_id=0,
+                    cb_id=default_codebook_for_bpw_x2(rx2),
                     n_dim=128,
                     k_dim=128,
-                    req_feats=(["lsb_ring", "packed_1bit_u32_signs", UTQ_FEATURE_RATE_1P0] if expect_feat else None),
+                    req_feats=features,
                 )
                 # Clear synthetic provenance keys that don't match the minimal synthetic base checkpoint
                 from utq.pack import read_safetensors_header
@@ -319,6 +321,21 @@ class TestUtqRate1p0(unittest.TestCase):
                 verify_utq_dir(cdir, strict_utq=True)
                 qcfg = json.loads((cdir / "config.json").read_text(encoding="utf-8"))["quantization_config"]
                 ucfg = json.loads((cdir / "utq_config.json").read_text(encoding="utf-8"))
+                for filename, config in (("utq_config.json", ucfg), ("config.json", qcfg)):
+                    self.assertEqual("rate_high" in config.get("required_features", []), rx2 >= 13)
+                    path = cdir / filename
+                    original = path.read_bytes()
+                    config = dict(config)
+                    config["required_features"] = [] if rx2 >= 13 else ["rate_high"]
+                    payload = json.loads(original)
+                    if filename == "config.json":
+                        payload["quantization_config"] = config
+                    else:
+                        payload = config
+                    path.write_text(json.dumps(payload))
+                    with self.assertRaisesRegex(ValueError, "rate_high"):
+                        verify_utq_dir(cdir)
+                    path.write_bytes(original)
                 if expect_feat:
                     self.assertIn(UTQ_FEATURE_RATE_1P0, qcfg.get("required_features", []))
                     self.assertIn(UTQ_FEATURE_RATE_1P0, ucfg["required_features"])
@@ -515,14 +532,22 @@ class TestUtqRate1p0(unittest.TestCase):
             c_tag = cuda_encoder_source_tag(pkg_dir, UTQ_ROOT)
             m_tag = metal_encoder_source_tag(pkg_dir, UTQ_ROOT)
         groups = UTQ_EQUIVALENT_ENCODER_TAG_GROUPS
-        self.assertEqual((c_tag, m_tag), ("185d710a87e2", "metal_5f0a3ee9b97a"))
+        self.assertEqual((c_tag, m_tag), ("512dc5aeecf7", "metal_8af6e58e81e5"))
         self.assertEqual(len(groups), 3)
         for group, prior, previous, last, release, current in (
             (groups[1], "06690f57d415", "3b6aa7e69e72", "ed55de902003", "7ee658cfb9d0", c_tag),
             (groups[2], "metal_9c4152df5267", "metal_70f617b78418", "metal_8aac8fe2d36d", "metal_e7fff7fd1eb8", m_tag),
         ):
             self.assertNotIn(current, groups[0])
-            self.assertEqual(group[:5], (prior, previous, last, release, current))
+            self.assertEqual(group[:4], (prior, previous, last, release))
+            self.assertEqual(group[-1], current)
+        self.assertEqual(groups[1][4:-1], (
+            "185d710a87e2", "c05597651ee3", "757f9a13464d", "d412b4dafd5c",
+            "766eb8b1dd8c", "c57f348b3c70", "137edd42b440", "bb31ea092f72",
+        ))
+        self.assertEqual(groups[2][4:-2], (
+            "metal_5f0a3ee9b97a", "metal_ac3c37db3f10", "metal_f69b13c16f0c", "metal_0ba69d858c6a",
+        ))
         self.assertFalse(encoder_tags_equivalent([c_tag, m_tag]))
 
     def test_empirical_1p0_custom_curve_and_per_backend_canonical_tag(self) -> None:
@@ -532,7 +557,7 @@ class TestUtqRate1p0(unittest.TestCase):
 
         self.assertIn(2, EMPIRICAL_DISTORTION_CURVE)
         self.assertEqual(EMPIRICAL_DISTORTION_CURVE[2], 10.5000)
-        legacy_curve = {r: v for r, v in EMPIRICAL_DISTORTION_CURVE.items() if r >= 3}
+        legacy_curve = {r: v for r, v in EMPIRICAL_DISTORTION_CURVE.items() if 3 <= r <= 12}
         self.assertEqual(set(resolve_distortion_curve(custom_curve=legacy_curve, min_rx2=3).keys()), set(range(3, 13)))
         with self.assertRaisesRegex(ValueError, "missing: \\[2\\]"):
             resolve_distortion_curve(custom_curve=legacy_curve, min_rx2=2)

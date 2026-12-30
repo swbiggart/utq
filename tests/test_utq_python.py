@@ -235,7 +235,7 @@ class TestUtqPython(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_bpw_map("0-1:2.5", [0, 1, 2])
         self.assertEqual(parse_bpw_map("1.0", [0]), {0: 2})
-        for bad in ("7", "2.25", "0.5", "1.25", "6.5", "abc"):
+        for bad in ("9", "2.25", "0.5", "1.25", "8.5", "abc"):
             with self.assertRaises(ValueError):
                 parse_bpw_map(bad, [0])
 

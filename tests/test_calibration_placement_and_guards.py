@@ -46,13 +46,29 @@ class PlacementTests(unittest.TestCase):
     def test_balanced_requests_only_selected_devices(self):
         kwargs = self.load_kwargs([2, 0], "4096")
         self.assertEqual(kwargs["device_map"], "balanced")
-        self.assertEqual(kwargs["max_memory"], {0: "14336MiB", 2: "28835MiB"})
+        self.assertEqual(kwargs["max_memory"], {0: "14336MiB", 2: "22528MiB"})
         kwargs = self.load_kwargs([1, 2], "4096")
-        self.assertEqual(kwargs["max_memory"], {1: "67993MiB", 2: "28835MiB"})
+        self.assertEqual(kwargs["max_memory"], {1: "67993MiB", 2: "22528MiB"})
         for reserve in ("", "0"):
             kwargs = self.load_kwargs([0, 2], reserve)
             self.assertEqual(kwargs["device_map"], "auto")
             self.assertEqual(kwargs["max_memory"], {0: "21626MiB", 2: "28835MiB"})
+
+    def test_equal_reserve_on_two_and_four_gpus(self):
+        self.cuda.device_count.return_value = 4
+        self.free = dict.fromkeys(range(4), 80)
+        for ids in ([3, 1], [2, 1, 0, 3]):
+            with self.subTest(ids=ids):
+                kwargs = self.load_kwargs(ids, "4096")
+                self.assertEqual(kwargs["device_map"], "balanced")
+                self.assertEqual(kwargs["max_memory"], dict.fromkeys(ids, "67993MiB"))
+
+    def test_secondary_gpu_reserve_floor(self):
+        self.free[2] = 11
+        kwargs = self.load_kwargs([1, 2], "4096")
+        self.assertEqual(kwargs["max_memory"][2], "1024MiB")
+        with self.assertRaisesRegex(RuntimeError, "GPU 2.*UTQ_CALIBRATE_HESSIAN_RESERVE_MIB"):
+            self.load_kwargs([1, 2], "4097")
 
     def test_single_gpu_and_stream_ignore_reserve(self):
         single = self.load_kwargs([2], "invalid")
@@ -73,7 +89,7 @@ class PlacementTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             self.load_kwargs([0, 2], "1024")
         self.assertIn("GPU 2", str(ctx.exception))
-        self.assertNotIn(RESERVE, str(ctx.exception))
+        self.assertIn(RESERVE, str(ctx.exception))
         with self.assertRaisesRegex(ValueError, "out of range"):
             _build_multi_gpu_max_memory([0, 3], hessian_reserve_mib=512)
         self.load.assert_not_called()

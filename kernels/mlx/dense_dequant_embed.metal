@@ -58,7 +58,8 @@
         const uint t0 = tw[i0];
         const uint t1 = v1 ? tw[i1] : 0u;
         const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-        const uint hi32 = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+        const uint high = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+        const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
 
         threadgroup OutT* d = s_tile_sg + lane * LD + t * 8u;
         if (SCALE_SROW == 1) {
@@ -150,7 +151,8 @@
     const uint t0   = (widx == 0u) ? tw_g[nwords - 1u] : ((widx <= nwords) ? tw_g[widx - 1u] : 0u);
     const uint t1   = (widx < nwords) ? tw_g[widx] : 0u;
     const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-    const uint hi32 = UtqHi32Dev<TWO_WORD, NONZERO_OFF>::build(tw_g, nwords, widx, t1, off, rsh);
+    const uint high = UtqHi32Dev<TWO_WORD, NONZERO_OFF>::build(tw_g, nwords, widx, t1, off, rsh);
+    const ulong hi32 = utq_upper_bits<RATE_X2>(tw_g, widx, off, high);
 
     uint s0, s1, s2, s3;
     if ((lane & 1u) == 0u) {
@@ -251,7 +253,8 @@
         const uint t0 = tw[i0];
         const uint t1 = v1 ? tw[i1] : 0u;
         const uint lo32 = UtqFunnelR<NONZERO_OFF>::run(t0, t1, off, rsh);
-        const uint hi32 = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+        const uint high = UtqHi32Tg<TWO_WORD, NONZERO_OFF>::build(tw, i2, v2, t1, off, rsh);
+        const ulong hi32 = utq_upper_bits<RATE_X2>(tw, widx, off, high);
 
         const uint k8 = sg * 4u + t;
         threadgroup float* dst = s_tile + lane * LD + k8 * 8u;

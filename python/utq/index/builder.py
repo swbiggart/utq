@@ -464,6 +464,7 @@ def build_utq_index(
         "author": str(eff_author),
         "cross_author": len(authors) > 1,
         "sources": sources_clean,
+        **({"required_features": ["rate_high"]} if any(s["bpw_x2"] >= 13 for s in sources_clean) else {}),
     }
     if base_mshas:
         doc["base_manifest_sha256"] = next(iter(base_mshas))

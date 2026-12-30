@@ -11,6 +11,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from typing import Any
 
@@ -128,6 +129,7 @@ def _write_utq_layer_shard(
     dense_cb: int | None = None,
     n_experts: int = 2,
     seed: int = 42,
+    encoder_tag: str | None = None,
 ) -> None:
     n_rt, n_cb = 1, 16
     nw = 4 * moe_rx2
@@ -188,6 +190,10 @@ def _write_utq_layer_shard(
         "hadamard_block": "128",
         "scale_factor": "128.0",
     }
+    if encoder_tag:
+        meta["encoder_tag"] = encoder_tag
+    if max(rate_map.values()) >= 13:
+        meta["required_features_json"] = json.dumps(["rate_high"])
     if len(set(cb_map.values())) == 1:
         meta["codebook_id"] = str(next(iter(cb_map.values())))
     if len(set(rate_map.values())) == 1:
@@ -448,6 +454,62 @@ class TestUtqJointMix(unittest.TestCase):
         self.assertTrue(all(v == "dense_r10_cb2" for v in jp12["layer_dense_donor"].values()), f"Expected 5.0 dense at 12GB, got {jp12['layer_dense_donor']}")
         self.assertEqual(jp12["embed"]["key"], "embed_r7_cb0")
         self.assertEqual(jp12["lm_head"]["key"], "lm_head_r10_cb2")
+
+    def test_joint_exact_combines_layers_once_across_aux_pairs(self) -> None:
+        from unittest.mock import patch
+
+        from utq.index import _joint_solver as solver
+
+        idx = _mk_index(2, 3, [(4, 0), (5, 0), (6, 0)], lambda lid, e, i, r, c: (1 + e) / r)
+        embed = [AuxDonorSpec("small", 7, 0, 4000, 1.0), AuxDonorSpec("large", 9, 2, 5001, 0.0)]
+        with patch.object(solver, "combine_layers_exact_bytes", wraps=solver.combine_layers_exact_bytes) as combine:
+            rec = plan_joint_mix(idx, target_bytes=400000, embed_donors=embed)
+        combine.assert_called_once()
+        self.assertEqual(rec["joint_plan"]["embed"]["key"], "large")
+        self.assertEqual(rec["planner"], "joint_exact_dp")
+
+    def test_qwen4_joint_plan_large_budget(self) -> None:
+        n_layers, experts, unit = 40, 256, 65536
+        tiers = [(r, 0 if r < 8 else 2) for r in range(2, 15)]
+        idx = _mk_index(n_layers, experts, tiers, lambda lid, e, i, r, c: (1 + e / 256) * EMPIRICAL_CURVE_1_6[r],
+                        unit=unit)
+        idx["required_features"] = ["rate_high"]
+        dense = [
+            DenseDonorSpec(f"dense-{r / 2:.1f}", r, 2, {str(i): unit * (31 * r + r % 3) for i in range(n_layers)})
+            for r in (9, 10, 11, 12, 14)
+        ]
+        embed = [AuxDonorSpec(f"embed-{r}", r, 2, r * 1024 * unit, loss) for r, loss in [(9, 10.0), (12, 0.0)]]
+        cap = 16 << 30
+        start = time.perf_counter()
+        rec = plan_joint_mix(idx, target_bytes=cap, dense_donors=dense, embed_donors=embed)
+        self.assertLess(time.perf_counter() - start, 30.0)
+        self.assertEqual(rec["planner"], "joint_lagrangian")
+        self.assertEqual(len(rec["layers"]), n_layers)
+        jp = rec["joint_plan"]
+        self.assertEqual(jp["embed"]["key"], "embed-12")
+        self.assertEqual(len(jp["layer_dense_donor"]), n_layers)
+        self.assertNotEqual(set(jp["layer_dense_donor"].values()), {"dense-4.5"})
+        self.assertEqual(jp["total_bytes"], jp["moe_trellis_bytes"] + jp["ragged_overhead_bytes"]
+                         + sum(jp["layer_dense_bytes"].values()) + jp["embed_bytes"])
+        self.assertLessEqual(jp["total_bytes"], cap)
+        self.assertLess(jp["headroom_bytes"], 3 * unit)
+
+    def test_joint_lagrangian_respects_tier_subset_and_metadata(self) -> None:
+        from utq.index._exact_lagrangian import solve_lagrangian_items
+
+        rows = [[100.0 if t < favored else 0.0 for t in range(5)] for favored in [1, 2, 3, 4]]
+        items = [[(0, 3.0), (40, 0.0)], [(0, 4.0), (10, 0.0)]]
+        for k in (1, 2, 3):
+            subsets = list(itertools.combinations(range(1, 5), k))
+            cap = 550
+            (ts,), picks = solve_lagrangian_items(
+                [rows], [[1] * 4], 100, [2, 3, 4, 5, 6], None, subsets, cap, "gud", True, items,
+            )
+            self.assertLessEqual(len(set(ts)), k)
+            self.assertGreaterEqual(min(ts), 1)
+            used = sum((t - 1) * 100 for t in ts) + 24 * (len(set(ts)) > 1)
+            used += sum(item[pick][0] for item, pick in zip(items, picks))
+            self.assertLessEqual(used, cap)
 
     def test_joint_max_rates_cap_strictly_enforced(self) -> None:
         tiers = [(2, 0), (3, 0), (4, 0), (6, 0), (11, 2)]

@@ -19,10 +19,10 @@ if str(UTQ_PY) not in sys.path:
 from utq import _native_mlx  # noqa: E402
 from utq.pack import valid_bpw_codebook  # noqa: E402
 
-ALL_15_LEGAL_PAIRS: tuple[tuple[int, int], ...] = tuple(
+LEGAL_PAIRS: tuple[tuple[int, int], ...] = tuple(
     (r, cid)
     for cid in (0, 1, 2)
-    for r in range(3, 13)
+    for r in range(3, 17)
     if valid_bpw_codebook(r, cid)
 )
 
@@ -232,7 +232,7 @@ def _build_lm_msl32_compile_unit() -> str:
         "uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]], "
         f"uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{{s('_UTQ_MLX_MOE_PRE_PROJ_LM_SRC')}}}",
     ]
-    for r in range(3, 13):
+    for r in range(3, 17):
         lines.append(
             f'template [[host_name("tc_{r}")]] kernel void k_tc<{r}>'
             "(const device uint*, const device uint*, device uint*, uint3, uint, uint);"
@@ -482,9 +482,9 @@ class TestUtqMlxLaneMajorZeroUlp(unittest.TestCase):
         import utq.mlx as mp
 
         rng = np.random.default_rng(20261217)
-        self.assertEqual(len(ALL_15_LEGAL_PAIRS), 15)
+        self.assertEqual(len(LEGAL_PAIRS), 23)
 
-        for rate_x2, cid in ALL_15_LEGAL_PAIRS:
+        for rate_x2, cid in LEGAL_PAIRS:
             # Odd K/128 (K=384) + padded non-aligned orig_shape (73, 317)
             pad_n, pad_k = 96, 384
             orig_n, orig_k = 73, 317
@@ -537,7 +537,7 @@ class TestUtqMlxLaneMajorZeroUlp(unittest.TestCase):
         pad_h, pad_i = 256, 128
         orig_h, orig_i = 211, 109
 
-        for idx_i, (rate_x2, cid) in enumerate(ALL_15_LEGAL_PAIRS):
+        for idx_i, (rate_x2, cid) in enumerate(LEGAL_PAIRS):
             per_e_su = (idx_i % 2 == 1)
             act_mode = idx_i % 4
             with_bias = (idx_i % 3 == 0)

@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .discovery import _MoeLayerSpec
+from .discovery import _MoeLayerSpec, is_looped
 from .hessians import LmHeadHessianAccumulator
 from .hooks import (
     _resolve_model_input_device,
@@ -18,6 +18,11 @@ from .hooks import (
     register_wave_hessian_hooks,
 )
 from .post_layer import _locate_post_layer_modules, apply_post_layer_modules
+
+
+def refuse_looped(config: Any) -> None:
+    if is_looped(config):
+        raise ValueError("--stream-layers cannot replay glm_loop. Use --stream-from-disk for looped decoders.")
 
 
 def _extract_cpu_only_suffixes(model: Any) -> tuple[str, ...]:
@@ -211,6 +216,7 @@ def _capture_backbone_inputs(
     """Run the real model backbone with lightweight Catcher layers to record exact per-layer inputs."""
     import torch
 
+    refuse_looped(getattr(model, "config", None))
     orig_layers = [layers_mod[lid] for lid in range(max_stream_lid + 1)]
     returns_tuple = _infer_layer_returns_tuple(orig_layers[0])
     input_device = _resolve_model_input_device(model, torch.device("cpu"))
@@ -373,6 +379,7 @@ def stream_calibrate_layers(
     """Capture exact backbone inputs via Catcher, stream decoder waves on GPU, and evict after each wave."""
     import torch
 
+    refuse_looped(getattr(model, "config", None))
     n_total = len(layers_mod)
     capture_set = set(capture_layer_ids)
     if not capture_set and lm_head_acc is None:

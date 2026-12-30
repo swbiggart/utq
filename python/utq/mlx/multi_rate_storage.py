@@ -46,7 +46,7 @@ def _pack_flat_proj(
     s_row_g = norm["s_row"] if norm["s_row"].dtype == mx.float32 else norm["s_row"].astype(mx.float32)
     s_u_g = norm["s_u"] if norm["s_u"].dtype == mx.uint32 else norm["s_u"].astype(mx.uint32)
     word_off_arr = mx.array(word_offs, dtype=mx.uint64)
-    rcb_vals = [((int(norm["cbs"][e]) << 4) | int(norm["rates"][e])) for e in range(num_e)]
+    rcb_vals = [((int(norm["cbs"][e]) << 5) | int(norm["rates"][e])) for e in range(num_e)]
     rate_cb_arr = mx.array(rcb_vals, dtype=mx.uint8)
     mx.eval(w_flat, s_row_g, s_u_g, word_off_arr, rate_cb_arr)
 
@@ -262,7 +262,7 @@ def banks_from_dual_banks(mx: Any, switch: Any) -> dict[str, Any] | None:
             packed = int(routes[e])
             bank_i, loc = packed >> 16, packed & 0xFFFF
             cb_i, r_i = pair[0] if (same_bank or bank_i == 0) else pair[1]
-            rcbs[e] = (cb_i << 4) | r_i
+            rcbs[e] = (cb_i << 5) | r_i
             if same_bank or bank_i == 0:
                 offs[e] = loc * w0_exp
                 sr_rows[e] = sr0[loc : loc + 1]

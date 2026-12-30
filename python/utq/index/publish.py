@@ -136,7 +136,8 @@ def _build_overlay_manifest_from_remote_headers(
         "format": "utq.v1",
         "format_version": 1,
         "min_reader_version": 1,
-        "required_features": ["lsb_ring", "packed_1bit_u32_signs"],
+        "required_features": ["lsb_ring", "packed_1bit_u32_signs"]
+        + (["rate_high"] if any(t["bpw_x2"] >= 13 for t in tensors_cfg.values()) else []),
         "packaging_mode": "overlay",
         "base_model": base_model,
         "base_revision": base_revision,
@@ -176,6 +177,7 @@ def _preflight_streaming_headers(
     hf_token: str | None,
     url_resolver: Callable[[str, str, str], str] | None,
     base_cache: dict[str, Any] | None = None,
+    allow_cross_hessian: bool = False,
 ) -> dict[tuple[str, str], str]:
     """Validate every participating source BEFORE create_repo; returns preflight-pinned local shard SHA-256 map."""
     sources = recipe["sources"]
@@ -222,7 +224,9 @@ def _preflight_streaming_headers(
             readers[dk] = src
             headers[dk] = (hdr, dstart)
 
-        shared_prov = _verify_source_provenance_symmetric(lkey, dks, headers, compat_fp, sources=sources)
+        shared_prov = _verify_source_provenance_symmetric(
+            lkey, dks, headers, compat_fp, sources=sources, allow_cross_hessian=allow_cross_hessian,
+        )
         layer_metas.append((f"L{lkey}", shared_prov))
 
         if str(lspec["mode"]) == "whole_layer":
@@ -328,6 +332,7 @@ def publish_recipe_to_hf(
     base_manifest_sha256: str | None = None,
     url_resolver: Callable[[str, str, str], str] | None = None,
     _api: Any | None = None,
+    allow_cross_hessian: bool = False,
 ) -> dict[str, Any]:
     """Publish a recipe to Hugging Face Hub (`private=True` default, visibility-checked, pre-validated)."""
     if isinstance(recipe_or_path, dict):
@@ -456,7 +461,8 @@ def publish_recipe_to_hf(
 
     base_cache: dict[str, Any] = {}
     pinned_local_shas = _preflight_streaming_headers(
-        recipe, api=api, base_dir=eff_base_dir, hf_token=hf_token, url_resolver=url_resolver, base_cache=base_cache
+        recipe, api=api, base_dir=eff_base_dir, hf_token=hf_token, url_resolver=url_resolver,
+        base_cache=base_cache, allow_cross_hessian=allow_cross_hessian,
     )
     api.create_repo(repo_id=repo_id, repo_type="model", private=bool(private), exist_ok=True)
     _assert_repo_visibility_safe(api, repo_id, want_private=bool(private), must_exist=True)
@@ -507,7 +513,7 @@ def publish_recipe_to_hf(
                 st = _mix_combined_shard(
                     lspec, lkey, sources, dst_p, expected_compat_fp=compat_fp,
                     recipe_sha=pub_recipe_sha, hf_token=hf_token, url_resolver=url_resolver,
-                    api=api, repo_info_cache=repo_info_cache,
+                    api=api, repo_info_cache=repo_info_cache, allow_cross_hessian=allow_cross_hessian,
                 )
                 for dk, live_sha in (st.get("local_source_shas") or {}).items():
                     pin_sha = pinned_local_shas.get((lkey, dk))

@@ -28,7 +28,7 @@ from ..encode.cuda import UtqCudaEncoder, ensure_libutq_enc, get_encoder_source_
 from ..encode.math_ops import make_rademacher_su, pad_up, quantize_weight_utq  # noqa: F401 — test patch seam
 from ..encode.metal import UtqMetalEncoder, ensure_libutq_metal_enc, get_metal_encoder_source_tag
 from ..sequential.progress import deterministic_execution
-from ._inline_hstats import attach_measurement, emit_inline_stats
+from ..pack._inline_hstats import attach_measurement, emit_inline_stats
 from .sequential_runner import build_layer_provenance_hfp, encode_pipeline_target, summarize_refit_metrics
 from ..pack.constants import compatible_pool_tags
 from ..pack import (

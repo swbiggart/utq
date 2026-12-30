@@ -48,7 +48,7 @@ def parse_vision_bpw(bpw: str | float, flag_name: str = "--vision-bpw") -> int:
             return value
     except (TypeError, ValueError, OverflowError, InvalidOperation):
         pass
-    raise ValueError(f"Invalid {flag_name} {bpw!r}: expected exact half-bit bpw in 1.0..6.0")
+    raise ValueError(f"Invalid {flag_name} {bpw!r}: expected exact half-bit bpw in 1.0..8.0")
 
 
 def discover_vision_linear_targets(model_dir, *, exclude_prefixes=None, omit_passthrough=False) -> list[VisionTarget]:

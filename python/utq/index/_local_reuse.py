@@ -14,7 +14,10 @@ from .._core.paths import read_safetensors_header
 from ..pack import decode_u8_b64
 from ..pack.constants import encoder_tags_equivalent
 from ..pack.verify_per_expert import read_per_expert_tables
-from ._helpers import _HEX64_RX, _needed_sources_for_layer, _verify_declared_wfp, _verify_shard_tensor_layer_binding
+from ._helpers import (
+    _HEX64_RX, _mixed_hessian_fingerprint, _needed_sources_for_layer,
+    _verify_declared_wfp, _verify_shard_tensor_layer_binding,
+)
 from ._local_base import LocalCheckpointInfo
 
 EXPERT_HASH_MAGIC = b"UTQEH01\x00"
@@ -349,7 +352,7 @@ def _is_legacy_mixed_without_hfp(hdr: dict[str, Any], meta: dict[str, Any]) -> b
 
 def verify_participating_sources_provenance(
     lkey: str, participating_dks: list[str], sources: dict[str, dict[str, Any]],
-    headers: dict[str, tuple[dict[str, Any], int]] | None = None,
+    headers: dict[str, tuple[dict[str, Any], int]] | None = None, *, allow_cross_hessian: bool = False,
 ) -> dict[str, str]:
     """Fail closed if declared/header `encoder_tag` or `hessian_fingerprint` conflict or are asymmetric."""
     agreed: dict[str, str] = {}
@@ -373,18 +376,26 @@ def verify_participating_sources_provenance(
             if len(vals) > 1 and not encoder_tags_equivalent(vals):
                 raise ValueError(f"Layer {lkey}: conflicting {field} across participating sources: {sorted(set(vals))}")
         elif len(set(vals)) > 1:
-            raise ValueError(f"Layer {lkey}: conflicting {field} across participating sources: {sorted(set(vals))}")
+            if not allow_cross_hessian:
+                raise ValueError(f"Layer {lkey}: conflicting {field} across participating sources: {sorted(set(vals))}")
+            uh_bad = [
+                dk for dk in participating_dks
+                if (dk in hdrs and str((hdrs[dk][0].get("__metadata__") or {}).get("used_hessian") or "") != "true")
+                or ((d_uh := declared_source_prov_field(sources, dk, lkey, "used_hessian")) and d_uh != "true")
+            ]
+            if uh_bad:
+                raise ValueError(f"Layer {lkey}: --allow-cross-hessian requires used_hessian='true' on {uh_bad}")
+            if len(present) == len(participating_dks):
+                agreed[field] = _mixed_hessian_fingerprint(vals)
+            continue
         if vals and len(present) == len(participating_dks):
             agreed[field] = vals[0]
     return agreed
 
 
 def verify_local_layer_declared_sources(
-    local_path: pathlib.Path,
-    local_hdr: dict[str, Any],
-    lkey: str,
-    sources: dict[str, dict[str, Any]],
-    expected_compat_fp: str,
+    local_path: pathlib.Path, local_hdr: dict[str, Any], lkey: str,
+    sources: dict[str, dict[str, Any]], expected_compat_fp: str, *, allow_cross_hessian: bool = False,
 ) -> None:
     """Validate local shard provenance offline against declared recipe/index source metadata."""
     lbl = f"local:L{lkey}"
@@ -393,8 +404,8 @@ def verify_local_layer_declared_sources(
         raise ValueError(f"Layer {lkey}: local shard compat_fingerprint={l_fp!r} != expected {expected_compat_fp!r}")
     l_meta = dict(local_hdr.get("__metadata__", {}) or {})
     _verify_shard_tensor_layer_binding(local_hdr, lkey, l_meta, lbl)
-    l_enc = str(l_meta.get("encoder_tag") or "").strip()
-    l_hfp = str(l_meta.get("hessian_fingerprint") or "").strip()
+    l_enc, l_hfp = str(l_meta.get("encoder_tag") or "").strip(), str(l_meta.get("hessian_fingerprint") or "").strip()
+    l_uh = str(l_meta.get("used_hessian") or "")
     legacy_mix = _is_legacy_mixed_without_hfp(local_hdr, l_meta)
     for dk, sspec in sorted(sources.items()):
         sinfo = (sspec.get("shards") or {}).get(lkey)
@@ -405,16 +416,17 @@ def verify_local_layer_declared_sources(
         if d_enc and (not l_enc or not encoder_tags_equivalent((l_enc, d_enc))):
             raise ValueError(f"Layer {lkey}: local encoder_tag={l_enc!r} != declared {dk!r} {d_enc!r}")
         d_hfp = declared_source_prov_field(sources, dk, lkey, "hessian_fingerprint")
-        if d_hfp and l_hfp != d_hfp and not legacy_mix:
+        d_uh = declared_source_prov_field(sources, dk, lkey, "used_hessian")
+        cross_ok = (
+            allow_cross_hessian and bool(l_hfp and d_hfp) and l_uh == "true" and (not d_uh or d_uh == "true")
+        )
+        if d_hfp and l_hfp != d_hfp and not legacy_mix and not cross_ok:
             raise ValueError(f"Layer {lkey}: local hessian_fingerprint={l_hfp!r} != declared {dk!r} {d_hfp!r}")
 
 
 def verify_local_layer_provenance(
-    local_path: pathlib.Path,
-    local_hdr: dict[str, Any],
-    lkey: str,
-    expected_compat_fp: str,
-    source_headers: dict[str, tuple[dict[str, Any], int]],
+    local_path: pathlib.Path, local_hdr: dict[str, Any], lkey: str, expected_compat_fp: str,
+    source_headers: dict[str, tuple[dict[str, Any], int]], *, allow_cross_hessian: bool = False,
 ) -> None:
     """Fail closed if local shard provenance (compat_fp, layer_idx, encoder/calib/wfp) mismatches sources."""
     l_fp = shard_compat_fingerprint_from_header(local_hdr, ctx=str(local_path))
@@ -430,8 +442,8 @@ def verify_local_layer_provenance(
             d_m["scope"] = "all"
         pairs.append((f"{dk}:L{lkey}", d_m))
     check_sources_compatible(pairs, require_weight_fp=False)
-    l_enc = str(l_meta.get("encoder_tag") or "").strip()
-    l_hfp = str(l_meta.get("hessian_fingerprint") or "").strip()
+    l_enc, l_hfp = str(l_meta.get("encoder_tag") or "").strip(), str(l_meta.get("hessian_fingerprint") or "").strip()
+    l_uh = str(l_meta.get("used_hessian") or "")
     legacy_mix = _is_legacy_mixed_without_hfp(local_hdr, l_meta)
     for dk, (dhdr, _) in sorted(source_headers.items()):
         d_meta = dict(dhdr.get("__metadata__", {}) or {})
@@ -439,32 +451,30 @@ def verify_local_layer_provenance(
         if bool(l_enc) != bool(d_enc) or (l_enc and not encoder_tags_equivalent((l_enc, d_enc))):
             raise ValueError(f"Layer {lkey}: local encoder_tag={l_enc!r} != source {dk!r} encoder_tag={d_enc!r}")
         d_hfp = str(d_meta.get("hessian_fingerprint") or "").strip()
-        if not legacy_mix and (bool(l_hfp) != bool(d_hfp) or l_hfp != d_hfp):
+        d_uh = str(d_meta.get("used_hessian") or "")
+        cross_ok = allow_cross_hessian and bool(l_hfp and d_hfp) and l_uh == "true" and d_uh == "true"
+        if not legacy_mix and (bool(l_hfp) != bool(d_hfp) or (l_hfp != d_hfp and not cross_ok)):
             raise ValueError(f"Layer {lkey}: local hessian_fingerprint={l_hfp!r} != source {dk!r} {d_hfp!r}")
 
 
 def build_local_layer_read_plan(
-    local_info: LocalCheckpointInfo,
-    lkey: str,
-    layer_spec: dict[str, Any],
-    sources: dict[str, dict[str, Any]],
-    *,
-    expected_compat_fp: str,
-    role_to_pfx: dict[str, str],
+    local_info: LocalCheckpointInfo, lkey: str, layer_spec: dict[str, Any], sources: dict[str, dict[str, Any]], *,
+    expected_compat_fp: str, role_to_pfx: dict[str, str],
     expert_hashes: dict[tuple[str, str, int, int, int], bytes] | None = None,
-    source_headers: dict[str, tuple[dict[str, Any], int]] | None = None,
+    source_headers: dict[str, tuple[dict[str, Any], int]] | None = None, allow_cross_hessian: bool = False,
 ) -> LayerReadPlan:
     """Build a fail-closed, cryptographically verified per-expert read plan for one layer."""
     lpath = local_info.routed_layer_shards[lkey]
     lsha = local_info.routed_layer_shas[lkey]
     lhdr, _, layouts, dense_bytes = read_local_projection_layouts(lpath, lkey)
 
-    verify_local_layer_declared_sources(lpath, lhdr, lkey, sources, expected_compat_fp)
-    verify_participating_sources_provenance(
-        lkey, _needed_sources_for_layer(layer_spec, sources, lkey), sources, source_headers
-    )
+    verify_local_layer_declared_sources(lpath, lhdr, lkey, sources, expected_compat_fp,
+                                        allow_cross_hessian=allow_cross_hessian)
+    verify_participating_sources_provenance(lkey, _needed_sources_for_layer(layer_spec, sources, lkey), sources,
+                                            source_headers, allow_cross_hessian=allow_cross_hessian)
     if source_headers:
-        verify_local_layer_provenance(lpath, lhdr, lkey, expected_compat_fp, source_headers)
+        verify_local_layer_provenance(lpath, lhdr, lkey, expected_compat_fp, source_headers,
+                                      allow_cross_hessian=allow_cross_hessian)
 
     if set(role_to_pfx.values()) != set(layouts.keys()):
         raise ValueError(
@@ -493,11 +503,7 @@ def build_local_layer_read_plan(
                     tw_len = lay.trellis_offsets[e + 1] - lay.trellis_offsets[e]
                     sr_len = lay.n_dim * 4
                     slices[e] = ExpertLocalSlice(
-                        expert_idx=e,
-                        trellis_offset=lay.trellis_base + lay.trellis_offsets[e],
-                        trellis_len=tw_len,
-                        scales_offset=lay.scales_base + e * sr_len,
-                        scales_len=sr_len,
+                        e, lay.trellis_base + lay.trellis_offsets[e], tw_len, lay.scales_base + e * sr_len, sr_len,
                     )
                     p_bytes += tw_len + sr_len
                 proj_plans[role] = ProjectionReadPlan(
@@ -562,10 +568,7 @@ def build_local_layer_read_plan(
                             if act_dig == exp_dig:
                                 proven = True
                     if proven:
-                        local_slices[e] = ExpertLocalSlice(
-                            expert_idx=e, trellis_offset=tw_off, trellis_len=tw_len,
-                            scales_offset=sr_off, scales_len=sr_len,
-                        )
+                        local_slices[e] = ExpertLocalSlice(e, tw_off, tw_len, sr_off, sr_len)
                         p_local += tw_len + sr_len
                         p_reused += 1
                     else:
@@ -578,11 +581,8 @@ def build_local_layer_read_plan(
                     p_changed += 1
 
             proj_plans[role] = ProjectionReadPlan(
-                role=role, proj_prefix=pfx, target_rates=rates, target_codebooks=cbs,
-                local_slices=local_slices,
-                remote_by_dk={dk: tuple(exps) for dk, exps in remote_lists.items()},
-                local_expert_bytes=p_local, remote_delta_bytes=p_remote,
-                reused_experts=p_reused, changed_experts=p_changed, unproven_experts=p_unproven,
+                role, pfx, rates, cbs, local_slices, {dk: tuple(exps) for dk, exps in remote_lists.items()},
+                p_local, p_remote, p_reused, p_changed, p_unproven,
             )
             tot_local_exp += p_local
             tot_remote_delta += p_remote
@@ -591,9 +591,6 @@ def build_local_layer_read_plan(
             tot_unproven += p_unproven
 
     return LayerReadPlan(
-        lkey=lkey, local_shard_path=lpath, local_shard_sha=lsha,
-        whole_layer_hardlink=False, local_dense_bytes=dense_bytes,
-        local_expert_bytes=tot_local_exp, remote_delta_bytes=tot_remote_delta,
-        reused_experts=tot_reused, changed_experts=tot_changed, unproven_experts=tot_unproven,
-        projections=proj_plans,
+        lkey, lpath, lsha, False, dense_bytes, tot_local_exp, tot_remote_delta,
+        tot_reused, tot_changed, tot_unproven, proj_plans,
     )

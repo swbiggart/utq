@@ -28,10 +28,12 @@ def validate_encoder_rate_cb(
     if lut_shape is not None:
         _enc_common.validate_cb_rate_lut(cid, rx2, lut_shape)
         return
+    if rx2 >= 13 and cid == 0:
+        raise ValueError("High precision requires cb_id=1 or 2")
     if cid not in (0, 1, 2):
         raise ValueError(f"Invalid cb_id={cid}; expected 0, 1, or 2")
-    if rx2 < 2 or rx2 > 12:
-        raise ValueError(f"Invalid rate_x2={rx2}; expected 2..12")
+    if rx2 < 2 or rx2 > 16:
+        raise ValueError(f"Invalid rate_x2={rx2}; expected 2..16")
 
 
 def resolve_encoder_cb_and_scale(
@@ -39,7 +41,7 @@ def resolve_encoder_cb_and_scale(
     cb_id: int | None,
     cb_scale: float | None,
 ) -> tuple[int, float]:
-    """Resolve `(cb_id, cb_scale)` for `rate_x2 in 2..12`, enforcing `cb_id == 0` at `rate_x2 == 2`."""
+    """Resolve `(cb_id, cb_scale)` for `rate_x2 in 2..16`, enforcing `cb_id == 0` at `rate_x2 == 2`."""
     rx2 = int(rate_x2)
     if rx2 == 2:
         cid = 0 if cb_id is None else int(cb_id)

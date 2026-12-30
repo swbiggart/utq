@@ -140,7 +140,7 @@ class TestRate2BitExactCPU(unittest.TestCase):
         self.assertFalse(_valid_mlx_bpw_codebook(13, 0))
         for r in range(3, 8):
             self.assertTrue(_valid_mlx_bpw_codebook(r, 0))
-        for r in range(8, 13):
+        for r in range(8, 17):
             self.assertTrue(_valid_mlx_bpw_codebook(r, 1))
             self.assertTrue(_valid_mlx_bpw_codebook(r, 2))
 
@@ -427,6 +427,10 @@ class TestMLXRate2AndMultiRateDispatch(unittest.TestCase):
             rms_ref = max(float(mx.sqrt(mx.mean(rf * rf)).item()), 1e-4)
             rms_err = float(mx.sqrt(mx.mean(diff * diff)).item())
             self.assertLess(rms_err, 5e-3 * rms_ref, f"MultiRate prefill RMS drift too high: {rms_err} vs {rms_ref}")
+
+    def test_high_ragged_single_launch(self) -> None:
+        pairs = [(0, 3), (2, 12), (1, 13), (2, 14), (1, 15), (2, 16), (1, 16)]
+        self._assert_multirate_parity_and_single_launch(pairs, seed=206)
 
     def test_3rate_35_40_45_single_launch(self) -> None:
         pairs = [(0, 7), (2, 8), (2, 9), (0, 7), (2, 8), (2, 9)]

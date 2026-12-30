@@ -59,8 +59,8 @@ def validate_cb_rate_lut(cb_id: int, rate_x2: int, lut_shape: tuple[int, ...]) -
     """Validate `(cb_id, rate_x2)` and exact 1D `lut_pos` length before native C `memcpy`."""
     if cb_id not in _CB_HALF_SIZES:
         raise ValueError(f"Invalid cb_id={cb_id}; expected 0, 1, or 2")
-    if rate_x2 < 2 or rate_x2 > 12:
-        raise ValueError(f"Invalid rate_x2={rate_x2}; expected 2..12")
+    if rate_x2 < 2 or rate_x2 > 16:
+        raise ValueError(f"Invalid rate_x2={rate_x2}; expected 2..16")
     if not ((cb_id == 0) if rate_x2 <= 7 else (cb_id in (1, 2))):
         raise ValueError(f"Invalid (cb_id={cb_id}, rate_x2={rate_x2}) pair for utq.v1")
     expected_half = _CB_HALF_SIZES[cb_id]

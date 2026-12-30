@@ -26,6 +26,7 @@ _RATE_STYLE: dict[int, tuple[str, str]] = {
     10: ("yellow", "▆"),       # 5.0 bpw
     11: ("yellow", "█"),       # 5.5 bpw
     12: ("yellow_bold", "█"),  # 6.0 bpw
+    **{r: ("yellow_bold", "█") for r in range(13, 17)},
 }
 
 

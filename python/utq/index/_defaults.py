@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 from ..pack import decode_u32_b64
@@ -54,6 +56,8 @@ def planner_options(args: Any) -> dict[str, Any]:
         max_k=value("max_k", MAX_K),
         rare_prior=value("rare_prior", RARE_PRIOR),
         traffic_power=value("traffic_power", TRAFFIC_POWER),
+        sensitivity_file=value("sensitivity_file", None),
+        sensitivity_blend=value("sensitivity_blend", None),
         role_weights=value("role_weights", None),
         protect_early_layers=value("protect_early_layers", "auto"),
     )
@@ -67,11 +71,17 @@ def layer_traffic(
     profile: dict | None,
     prior: float,
     power: float,
+    *,
+    sensitivity_file: str | Path | None = None,
+    sensitivity_blend: float | None = None,
 ) -> dict[str, list[float]]:
     """Use captured counts when no explicit router or matching domain profile is available."""
     if not math.isfinite(power) or power < 0:
         raise ValueError("--traffic-power must be finite and nonnegative")
-    if profile is None and set(blend) == {"general"} and "general" not in (index.get("domain_profiles") or {}):
+    default = profile is None and set(blend) == {"general"} and "general" not in (index.get("domain_profiles") or {})
+    if sensitivity_file is None and sensitivity_blend is not None:
+        raise ValueError("--sensitivity-blend requires --sensitivity-file")
+    if default:
         layers = {}
         for key, count in experts.items():
             for source in source_keys:
@@ -86,4 +96,29 @@ def layer_traffic(
                     layers[key] = dict(num_experts=count, routing_weight_sq_sum_f64=[(h / peak) ** power for h in hits])
                     break
         profile = {"layers": layers}
-    return {k: extract_layer_traffic_fp64(k, n, index, blend, profile, prior) for k, n in experts.items()}
+    shares = {k: extract_layer_traffic_fp64(k, n, index, blend, profile, prior) for k, n in experts.items()}
+
+    if sensitivity_file is None:
+        return shares
+    amount = 1.0 if sensitivity_blend is None else sensitivity_blend
+    if not 0 <= amount <= 1:
+        raise ValueError("--sensitivity-blend must be in [0, 1]")
+    table = json.loads(Path(sensitivity_file).expanduser().read_text(encoding="utf-8"))
+    if not isinstance(table, dict) or not isinstance(table.get("includes_traffic"), bool):
+        raise ValueError("--sensitivity-file requires a boolean includes_traffic")
+    if table["includes_traffic"] and (power != 0 or not default):
+        raise ValueError("Sensitivity includes traffic. Use --traffic-power 0 without router or domain profiles")
+    rows = table.get("layers")
+    if not isinstance(rows, dict) or set(rows) != set(experts):
+        raise ValueError("--sensitivity-file must cover exactly the routed layers")
+    for key, count in experts.items():
+        row = rows[key]
+        if not isinstance(row, list) or len(row) != count or any(
+            type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in row
+        ):
+            raise ValueError(f"Expected {count} finite nonnegative sensitivities for layer {key}")
+        total = sum(row)
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError(f"Invalid total sensitivity for layer {key}")
+        shares[key] = [w * (1 - amount + amount * (v / total) * count) for w, v in zip(shares[key], row)]
+    return shares

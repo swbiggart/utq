@@ -23,6 +23,7 @@ from ..encode.math_ops import (
     pad_up,
     rotate_hessian_su_h128,
 )
+from ..pack._inline_hstats import record_calibrated_stats
 from ..pack import (
     UTQ_BIT_ORDER,
     UTQ_FORMAT_VERSION,
@@ -115,6 +116,7 @@ def _emit_calibrated_layer_shard(
     block_ldl: int,
     log_tag: str,
     progress: Any | None = None,
+    measurements: dict | None = None,
 ) -> dict[str, Any]:
     if prov.expected_proj_rates is not None:
         unseen = sorted(set(prov.expected_proj_rates.keys()) - acc.seen_prefixes)
@@ -136,12 +138,13 @@ def _emit_calibrated_layer_shard(
     ds = write_aligned_safetensors_streaming(shard_path, acc.write_specs, metadata=meta)
     verify_utq_safetensors(shard_path, strict_utq=True)
 
+    pool_path = digest = None
     if shard_pool_dir is not None:
-        save_to_pool(
-            shard_path,
-            prov.pool_shard_path(shard_pool_dir, lid, pool_key_fn=shard_pool_key),
-            inspect_fn=inspect_utq_safetensors,
-        )
+        pool_path = prov.pool_shard_path(shard_pool_dir, lid, pool_key_fn=shard_pool_key)
+        digest = save_to_pool(shard_path, pool_path, inspect_fn=inspect_utq_safetensors)
+    if measurements:
+        record_calibrated_stats(shard_path, prov.model_dir_name, acc.target_stats, measurements,
+                                pool_path=pool_path, digest=digest)
 
     dt_l = time.time() - t_l
     fb_pct, mean_snr, mean_herr = acc.summary_metrics()
@@ -181,6 +184,96 @@ def _emit_calibrated_layer_shard(
     }
 
 
+def _available_ram_bytes(proc=pathlib.Path("/proc"), cgroup=pathlib.Path("/sys/fs/cgroup")) -> int:
+    """Bound MemAvailable by this process's cgroup v2 limits. Unknown capacity disables caching."""
+    try:
+        info = (proc / "meminfo").read_text().splitlines()
+        available = next(int(row.split()[1]) * 1024 for row in info if row.startswith("MemAvailable:"))
+        if not cgroup.is_dir():
+            return available
+        group = cgroup
+        membership = proc / "self/cgroup"
+        if membership.is_file():
+            for row in membership.read_text().splitlines():
+                if row.startswith("0::/"):
+                    relative = pathlib.Path(row[4:].lstrip("/"))
+                    if ".." not in relative.parts and (cgroup / relative).is_dir():
+                        group = cgroup / relative
+                    break
+        while True:
+            limit = group / "memory.max"
+            if limit.is_file() and (maximum := limit.read_text().strip()) != "max":
+                used = int((group / "memory.current").read_text())
+                stats = (group / "memory.stat").read_text().splitlines()
+                cache = next((int(row.split()[1]) for row in stats if row.startswith("file ")), 0)
+                available = min(available, int(maximum) - used + min(cache, used))
+            if group == cgroup:
+                return max(0, available)
+            group = group.parent
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 0
+
+
+def _can_cache_rotation(spec, width, padded):
+    # Aligned rotations reuse the FP64 input. Padded rotations require a second full stack.
+    extra = spec.num_experts * padded**2 * (4 if width == padded else 12)
+    # Peak extraction holds a stacked gate/up pair and its contiguous FP32 slice.
+    extract = 3 * 4 * spec.num_experts * spec.hidden_dim * spec.intermediate_dim
+    return _available_ram_bytes() >= extra + extract + (32 << 30)
+
+
+def _moe_groups(cfg, lid, mspec, h_gu_raw, h_dn_raw, hits, device):
+    """Own the two captured stacks until all tiers of this physical layer are written."""
+    import torch
+
+    def group(raw, width, suffix):
+        name = f"L{lid}_{suffix}"
+        signs = make_rademacher_su(pad_up(width, 128), derive_layer_su_seed(cfg.seed, lid, name), device=device)
+        # Wave accumulators have no remaining raw consumers after validation and optional persistence.
+        owned = h_gu_raw.untyped_storage().data_ptr() != h_dn_raw.untyped_storage().data_ptr()
+        eff = compute_heff_shrinkage(raw, hits, shrink_alpha=cfg.shrink_alpha,
+                                     inplace=owned and raw.is_contiguous())
+        if len(cfg.out_dirs) == 1 or not _can_cache_rotation(mspec, width, signs.numel()):
+            return name, signs, eff, None
+        # Cache only on CPU. Recycle the private effective Hessian for aligned widths.
+        h128 = math_ops.make_hadamard_128(device, dtype=torch.float32)
+        shape = (mspec.num_experts, signs.numel(), signs.numel())
+        rot = eff if width == signs.numel() else torch.empty(shape, dtype=torch.float64)
+        lower = torch.empty(shape, dtype=torch.float32)
+        for start in range(0, mspec.num_experts, cfg.chunk_experts):
+            sl = slice(start, start + cfg.chunk_experts)
+            h, ldl = math_ops.expert_factors(eff[sl], signs, h128, cfg.damp, cfg.block_ldl)
+            rot[sl].copy_(h)
+            lower[sl].copy_(ldl)
+            del h, ldl
+        return name, signs, None, PrecomputedRotation(h128, rot, lower)
+
+    gu = group(h_gu_raw, mspec.hidden_dim, "gu")
+    dn = group(h_dn_raw, mspec.intermediate_dim, "dn")
+    return gu, gu, dn
+
+
+def _encode_experts(cfg, enc, mspec, groups, lid, rspec, prov, overrides, strict, acc, hits):
+    measurements = {}
+    for idx, (sug, signs, eff, cache) in enumerate(groups):
+        prefix = f"{mspec.experts_pfx}.{mspec.proj_names[idx]}"
+        bpw_x2, cb = _resolve_proj_rate_cb(
+            lid=lid, pfx=prefix, rspec=rspec, rx2=prov.expected_rx2, cid=prov.expected_cid,
+            cb_id_override=cfg.cb_id, proj_overrides=overrides, strict_proj=strict,
+            exp_pr=prov.expected_proj_rates, exp_pc=prov.expected_proj_cbs,
+        )
+        result = math_ops.quantize_weight_utq(
+            enc=enc, W=_extract_moe_proj_weight_f32(mspec, idx), H=eff, su_f32=signs,
+            rate_x2=bpw_x2, cb_id=cb, damp=cfg.damp, block_ldl=cfg.block_ldl, shared_H=False,
+            chunk_experts=cfg.chunk_experts, warm_steps=cfg.warm_steps, return_wq=False, precomputed=cache,
+        )
+        acc.add_target(prefix, result, rate_x2=bpw_x2, cb_id=cb, su_group=sug, used_hessian=True,
+                       hessian_mode=prov.hessian_mode, tensor_spec_cls=TensorWriteSpec)
+        if getattr(result, "expert_h_err", None) is not None:
+            measurements[prefix] = (result, hits)
+    return measurements
+
+
 def quantize_moe_wave_layer(
     *,
     cfg: CalibrationConfig,
@@ -205,56 +298,29 @@ def quantize_moe_wave_layer(
     else:
         validate_moe_layer_hessians(lid, mspec.experts_pfx, h_gu_raw, h_dn_raw, hits_l)
 
-    h_gu_eff = compute_heff_shrinkage(h_gu_raw, hits_l, shrink_alpha=cfg.shrink_alpha)
-    h_dn_eff = compute_heff_shrinkage(h_dn_raw, hits_l, shrink_alpha=cfg.shrink_alpha)
-    del h_gu_raw, h_dn_raw, hits_l
-
-    pad_H = pad_up(mspec.hidden_dim, 128)
-    pad_I = pad_up(mspec.intermediate_dim, 128)
-    su_gu = make_rademacher_su(pad_H, derive_layer_su_seed(cfg.seed, lid, f"L{lid}_gu"), device=device)
-    su_dn = make_rademacher_su(pad_I, derive_layer_su_seed(cfg.seed, lid, f"L{lid}_dn"), device=device)
-    moe_proj_plan = (
-        (0, f"{mspec.experts_pfx}.{mspec.proj_names[0]}", h_gu_eff, su_gu, f"L{lid}_gu"),
-        (1, f"{mspec.experts_pfx}.{mspec.proj_names[1]}", h_gu_eff, su_gu, f"L{lid}_gu"),
-        (2, f"{mspec.experts_pfx}.{mspec.proj_names[2]}", h_dn_eff, su_dn, f"L{lid}_dn"),
-    )
+    groups = _moe_groups(cfg, lid, mspec, h_gu_raw, h_dn_raw, hits_l, device)
+    del h_gu_raw, h_dn_raw
 
     for rspec, odir in cfg.out_dirs.items():
         t_l = time.time()
         prov = make_prov(rspec, lid, "moe_wave")
         strict_proj = plan_objs[rspec] is not None and plan_objs[rspec].get("granularity") == "projection"
         shard_path = odir / f"model-utq-L{lid:03d}.safetensors"
-        if cfg.resume and shard_path.is_file() and prov.matches_shard(shard_path, verify_fn=verify_utq_safetensors):
-            continue
 
         acc = LayerShardAccumulator()
-        for pidx, pfx, h_eff, su_dev, sug in moe_proj_plan:
-            p_rx2, p_cid = _resolve_proj_rate_cb(
-                lid=lid, pfx=pfx, rspec=rspec, rx2=prov.expected_rx2, cid=prov.expected_cid,
-                cb_id_override=cfg.cb_id, proj_overrides=proj_ov_maps[rspec],
-                strict_proj=strict_proj, exp_pr=prov.expected_proj_rates, exp_pc=prov.expected_proj_cbs,
-            )
-            w_moe = _extract_moe_proj_weight_f32(mspec, pidx)
-            qres = math_ops.quantize_weight_utq(
-                enc=enc, W=w_moe, H=h_eff, su_f32=su_dev, rate_x2=p_rx2, cb_id=p_cid,
-                damp=cfg.damp, block_ldl=cfg.block_ldl, shared_H=False,
-                chunk_experts=cfg.chunk_experts, warm_steps=cfg.warm_steps, return_wq=False,
-            )
-            del w_moe
-            acc.add_target(
-                pfx, qres, rate_x2=p_rx2, cb_id=p_cid, su_group=sug,
-                used_hessian=True, hessian_mode="moe_wave", tensor_spec_cls=TensorWriteSpec,
-            )
-
+        measurements = _encode_experts(
+            cfg, enc, mspec, groups, lid, rspec, prov, proj_ov_maps[rspec], strict_proj, acc, hits_l,
+        )
         layer_results[rspec][lid] = _emit_calibrated_layer_shard(
             shard_path=shard_path, lid=lid, rspec=rspec, prov=prov, acc=acc,
             hessian_mode="moe_wave", shard_pool_dir=cfg.shard_pool_dir, t_l=t_l,
             block_ldl=cfg.block_ldl, log_tag=f" [MoE E={mspec.num_experts}]",
-            progress=progress,
+            progress=progress, measurements=measurements,
         )
 
-    del h_gu_eff, h_dn_eff, su_gu, su_dn
-    torch.cuda.empty_cache()
+    del groups
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def _prepare_antithetic_dense_mlp(
@@ -412,8 +478,6 @@ def quantize_dense_wave_layer(
         prov = make_prov(rspec, lid, dense_hmode)
         strict_proj = plan_objs[rspec] is not None and plan_objs[rspec].get("granularity") == "projection"
         shard_path = odir / f"model-utq-L{lid:03d}.safetensors"
-        if cfg.resume and shard_path.is_file() and prov.matches_shard(shard_path, verify_fn=verify_utq_safetensors):
-            continue
 
         acc = LayerShardAccumulator()
         for pfx, hkey, sug, mod in l_specs:

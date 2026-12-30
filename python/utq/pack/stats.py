@@ -28,6 +28,8 @@ def emit_shard_stats(
         "metric_source": str(metric_source),
         "layers": layers,
     }
+    if metric_source == "encoder_measurement":
+        doc["ref_mode"] = "source"
     if rate_x2 is not None:
         doc["bpw_x2"] = int(rate_x2)
     if codebook_id is not None:

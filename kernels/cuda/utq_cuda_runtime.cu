@@ -291,7 +291,7 @@ struct CudaProj {
     uint32_t* d_words      = nullptr;
     float*    d_srow       = nullptr;
     uint32_t* d_su         = nullptr;
-    uint8_t*  d_e_rate_cb  = nullptr; // [E] packed (cb_id<<4)|rate_x2 (nullptr = uniform utq.v1)
+    uint8_t*  d_e_rate_cb  = nullptr; // [E] packed (cb_id<<5)|rate_x2 (nullptr = uniform utq.v1)
     uint64_t* d_e_word_off = nullptr; // [E] base offset in u32 words (nullptr = uniform utq.v1)
     bool      su_owned     = true;
     bool      shared_dense = false; // Immutable lane assignment for this dense handle.
@@ -303,7 +303,7 @@ struct CudaProj {
     uint32_t  su_shared = 1;
     uint32_t  rate_x2 = 5;
     uint32_t  cb_id = 0;
-    uint32_t  pair_mask = 0;          // 16-bit mask of active (cb_id, rate_x2) pairs when ragged (bit 15 = cb0/1.0 bpw)
+    uint32_t  pair_mask = 0;          // 24-bit mask of active (cb_id, rate_x2) pairs when ragged (bit 15 = cb0/1.0 bpw)
     std::vector<uint8_t> h_e_rate_cb; // host mirror for O(1) gate==up fusion check
 };
 
@@ -328,12 +328,14 @@ static inline bool has_multi_pairs(uint32_t mask) {
 static inline uint32_t utq_fused_cb_mask(uint32_t pair_mask) {
     uint32_t m = 0u;
     if (pair_mask & 0x801Fu) m |= 1u; // cb=0: bits 0..4 (1.5..3.5) and bit 15 (1.0)
-    if (pair_mask & 0x03E0u) m |= 2u; // cb=1: bits 5..9 (4.0..6.0)
-    if (pair_mask & 0x7C00u) m |= 4u; // cb=2: bits 10..14 (4.0..6.0)
+    if (pair_mask & 0x0F03E0u) m |= 2u; // cb=1: bits 5..9 and 16..19
+    if (pair_mask & 0xF07C00u) m |= 4u; // cb=2: bits 10..14 and 20..23
     return (m == 1u || m == 2u || m == 4u || m == 5u) ? m : 7u;
 }
 
 static inline int utq_pair_bit(uint32_t cb_id, uint32_t rate_x2) {
+    if ((cb_id == 1u || cb_id == 2u) && rate_x2 >= 13u && rate_x2 <= 16u)
+        return int(16u + (cb_id - 1u) * 4u + rate_x2 - 13u);
     if (cb_id == 0u && rate_x2 == 2u) return 15;
     if (cb_id == 0u && rate_x2 >= 3u && rate_x2 <= 7u) return int(rate_x2 - 3u);
     if (cb_id == 1u && rate_x2 >= 8u && rate_x2 <= 12u) return int(5u + (rate_x2 - 8u));
@@ -342,7 +344,8 @@ static inline int utq_pair_bit(uint32_t cb_id, uint32_t rate_x2) {
 }
 
 static inline void utq_pair_from_bit(uint32_t bit, uint32_t& cb_id, uint32_t& rate_x2) {
-    if (bit == 15u) { cb_id = 0u; rate_x2 = 2u; }
+    if (bit >= 16u) { cb_id = 1u + (bit - 16u) / 4u; rate_x2 = 13u + (bit & 3u); }
+    else if (bit == 15u) { cb_id = 0u; rate_x2 = 2u; }
     else if (bit < 5u) { cb_id = 0u; rate_x2 = 3u + bit; }
     else if (bit < 10u) { cb_id = 1u; rate_x2 = 8u + (bit - 5u); }
     else { cb_id = 2u; rate_x2 = 8u + (bit - 10u); }
@@ -392,6 +395,10 @@ static bool dispatch_transcode_v1_to_lm_async(uint32_t rate_x2, uint32_t* d_word
         case 10: utq_transcode_v1_to_lm_kernel<10><<<blocks, 128>>>(d_words, n_groups_tot); break;
         case 11: utq_transcode_v1_to_lm_kernel<11><<<blocks, 128>>>(d_words, n_groups_tot); break;
         case 12: utq_transcode_v1_to_lm_kernel<12><<<blocks, 128>>>(d_words, n_groups_tot); break;
+        case 13: utq_transcode_v1_to_lm_kernel<13><<<blocks, 128>>>(d_words, n_groups_tot); break;
+        case 14: utq_transcode_v1_to_lm_kernel<14><<<blocks, 128>>>(d_words, n_groups_tot); break;
+        case 15: utq_transcode_v1_to_lm_kernel<15><<<blocks, 128>>>(d_words, n_groups_tot); break;
+        case 16: utq_transcode_v1_to_lm_kernel<16><<<blocks, 128>>>(d_words, n_groups_tot); break;
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
@@ -402,7 +409,7 @@ static bool dispatch_transcode_v1_to_lm(uint32_t rate_x2, uint32_t* d_words, uin
     return cudaStreamSynchronize(0) == cudaSuccess;
 }
 
-// Template dispatch for decode & prefill across all (CB_ID in 0..2, RATE_X2 in 2..12)
+// Template dispatch for decode & prefill across all (CB_ID in 0..2, RATE_X2 in 2..16)
 template <uint32_t CB_ID, uint32_t R, int B_TOK>
 static void launch_decode_btok_raw(
     cudaStream_t st, const CudaProj& pr,
@@ -545,6 +552,10 @@ static bool dispatch_moe_gu_swiglu_cb_raw(
             case 10: return run(std::integral_constant<uint32_t, 10>{});
             case 11: return run(std::integral_constant<uint32_t, 11>{});
             case 12: return run(std::integral_constant<uint32_t, 12>{});
+            case 13: return run(std::integral_constant<uint32_t, 13>{});
+            case 14: return run(std::integral_constant<uint32_t, 14>{});
+            case 15: return run(std::integral_constant<uint32_t, 15>{});
+            case 16: return run(std::integral_constant<uint32_t, 16>{});
             default: return false;
         }
     }
@@ -698,6 +709,10 @@ static bool dispatch_moe_down_cb_raw(
             case 10: return run(std::integral_constant<uint32_t, 10>{});
             case 11: return run(std::integral_constant<uint32_t, 11>{});
             case 12: return run(std::integral_constant<uint32_t, 12>{});
+            case 13: return run(std::integral_constant<uint32_t, 13>{});
+            case 14: return run(std::integral_constant<uint32_t, 14>{});
+            case 15: return run(std::integral_constant<uint32_t, 15>{});
+            case 16: return run(std::integral_constant<uint32_t, 16>{});
             default: return false;
         }
     }
@@ -812,6 +827,14 @@ static bool dispatch_decode_cb_raw(
             case 10: return launch_decode_raw<CB_ID, 10>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
             case 11: return launch_decode_raw<CB_ID, 11>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
             case 12: return launch_decode_raw<CB_ID, 12>(st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
+            case 13: return launch_decode_raw<CB_ID, 13>(
+                st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
+            case 14: return launch_decode_raw<CB_ID, 14>(
+                st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
+            case 15: return launch_decode_raw<CB_ID, 15>(
+                st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
+            case 16: return launch_decode_raw<CB_ID, 16>(
+                st, pr, d_xrot, d_eids, d_part, d_y, d_lf16, n_groups, b_actual, split_k, write_oob_zero);
             default: return false;
         }
     }
@@ -929,6 +952,22 @@ static bool dispatch_prefill_cb_raw(
             case 10: utq_prefill_i8_tc_kernel<CB_ID, 10><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 11: utq_prefill_i8_tc_kernel<CB_ID, 11><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 12: utq_prefill_i8_tc_kernel<CB_ID, 12><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
+            case 13: utq_prefill_i8_tc_kernel<CB_ID, 13><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
+            case 14: utq_prefill_i8_tc_kernel<CB_ID, 14><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
+            case 15: utq_prefill_i8_tc_kernel<CB_ID, 15><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
+            case 16: utq_prefill_i8_tc_kernel<CB_ID, 16><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_qi8, d_sblk, d_tiles, d_y, d_li8, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
             default: return false;
         }
     }
@@ -1018,6 +1057,22 @@ static bool dispatch_prefill_bf16_cb_raw(
             case 10: utq_prefill_bf16_tc_kernel<CB_ID, 10><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 11: utq_prefill_bf16_tc_kernel<CB_ID, 11><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
             case 12: utq_prefill_bf16_tc_kernel<CB_ID, 12><<<grid, 128, 0, st>>>(pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K), pr.d_e_rate_cb, pr.d_e_word_off); return true;
+            case 13: utq_prefill_bf16_tc_kernel<CB_ID, 13><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
+            case 14: utq_prefill_bf16_tc_kernel<CB_ID, 14><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
+            case 15: utq_prefill_bf16_tc_kernel<CB_ID, 15><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
+            case 16: utq_prefill_bf16_tc_kernel<CB_ID, 16><<<grid, 128, 0, st>>>(
+                pr.d_words, pr.d_srow, d_xrot, d_tiles, d_y, d_lbf16, int(pr.N), int(pr.K),
+                pr.d_e_rate_cb, pr.d_e_word_off);
+                return true;
             default: return false;
         }
     }
@@ -1082,7 +1137,7 @@ static bool dispatch_prefill_bf16(
     return dispatch_prefill_bf16_pair(st, cb, r, pr, d_xrot, d_tiles, n_tiles, d_y, d_lbf16);
 }
 
-// Roofline Dense Dequant-to-BF16 Dispatcher (16 valid utq.v1 (cb, rate) pairs)
+// Roofline Dense Dequant-to-BF16 Dispatcher (24 valid utq.v1 (cb, rate) pairs)
 template <uint32_t CB_ID>
 static bool dispatch_dequant_dense_bf16_cb(
     cudaStream_t st, const CudaProj& pr,
@@ -1108,6 +1163,14 @@ static bool dispatch_dequant_dense_bf16_cb(
             case 10: utq_dequant_dense_bf16_kernel<CB_ID, 10><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
             case 11: utq_dequant_dense_bf16_kernel<CB_ID, 11><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
             case 12: utq_dequant_dense_bf16_kernel<CB_ID, 12><<<grid, 128, 0, st>>>(pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
+            case 13: utq_dequant_dense_bf16_kernel<CB_ID, 13><<<grid, 128, 0, st>>>(
+                pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
+            case 14: utq_dequant_dense_bf16_kernel<CB_ID, 14><<<grid, 128, 0, st>>>(
+                pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
+            case 15: utq_dequant_dense_bf16_kernel<CB_ID, 15><<<grid, 128, 0, st>>>(
+                pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
+            case 16: utq_dequant_dense_bf16_kernel<CB_ID, 16><<<grid, 128, 0, st>>>(
+                pr.d_words, sr_ptr, d_li8, d_w_bf16, rt_start, row_count, pr.K); return true;
             default: return false;
         }
     }
@@ -1149,12 +1212,20 @@ static bool dispatch_dequant_canonical_bf16_cb(
             case 10: utq_dequant_canonical_bf16_kernel<CB_ID, 10><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
             case 11: utq_dequant_canonical_bf16_kernel<CB_ID, 11><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
             case 12: utq_dequant_canonical_bf16_kernel<CB_ID, 12><<<grid_x, 128, 0, st>>>(d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 13: utq_dequant_canonical_bf16_kernel<CB_ID, 13><<<grid_x, 128, 0, st>>>(
+                d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 14: utq_dequant_canonical_bf16_kernel<CB_ID, 14><<<grid_x, 128, 0, st>>>(
+                d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 15: utq_dequant_canonical_bf16_kernel<CB_ID, 15><<<grid_x, 128, 0, st>>>(
+                d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
+            case 16: utq_dequant_canonical_bf16_kernel<CB_ID, 16><<<grid_x, 128, 0, st>>>(
+                d_tw, d_sr, d_su, d_li8, d_out, pad_n, pad_k, orig_n, orig_k); return true;
             default: return false;
         }
     }
 }
 
-// Roofline Dense Dequant-to-FP8-E4M3 Dispatcher (16 valid utq.v1 (cb, rate) pairs)
+// Roofline Dense Dequant-to-FP8-E4M3 Dispatcher (24 valid utq.v1 (cb, rate) pairs)
 template <uint32_t CB_ID>
 static bool dispatch_dequant_dense_e4m3_cb(
     cudaStream_t st, const CudaProj& pr,
@@ -1179,6 +1250,14 @@ static bool dispatch_dequant_dense_e4m3_cb(
             case 10: utq_dequant_dense_e4m3_kernel<CB_ID, 10><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
             case 11: utq_dequant_dense_e4m3_kernel<CB_ID, 11><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
             case 12: utq_dequant_dense_e4m3_kernel<CB_ID, 12><<<grid, 128, 0, st>>>(pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 13: utq_dequant_dense_e4m3_kernel<CB_ID, 13><<<grid, 128, 0, st>>>(
+                pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 14: utq_dequant_dense_e4m3_kernel<CB_ID, 14><<<grid, 128, 0, st>>>(
+                pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 15: utq_dequant_dense_e4m3_kernel<CB_ID, 15><<<grid, 128, 0, st>>>(
+                pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
+            case 16: utq_dequant_dense_e4m3_kernel<CB_ID, 16><<<grid, 128, 0, st>>>(
+                pr.d_words, d_le4m3, d_w_e4m3, rt_start, row_count, pr.K); return true;
             default: return false;
         }
     }
@@ -1267,7 +1346,7 @@ static __global__ void __launch_bounds__(256) utq_scale_dense_fp8_out_kernel(
     }
 }
 
-// Chunked MoE Dequant-to-BF16 Dispatcher (16 valid utq.v1 (cb, rate) pairs, single-launch K>=2 per_expert_bpw)
+// Chunked MoE Dequant-to-BF16 Dispatcher (24 valid utq.v1 (cb, rate) pairs, single-launch K>=2 per_expert_bpw)
 template <uint32_t CB_ID>
 static bool dispatch_dequant_moe_bf16_cb(
     cudaStream_t st, uint32_t rate_x2, const CudaProj& pr,
@@ -1294,6 +1373,14 @@ static bool dispatch_dequant_moe_bf16_cb(
             case 10: utq_dequant_moe_bf16_kernel<CB_ID, 10><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
             case 11: utq_dequant_moe_bf16_kernel<CB_ID, 11><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
             case 12: utq_dequant_moe_bf16_kernel<CB_ID, 12><<<grid, 128, 0, st>>>(pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
+            case 13: utq_dequant_moe_bf16_kernel<CB_ID, 13><<<grid, 128, 0, st>>>(
+                pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
+            case 14: utq_dequant_moe_bf16_kernel<CB_ID, 14><<<grid, 128, 0, st>>>(
+                pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
+            case 15: utq_dequant_moe_bf16_kernel<CB_ID, 15><<<grid, 128, 0, st>>>(
+                pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
+            case 16: utq_dequant_moe_bf16_kernel<CB_ID, 16><<<grid, 128, 0, st>>>(
+                pr.d_words, d_lbf16, d_chunk_eids, d_w_bf16, pr.N, pr.K, erc, ewo); return true;
             default: return false;
         }
     }
@@ -1493,6 +1580,10 @@ static bool dispatch_dense_decode_bf16_cb(
             case 10: return run(std::integral_constant<uint32_t, 10>{});
             case 11: return run(std::integral_constant<uint32_t, 11>{});
             case 12: return run(std::integral_constant<uint32_t, 12>{});
+            case 13: return run(std::integral_constant<uint32_t, 13>{});
+            case 14: return run(std::integral_constant<uint32_t, 14>{});
+            case 15: return run(std::integral_constant<uint32_t, 15>{});
+            case 16: return run(std::integral_constant<uint32_t, 16>{});
             default: return false;
         }
     }
@@ -1562,6 +1653,14 @@ static bool dispatch_embed_lookup_bf16_cb(
             case 10: launch_embed_lookup_bf16_impl<CB_ID, 10>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
             case 11: launch_embed_lookup_bf16_impl<CB_ID, 11>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
             case 12: launch_embed_lookup_bf16_impl<CB_ID, 12>(st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
+            case 13: launch_embed_lookup_bf16_impl<CB_ID, 13>(
+                st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
+            case 14: launch_embed_lookup_bf16_impl<CB_ID, 14>(
+                st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
+            case 15: launch_embed_lookup_bf16_impl<CB_ID, 15>(
+                st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
+            case 16: launch_embed_lookup_bf16_impl<CB_ID, 16>(
+                st, pr, d_ids, id_is_i64, n_tokens, orig_v, orig_k, d_out_bf16, d_li8); return true;
             default: return false;
         }
     }
@@ -1647,6 +1746,7 @@ struct MappedShard {
                 return false;
             }
         }
+        bool declares_high = false, uses_high = false;
         if (const JVal* rf = meta->get("required_features_json")) {
             if (rf->type != JVal::J_STR) {
                 set_err(err_buf, err_cap, "Invalid required_features_json type in utq.v1 shard");
@@ -1664,6 +1764,8 @@ struct MappedShard {
                 }
                 if (item.str == "per_expert_bpw") {
                     has_per_expert_feature = true;
+                } else if (item.str == "rate_high") {
+                    declares_high = true;
                 } else if (item.str != "lsb_ring" &&
                            item.str != "packed_1bit_u32_signs" &&
                            item.str != "embedding" &&
@@ -1736,8 +1838,8 @@ struct MappedShard {
             return false;
         }
         if (const JVal* mr = meta->get("bpw_x2")) {
-            if (!parse_u32_jval(mr, &meta_rate) || meta_rate < 2u || meta_rate > 12u) {
-                set_err(err_buf, err_cap, "Invalid bpw_x2 in shard metadata (expected 2..12)");
+            if (!parse_u32_jval(mr, &meta_rate) || meta_rate < 2u || meta_rate > 16u) {
+                set_err(err_buf, err_cap, "Invalid bpw_x2 in shard metadata (expected 2..16)");
                 return false;
             }
         }
@@ -1776,7 +1878,7 @@ struct MappedShard {
             }
             for (const auto& kv : rate_map.obj) {
                 uint32_t rv = 0u;
-                if (!parse_u32_jval(&kv.second, &rv) || rv < 2u || rv > 12u) {
+                if (!parse_u32_jval(&kv.second, &rv) || rv < 2u || rv > 16u) {
                     set_err(err_buf, err_cap, "Invalid entry in bpw_x2_map_json");
                     return false;
                 }
@@ -1830,6 +1932,25 @@ struct MappedShard {
             static constexpr char kSufTrellis[]     = ".trellis";
             static constexpr char kSufExpertBpw[]   = ".expert_bpw_x2";
             static constexpr char kSufExpertCb[]    = ".expert_codebook_id";
+            if (ends_with(kv.first, kSufTrellis)) {
+                const JVal* shape = kv.second.get("shape");
+                uint32_t nw = 0;
+                if (!shape || shape->type != JVal::J_ARR || shape->arr.empty() ||
+                    !parse_u32_jval(&shape->arr.back(), &nw) || nw < 8u || nw > 64u || nw % 4u) {
+                    set_err(err_buf, err_cap, "Invalid trellis width");
+                    return false;
+                }
+                uses_high |= nw >= 52u;
+            } else if (ends_with(kv.first, kSufExpertBpw)) {
+                const auto* rates = static_cast<const uint8_t*>(map) + data_start;
+                for (int64_t i = of->arr[0].i64; i < of->arr[1].i64; ++i) {
+                    if (rates[i] < 2u || rates[i] > 16u) {
+                        set_err(err_buf, err_cap, "Invalid per-expert precision");
+                        return false;
+                    }
+                    uses_high |= rates[i] >= 13u;
+                }
+            }
             if (ends_with(kv.first, kSufTrellisFlat))
                 flat_pfxs.insert(kv.first.substr(0, kv.first.size() - (sizeof(kSufTrellisFlat) - 1u)));
             else if (ends_with(kv.first, kSufTrellis))
@@ -1838,6 +1959,10 @@ struct MappedShard {
                 rate_pfxs.insert(kv.first.substr(0, kv.first.size() - (sizeof(kSufExpertBpw) - 1u)));
             else if (ends_with(kv.first, kSufExpertCb))
                 cb_pfxs.insert(kv.first.substr(0, kv.first.size() - (sizeof(kSufExpertCb) - 1u)));
+        }
+        if (uses_high != declares_high) {
+            set_err(err_buf, err_cap, "rate_high declaration disagrees with tensor precisions");
+            return false;
         }
         std::sort(spans.begin(), spans.end());
         uint64_t cur_off = 0ull;
@@ -2955,7 +3080,7 @@ static bool upload_ragged_moe_proj_from_shard(
             return false;
         }
         h_rate[e]      = static_cast<uint8_t>(r_e);
-        h_rate_cb[e]   = static_cast<uint8_t>((cb_e << 4) | r_e);
+        h_rate_cb[e]   = static_cast<uint8_t>((cb_e << 5) | r_e);
         h_src_off[e]   = src_sum_words;
         src_sum_words += w_e;
         pair_mask     |= (1u << static_cast<uint32_t>(pb));
@@ -3202,8 +3327,8 @@ static bool upload_proj_from_shard(
     const bool col_sliced = (col_lo != 0u || col_len != K);
 
     const uint32_t inf_rate = nwords / 4u;
-    if (inf_rate < 2u || inf_rate > 12u) {
-        set_err(err_buf, err_cap, "Unsupported rate_x2 (must be 2..12)");
+    if (inf_rate < 2u || inf_rate > 16u) {
+        set_err(err_buf, err_cap, "Unsupported rate_x2 (must be 2..16)");
         return false;
     }
     if (req_rate_x2 != 0u && req_rate_x2 != inf_rate) {
@@ -4120,6 +4245,8 @@ static bool launch_prefill_fp8_one(
     UTQ_FP8_CASE(2, 0); UTQ_FP8_CASE(3, 0); UTQ_FP8_CASE(4, 0); UTQ_FP8_CASE(5, 0); UTQ_FP8_CASE(6, 0); UTQ_FP8_CASE(7, 0);
     UTQ_FP8_CASE(8, 1); UTQ_FP8_CASE(9, 1); UTQ_FP8_CASE(10, 1); UTQ_FP8_CASE(11, 1); UTQ_FP8_CASE(12, 1);
     UTQ_FP8_CASE(8, 2); UTQ_FP8_CASE(9, 2); UTQ_FP8_CASE(10, 2); UTQ_FP8_CASE(11, 2); UTQ_FP8_CASE(12, 2);
+    UTQ_FP8_CASE(13, 1); UTQ_FP8_CASE(14, 1); UTQ_FP8_CASE(15, 1); UTQ_FP8_CASE(16, 1);
+    UTQ_FP8_CASE(13, 2); UTQ_FP8_CASE(14, 2); UTQ_FP8_CASE(15, 2); UTQ_FP8_CASE(16, 2);
 #undef UTQ_FP8_CASE
     return false;
 }
@@ -5033,7 +5160,7 @@ extern "C" int utq_cuda_dequant_trellis_to_bf16(
     if (pad_n < 32u || (pad_n & 31u) != 0u || pad_k < 128u || (pad_k & 127u) != 0u) return -1;
     if (orig_n == 0u || orig_n > pad_n || orig_k == 0u || orig_k > pad_k) return -1;
     const bool valid_pair = (cb_id == 0u && rate_x2 >= 2u && rate_x2 <= 7u) ||
-                            ((cb_id == 1u || cb_id == 2u) && rate_x2 >= 8u && rate_x2 <= 12u);
+                            ((cb_id == 1u || cb_id == 2u) && rate_x2 >= 8u && rate_x2 <= 16u);
     if (!valid_pair) return -1;
     const uint64_t grid_x64 = (uint64_t(orig_n) * uint64_t(pad_k >> 7) + 3ull) >> 2;
     if (grid_x64 == 0ull || grid_x64 > 0x7FFFFFFFull) return -1;

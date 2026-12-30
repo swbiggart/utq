@@ -10,9 +10,7 @@ from typing import Any
 
 from .types import ProjectionSpec, bpw_to_bpw_x2
 
-# Measured UTQ relative KL distortion curve indexed by bpw_x2 (2..12 = 1.0..6.0 bpw), normalized to 1.0 at 2.5 bpw.
-# Matches the empirically measured ~2.88 dB / +0.5 bpw slope (gamma ~= 0.515) at >= 2.5 bpw and steeper sub-2.5 bpw
-# feedback curvature while remaining strictly convex (strictly decreasing marginal step gains) for exact greedy solving.
+# Relative distortion by bpw_x2, normalized to 1.0 at 2.5 bpw. Marginal gains strictly decrease.
 EMPIRICAL_DISTORTION_CURVE: dict[int, float] = {
     2: 10.5000,
     3: 4.6000,
@@ -25,6 +23,11 @@ EMPIRICAL_DISTORTION_CURVE: dict[int, float] = {
     10: 0.0362,
     11: 0.0186,
     12: 0.0096,
+    # Measured gauss1024_i8 SNR approaches the signed int8 grid floor above 7 bpw.
+    13: 0.0052,
+    14: 0.0035,
+    15: 0.00335,
+    16: 0.00334,
 }
 
 
@@ -53,7 +56,7 @@ def resolve_distortion_curve(
         for a, b in zip(ks, ks[1:]):
             if out[b] >= out[a]:
                 raise ValueError(f"distortion_curve must be strictly decreasing with bpw (got {a}:{out[a]} -> {b}:{out[b]})")
-        for r in range(req_lo, 11):
+        for r in range(req_lo, 15):
             if r not in out or (r + 1) not in out or (r + 2) not in out:
                 continue
             d0 = out[r] - out[r + 1]
@@ -65,7 +68,7 @@ def resolve_distortion_curve(
                 )
         return out
     if distortion_curve == "power":
-        return {r: float(gamma) ** (r - ref_rx2) for r in range(2, 13)}
+        return {r: float(gamma) ** (r - ref_rx2) for r in range(2, 17)}
     if distortion_curve == "empirical":
         return dict(EMPIRICAL_DISTORTION_CURVE)
     raise ValueError(f"Unsupported distortion_curve={distortion_curve!r} (expected 'power' or 'empirical')")

@@ -137,7 +137,7 @@ def _validate_source_plan_args(
         or any(
             getattr(args, a, None) is not None
             for a in ("target_bytes", "fixed_non_routed_bytes", "tie_mode", "max_k", "rare_prior",
-                      "role_weights", "protect_early_layers", "traffic_power")
+                      "role_weights", "protect_early_layers", "traffic_power", "sensitivity_file", "sensitivity_blend")
         )
     )
     n_budgets = sum(x is not None for x in (target_bytes, target_gib_raw, dev_mem_gib))
@@ -437,6 +437,7 @@ def _cmd_mix(args: argparse.Namespace) -> int:
                 ("--role-weights", "role_weights"), ("--protect-early-layers", "protect_early_layers"),
                 ("--traffic-power", "traffic_power"), ("--max-k", "max_k"), ("--rare-prior", "rare_prior"), ("--kv-gib", "kv_gib"),
                 ("--fixed-overhead-gib", "fixed_overhead_gib"), ("--granularity", "granularity"),
+                ("--sensitivity-file", "sensitivity_file"), ("--sensitivity-blend", "sensitivity_blend"),
                 ("--domain", "domain"), ("--router-profile", "router_profile"),
                 ("--min-bpw", "min_bpw"), ("--max-bpw", "max_bpw"), ("--max-rates", "max_rates"),
             ) if getattr(args, a, None) is not None
@@ -493,6 +494,8 @@ def _cmd_mix(args: argparse.Namespace) -> int:
     is_dry = bool(getattr(args, "dry_run", False))
     no_tui = bool(getattr(args, "no_tui", False)) or is_json
 
+    allow_cross_h = bool(getattr(args, "allow_cross_hessian", False))
+
     def _run_local_mix(rec_or_path: Any, *, allow_local: bool = True, tui: MixHorizonTUI | None = None) -> dict[str, Any]:
         assert out_dir is not None
         return mix_from_recipe(
@@ -500,16 +503,15 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             dry_run=is_dry, finalize=not bool(getattr(args, "no_finalize", False)), allow_local=allow_local,
             base_dir=getattr(args, "base_dir", None), dense_carrier_dir=getattr(args, "dense_carrier", None),
             local_checkpoint_dir=local_ckpt, expert_hashes_path=exp_hashes_arg, no_tui=no_tui, quiet=is_json, tui=tui,
-            progress_jsonl=progress_jsonl,
+            progress_jsonl=progress_jsonl, allow_cross_hessian=allow_cross_h,
         )
 
     def _run_hf_pub(rec_or_path: Any, *, allow_local: bool = True) -> dict[str, Any]:
         assert to_hf is not None
+        kw = dict(private=not bool(getattr(args, "public", False)), hf_token=tok, dry_run=is_dry,
+                  allow_local=allow_local, base_dir=getattr(args, "base_dir", None), allow_cross_hessian=allow_cross_h)
         if progress_jsonl is None:
-            return publish_recipe_to_hf(
-                rec_or_path, to_hf, private=not bool(getattr(args, "public", False)), hf_token=tok,
-                dry_run=is_dry, allow_local=allow_local, base_dir=getattr(args, "base_dir", None),
-            )
+            return publish_recipe_to_hf(rec_or_path, to_hf, **kw)
         from .._core.encode_tui import EncodeProgressTUI, StageSpec
 
         with EncodeProgressTUI(
@@ -518,10 +520,7 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             no_tui=True, quiet=True, progress_jsonl=progress_jsonl,
         ) as pub_tui:
             pub_tui.start_stage("publish", total=1, detail="dry-run" if is_dry else "uploading")
-            res = publish_recipe_to_hf(
-                rec_or_path, to_hf, private=not bool(getattr(args, "public", False)), hf_token=tok,
-                dry_run=is_dry, allow_local=allow_local, base_dir=getattr(args, "base_dir", None),
-            )
+            res = publish_recipe_to_hf(rec_or_path, to_hf, **kw)
             pub_tui.finish_stage("publish", ok=True, done=1, detail=str(res.get("repo_id") or to_hf))
             return res
 

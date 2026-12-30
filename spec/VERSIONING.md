@@ -20,7 +20,8 @@ Readers **MUST** enforce two fail-closed checks before executing weights:
    - Optional `format_version` (equal to `1` in `utq.v1`) is retained as informational metadata, while `min_reader_version` is the sole normative gate.
 2. **`required_features` (list of strings):**
    - Lists mandatory semantic features needed to interpret the checkpoint.
-   - Known `utq.v1` features: `"lsb_ring"`, `"packed_1bit_u32_signs"`, `"embedding"`, `"tied_weights"`, plus the additive extensions `"per_expert_bpw"` and `"rate_1p0"` (see [`extensions.md`](extensions.md)).
+   - Known `utq.v1` features: `"lsb_ring"`, `"packed_1bit_u32_signs"`, `"embedding"`, `"tied_weights"`, plus the
+     additive extensions `"per_expert_bpw"`, `"rate_1p0"` and `"rate_high"` (see [`extensions.md`](extensions.md)).
    - Older `utq 0.1.x` readers fail closed on `bpw_x2 = 2` checkpoints both via unrecognized `"rate_1p0"` (when emitted) and via core `bpw_x2 < 3` validation.
    - Any unrecognized string in `required_features` **MUST** cause the reader to fail closed.
 

@@ -21,7 +21,7 @@ from .runner import prune_stale_vision_shard, quantize_vision_tower, verify_visi
 
 def add_vision_option(parser):
     parser.add_argument("--vision-bpw", metavar="BPW",
-                        help="Quantize 2D visual linear weights at 1.0-6.0 bpw in half-bit steps (identity Hessian)")
+                        help="Quantize 2D visual linear weights at 1.0-8.0 bpw in half-bit steps (identity Hessian)")
 
 
 def preflight_vision(args, model_dir, *, omit_passthrough=False):

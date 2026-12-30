@@ -225,7 +225,7 @@ class TestHeadEmbedParsingAndDiscovery(unittest.TestCase):
         self.assertEqual(head_embed.resolve_embed_head_codebook(8, 1), 1)
         self.assertEqual(head_embed.resolve_embed_head_codebook(10, 2), 2)
 
-        for bad in ("", "  ", "0.5", "2.25", "6.5", "nan", "inf", "-inf", "abc", True, False):
+        for bad in ("", "  ", "0.5", "2.25", "8.5", "nan", "inf", "-inf", "abc", True, False):
             with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
                 head_embed.parse_embed_head_bpw(bad, "--embed-bpw")
 
@@ -749,7 +749,7 @@ class TestHeadEmbedCliAndDocsSync(unittest.TestCase):
 
         for bad_argv in (
             ["quantize", "./m", "-o", "./out", "-b", "3.5", "--embed-bpw", "2.25"],
-            ["quantize", "./m", "-o", "./out", "-b", "3.5", "--embed-bpw", "6.5"],
+            ["quantize", "./m", "-o", "./out", "-b", "3.5", "--embed-bpw", "8.5"],
             ["quantize", "./m", "-o", "./out", "-b", "3.5", "--lm-head-bpw", "nan"],
             ["quantize", "./m", "-o", "./out", "-b", "3.5", "--lm-head-hessian", "h.pt"],
             ["quantize", "./m", "-o", "./out", "-b", "3.5", "--lm-head-bpw", "5.0", "--lm-head-hessian", "  "],
