@@ -206,8 +206,11 @@ class _StrictMockApi:
                 if self._nf_status is not None:
                     exc.response = SimpleNamespace(status_code=self._nf_status)  # type: ignore[attr-defined]
                 raise exc
-            return SimpleNamespace(private=True)
+            return SimpleNamespace(private=True, sha="1" * 40)
         return SimpleNamespace(private=True, siblings=None)
+
+    def list_repo_files(self, **_kw: Any) -> list[str]:
+        return []
 
     def create_repo(self, **_kw: Any) -> None:
         self.created = True

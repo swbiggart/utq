@@ -7,16 +7,19 @@ import importlib.util
 import json
 import math
 import pathlib
+from contextlib import ExitStack
 
 from .._cli_util import (
-    CliUsageError,
-    fmt_size,
+    CliUsageError, check_discovery_approval, fmt_size, json_progress,
     parse_calibrate_device,
     parse_layer_spec,
     parse_quantize_device,
     resolve_progress_jsonl,
     resolve_single_value,
 )
+from .._core.paths import is_regular_file_or_symlink
+from ..vision.cli_hooks import preflight_vision, quantize_with_vision
+from ..vision.plan import VISION_SHARD_NAME
 from .cmd_tune import (
     _maybe_run_post_quant_pv_tune,
     _resolve_pv_device,
@@ -29,6 +32,12 @@ from .common import (
     _strip_target_rate_modifiers,
     _validate_rate_spec_syntax,
 )
+from .toml_config import (
+    load_plan_file,
+    materialize_json_plan_path,
+    restore_calibrate_plan_dirs,
+    restore_calibrate_plan_names,
+)
 
 
 _PLAIN_JSONL_KEYS = ("text", "prompt", "content")
@@ -40,7 +49,8 @@ def _resolve_cli_mode(raw_mode: str | None, preset: str | None) -> str:
         if cleaned not in ("standard", "sequential"):
             raise CliUsageError(f"invalid --mode {raw_mode!r}: expected 'standard' or 'sequential'")
         return cleaned
-    return "sequential" if str(preset or "balanced").strip().lower() == "quality" else "standard"
+    _ = preset
+    return "standard"
 
 
 def _validate_opt_rate(raw: str | None, flag: str, cb_id: int | None) -> None:
@@ -89,6 +99,12 @@ def _check_messages_only_jsonl(cal_path: pathlib.Path) -> None:
 
 
 def _cmd_quantize(args: argparse.Namespace) -> int:
+    plan = pathlib.Path(args.plan) if args.plan else None
+    with json_progress(args), materialize_json_plan_path(plan) as plan_path:
+        return _quantize(args, plan_path)
+
+
+def _quantize(args: argparse.Namespace, plan_path: pathlib.Path | None) -> int:
     model_dir = resolve_single_value(
         ("MODEL", getattr(args, "model_pos", None)),
         ("--model-dir", getattr(args, "model_dir", None)),
@@ -101,6 +117,13 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         missing_message="-o/--output is required",
     )
     cb_id = getattr(args, "codebook_id", None)
+    if plan_path is not None and plan_path.is_file() and getattr(args, "vision_bpw", None) is None:
+        plan = load_plan_file(plan_path)
+        params = plan.get("convert_params") or {}
+        if not isinstance(params, dict):
+            raise CliUsageError("Expected a convert_params object in --plan")
+        args.vision_bpw = params.get("vision_bpw", plan.get("vision_bpw"))
+    preflight_vision(args, model_dir)
     gpus = _parse_gpus_arg(args.gpus)
     device_raw = getattr(args, "device", None)
     parse_quantize_device(device_raw, gpus, flag="--device")
@@ -188,7 +211,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         out_dir=pathlib.Path(out_dir),
         bpw_spec=bpw_spec or "2.5",
         codebook_id=cb_id,
-        plan_path=pathlib.Path(args.plan) if args.plan else None,
+        plan_path=plan_path,
         shard_pool_dir=pathlib.Path(args.shard_pool) if args.shard_pool else None,
         adapter=args.adapter,
         scope=args.scope,
@@ -222,7 +245,15 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         mode=mode,
         deterministic=deterministic,
     )
-    summary = quantize_model(cfg, resolved_plugin=resolved_plugin) if resolved_plugin is not None else quantize_model(cfg)
+    if getattr(args, "pv_tune", False):
+        from ..pipeline.config import _prepare_plan_and_scope
+        _prepare_plan_and_scope(cfg, pv=True)
+    vision_path = pathlib.Path(out_dir) / VISION_SHARD_NAME
+    if getattr(args, "vision_bpw", None) is not None or is_regular_file_or_symlink(vision_path):
+        summary = quantize_with_vision(args, cfg, quantize_model, resolved_plugin)
+    else:
+        kwargs = {"resolved_plugin": resolved_plugin} if resolved_plugin is not None else {}
+        summary = quantize_model(cfg, **kwargs)
     pv_res = _maybe_run_post_quant_pv_tune(
         args, model_dir=str(model_dir), ckpt_dir=pathlib.Path(out_dir),
         device=device_raw, gpus=gpus, deterministic=deterministic, progress_jsonl=progress_jsonl,
@@ -244,6 +275,11 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
+    with json_progress(args), ExitStack() as plans:
+        return _calibrate(args, plans)
+
+
+def _calibrate(args: argparse.Namespace, plans: ExitStack) -> int:
     model_dir = resolve_single_value(
         ("MODEL", getattr(args, "model_pos", None)),
         ("--model-dir", getattr(args, "model_dir", None)),
@@ -254,6 +290,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     hessians_only = bool(getattr(args, "hessians_only", False))
     stream_layers = bool(getattr(args, "stream_layers", False))
     trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+    check_discovery_approval(args, model_dir)
     save_h_raw = getattr(args, "save_hessians_dir", None)
     if save_h_raw is not None and not str(save_h_raw).strip():
         raise CliUsageError("--save-hessians-dir must not be empty")
@@ -290,7 +327,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
 
     layers = parse_layer_spec(args.layers, "--layers")
     scope = str(getattr(args, "scope", "auto"))
-    shrink_alpha = float(getattr(args, "expert_shrinkage", 200.0))
+    shrink_alpha = float(getattr(args, "expert_shrinkage", 50.0))
     chunk_experts = int(getattr(args, "chunk_experts", 32))
 
     if scope not in ("auto", "dense", "experts", "all"):
@@ -335,6 +372,13 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         raise CliUsageError("cannot combine --lm-head-fisher and --no-lm-head-fisher")
     if args.layers_per_batch <= 0:
         raise CliUsageError(f"--layers-per-batch must be > 0, got {args.layers_per_batch}")
+    from ..calibrate.presets import calibration_limits
+
+    dataset = getattr(args, "dataset", None)
+    try:
+        args.max_docs, args.tokens_per_doc = calibration_limits(dataset, args.max_docs, args.tokens_per_doc)
+    except ValueError as exc:
+        raise CliUsageError(str(exc)) from exc
     if args.max_docs <= 0:
         raise CliUsageError(f"--max-docs must be > 0, got {args.max_docs}")
     if args.tokens_per_doc <= 0:
@@ -348,16 +392,23 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     if args.viterbi_warmup_steps is not None and args.viterbi_warmup_steps <= 0:
         raise CliUsageError(f"--viterbi-warmup-steps must be > 0, got {args.viterbi_warmup_steps}")
 
-    for key in out_dirs:
+    target_names = {}
+    backend_dirs = {}
+    for key, directory in out_dirs.items():
         base_k, _ = _strip_target_rate_modifiers(key)
         if not base_k.startswith("plan:"):
+            backend_dirs[key] = directory
             continue
         plan_path = pathlib.Path(base_k[5:].strip())
-        if plan_path.is_file():
-            from ..allocate import load_utq_plan
-
+        mirror = plans.enter_context(materialize_json_plan_path(plan_path))
+        assert mirror is not None
+        backend_key = key if mirror == plan_path else f"plan:{mirror}{key[len(base_k):]}"
+        backend_dirs[backend_key] = directory
+        if backend_key != key:
+            target_names[backend_key] = key
+        if mirror.is_file():
             try:
-                plan_obj = load_utq_plan(plan_path)
+                plan_obj = load_plan_file(mirror)
             except Exception as exc:
                 raise CliUsageError(f"invalid plan file {plan_path}: {exc}") from exc
             aux_adj = plan_obj.get("aux_quant_adjustments")
@@ -372,7 +423,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
                     f"  2. utq quantize {model_dir} -o <OUT> --plan {plan_path} --hessian-dir ./hessians"
                 )
 
-    dataset = getattr(args, "dataset", None)
+    if dataset == "diverse" and getattr(args, "mix_weights", None) is not None:
+        raise CliUsageError("--dataset diverse has fixed quotas and cannot be combined with --mix-weights")
     cal_path_raw = getattr(args, "corpus", None)
     mix_cal_raw = list(getattr(args, "mix_corpus", None) or [])
     if any(not str(p).strip() for p in mix_cal_raw):
@@ -394,12 +446,12 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
             raise CliUsageError(str(exc)) from exc
 
     chat_template_raw = getattr(args, "chat_template", None)
-    chat_template = ("auto" if dataset == "mix" else "off") if chat_template_raw is None else str(chat_template_raw)
-    if chat_template not in ("off", "auto"):
-        raise CliUsageError(f"invalid --chat-template {chat_template!r}: expected 'off' or 'auto'")
-    if dataset == "mix" and chat_template == "off":
+    chat_template = ("auto" if dataset else "off") if chat_template_raw is None else str(chat_template_raw)
+    if chat_template not in ("off", "auto", "on"):
+        raise CliUsageError(f"invalid --chat-template {chat_template!r}: expected 'off', 'auto' or 'on'")
+    if dataset and chat_template == "off":
         raise CliUsageError(
-            "--dataset mix includes chat 'messages' rows (OASST1) and cannot be combined with --chat-template off"
+            f"--dataset {dataset} includes chat 'messages' rows and cannot be combined with --chat-template off"
         )
     if chat_template == "off" and cal_path_raw is not None:
         _check_messages_only_jsonl(pathlib.Path(cal_path_raw))
@@ -438,7 +490,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     cfg = CalibrationConfig(
         model_dir=pathlib.Path(model_dir),
         cal_path=pathlib.Path(cal_path_raw) if cal_path_raw else None,
-        out_dirs=out_dirs,
+        out_dirs=backend_dirs,
         cb_id=cb_id,
         shard_pool_dir=pathlib.Path(args.shard_pool) if args.shard_pool else None,
         device_id=device_id,
@@ -459,7 +511,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         scope=scope,
         shrink_alpha=shrink_alpha,
         chunk_experts=chunk_experts,
-        hessians_only=hessians_only,
+        hessians_only=hessians_only, deterministic=deterministic,
         stream_layers=stream_layers,
         gpus=gpus,
         trust_remote_code=trust_remote_code,
@@ -480,19 +532,28 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         no_tui=bool(getattr(args, "no_tui", False)) or bool(getattr(args, "json", False)),
         progress_jsonl=progress_jsonl,
     )
-    if cal_mode == "sequential":
-        from ..pipeline.sequential_runner import run_sequential_calibration
+    if cal_mode == "sequential" or getattr(args, "pv_tune", False):
+        from ..calibrate.coverage import calibration_targets
+        calibration_targets(cfg, mode=cal_mode, pv=getattr(args, "pv_tune", False))
+    try:
+        if cal_mode == "sequential":
+            from ..pipeline.sequential_runner import run_sequential_calibration
 
-        summaries = run_sequential_calibration(
-            cfg, deterministic=deterministic, seed=args.seed, json_mode=bool(getattr(args, "json", False))
-        )
-    else:
-        with deterministic_execution(deterministic, seed=args.seed):
-            summaries = run_calibration(cfg)
+            summaries = run_sequential_calibration(
+                cfg, deterministic=deterministic, seed=args.seed, json_mode=bool(getattr(args, "json", False))
+            )
+        else:
+            with deterministic_execution(deterministic, seed=args.seed):
+                summaries = run_calibration(cfg)
+    finally:
+        if target_names:
+            restore_calibrate_plan_dirs(target_names, out_dirs, best_effort=True)
+    if target_names:
+        summaries = restore_calibrate_plan_names(summaries, target_names, out_dirs)
     if not hessians_only and bool(getattr(args, "pv_tune", False)):
         for rspec, s in list(summaries.items()):
             pv_res = _maybe_run_post_quant_pv_tune(
-                args, model_dir=str(model_dir), ckpt_dir=cfg.out_dirs[rspec],
+                args, model_dir=str(model_dir), ckpt_dir=out_dirs[rspec],
                 device=device_spec, gpus=gpus, deterministic=deterministic, progress_jsonl=progress_jsonl,
             )
             if pv_res is not None:
@@ -523,7 +584,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
                 f"(encoded={enc_n} resumed={res_n} pool_hit={pool_n}) -> {s['out_dir']}"
             )
             if isinstance(s.get("pv_tune"), dict):
-                pv_out = s["pv_tune"].get("out_dir") or cfg.out_dirs[rspec].with_name(f"{cfg.out_dirs[rspec].name}-pv")
+                pv_out = s["pv_tune"].get("out_dir") or out_dirs[rspec].with_name(f"{out_dirs[rspec].name}-pv")
                 print(f"PV-Tuned {rspec} -> {pv_out}")
     return 0
 

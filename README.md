@@ -1,37 +1,69 @@
 # utq
 
+Unified Trellis Quantization stores dense and MoE weights in `utq.v1` safetensors at 1.0–6.0 bits per weight (bpw).
+
+## Run
+
+With a [Qwen4-compatible runtime](#run-a-utq-checkpoint), check the fit and start a local server.
+
+```bash
+pip install "utq[hub]"
+utq doctor swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G
+utq serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G
+```
+
+## Qwen4-35B-A3B tiers
+
+| Tier | Non-PLE weights | Disk | Hardware | KV capacity |
+|---|---:|---:|---|---:|
+| [`2.0bpw-12G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-2.0bpw-12G) | 11.40 GiB | 21.54 GiB | NVIDIA GeForce RTX 5080 (text only) | 48.4K |
+| [`3.0bpw-16G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.0bpw-16G) | 15.29 GiB | 25.42 GiB | NVIDIA GeForce RTX 3090 | 129.5K |
+| [`3.6bpw-18G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-3.6bpw-18G) | 17.48 GiB | 27.62 GiB | NVIDIA GeForce RTX 4090 / NVIDIA GeForce RTX 3090 | 38.2K–44.5K |
+| [`4.0bpw-19G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G) | 19.04 GiB | 29.17 GiB | NVIDIA GeForce RTX 5090 | 260K |
+| [`4.7bpw-22G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-4.7bpw-22G) | 21.88 GiB | 32.02 GiB | NVIDIA GeForce RTX 5090 | 158K |
+| [`5.0bpw-23G`](https://huggingface.co/swbiggart/Qwen4-35B-A3B-UTQ-5.0bpw-23G) | 22.92 GiB | 33.05 GiB | — | — |
+
+Disk includes the offloaded PLE table. [KV capacity](docs/hardware-guide.md) counts tokens in the tested configuration.
+
+## Encode
+
+```bash
+pip install "utq[hf]"
+utq convert ./model-bf16 -o ./model-utq -b 4
+```
+
+[Qwen4 measurements including NVFP4 and TFQ](docs/benchmarks/qwen4-35b-a3b.md) ·
+[Conversion options](#encode-a-model) · [Runtime matrix](docs/runtime-matrix.md) ·
+[vLLM container](docker/README.md) · [CLI](docs/cli.md) · [Format](#how-utqv1-works) · [FAQ](docs/faq.md)
+
 [![PyPI](https://img.shields.io/pypi/v/utq.svg)](https://pypi.org/project/utq/)
 [![Conformance](https://img.shields.io/badge/conformance-39%2F39%20vectors-0f766e.svg)](conformance/run.py)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-475569.svg)](LICENSE)
 [![Follow @woolsey on X](https://img.shields.io/badge/Follow-%40woolsey-111827?logo=x&logoColor=white)](https://x.com/woolsey)
 
-**Encode a model once. Run the same files on NVIDIA and Apple Silicon.**
-
-Unified Trellis Quantization (`utq.v1`) is an open Apache-2.0 trellis quantizer and cross-platform runtime.
-It encodes dense and MoE Hugging Face checkpoints at 1.0–6.0 bpw in half-bit steps (with 1.0 bpw using the
-additive `rate_1p0` feature flag on codebook 0) and stores the result in standard `.safetensors` files that
-run unmodified on NVIDIA CUDA (vLLM, Transformers, C ABI) and Apple Silicon (oMLX, MLX, Metal C ABI).
-The core CLI and verifier have zero required dependencies on Python 3.9+.
-
-[Encode a model](#encode-a-model) · [Custom mixes](#mix-budgets-and-domains-on-cpu) ·
-[Run a checkpoint](#run-a-utq-checkpoint) · [Format](#how-utqv1-works) ·
-[Reference results](#reference-results) · [Commands](#cli-commands) · [CLI](docs/cli.md) · [FAQ](docs/faq.md)
-
 ## Install
 
 ```bash
-pip install "utq[hf]==0.2.0"         # default: utq convert, calibrate, quantize, eval, Transformers loader
-pip install utq==0.2.0               # core CLI only: plan, doctor, serve, bench, verify (stdlib only)
-pip install "utq[quant]==0.2.0"      # quantize with pre-captured Hessians or build-encoder
-pip install "utq[hf]==0.2.0" datasets  # adds built-in PV-Tuning corpus generation (pv-mix)
-pip install "utq[hub]==0.2.0"        # Hugging Face Hub repo IDs in mix, index, and search
-pip install "utq[mlx,vlm]==0.2.0"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
+pip install "utq[hf]==0.3.0"         # default: utq convert, calibrate, quantize, eval, Transformers loader
+pip install utq==0.3.0               # core CLI only: plan, doctor, serve, bench, verify (stdlib only)
+pip install "utq[quant]==0.3.0"      # quantize with pre-captured Hessians or build-encoder
+pip install "utq[hf]==0.3.0" datasets  # adds built-in PV-Tuning corpus generation (pv-mix)
+pip install "utq[hf,gdn]==0.3.0"     # Linux CUDA (Py 3.10+): adds fast Triton FLA kernels for GDN models (e.g. Qwen4)
+pip install "utq[hub]==0.3.0"        # Hub access for publish, reproduce, mix, index, search and source IDs
+pip install "utq[mlx,vlm]==0.3.0"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
 ```
 
-Wheels cover Linux and WSL2 x86_64 (CUDA sm_80–sm_120) and macOS 15+ arm64; other platforms build from sdist.
-Encoding on NVIDIA needs the full CUDA Toolkit (`nvcc` and `cuda_runtime.h`). Shell completions are generated
-by `utq completion bash`, `utq completion zsh`, or `utq completion fish`. Coding agents: run
-`utq --agent-guide` for the operator guide and approval rules.
+Some model tokenizers also need optional packages such as `tiktoken`, `sentencepiece`, `protobuf`, or `blobfile` installed separately.
+
+Linux wheels bundle the CUDA runtime, selector and encoder. Install a compatible NVIDIA driver.
+Only CUDA source builds need the full CUDA Toolkit (`nvcc` and `cuda_runtime.h`).
+
+- Linux and WSL2 x86_64 support SM 80, 86, 89, 90, 100, 120 and 121.
+- Linux aarch64 includes native code for GH200 (SM 90) and GB10 (SM 121).
+- macOS 15 or later on Apple Silicon includes the Metal runtime and encoder.
+
+Run `utq completion bash`, `utq completion zsh` or `utq completion fish` for shell completions.
+Run `utq --agent-guide` for the operator guide and approval rules.
 
 ## Encode a model
 
@@ -49,12 +81,25 @@ utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16 --max-model-len 1
 # Uniform 4.0 bpw checkpoint from BF16 source using the built-in mix preset
 utq convert ./model-bf16 -o ./model-utq -b 4.0
 
-# Quality preset (sequential mode) with additive auxiliary quantization
-utq convert ./model-bf16 -o ./model-utq-16g --device-memory-gib 16 --preset quality \
+# Encode, verify, and score against the BF16 source
+utq convert ./model-bf16 -o ./model-utq -b 4.0 --eval \
+  --eval-wikitext ./wikitext2_test_raw.txt --eval-output-json ./utq_eval.json
+
+# Max preset with additive auxiliary quantization
+utq convert ./model-bf16 -o ./model-utq-16g --device-memory-gib 16 --preset max \
   --ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64
+
+# Swap PLE precision (BF16 <-> FP8 <-> NF4) via hardlinks without re-encoding decoder weights
+utq finalize ./model-utq-16g --repackage-ple --ple-quant nf4_gs64 -o ./model-utq-16g-nf4
 ```
 
-### Advanced: step-by-step commands
+### Encode several budgets
+
+`utq convert ./model-bf16 -o ./tiers --tiers 12,16,24 --dry-run` estimates GPU-hours, time, RAM and disk.
+Omit `--dry-run` to share one Hessian pass and a shard pool. Each output includes a conversion recipe.
+Use `utq reproduce ./tiers/16G` to check its hashes. [Publishing](docs/cli.md#utq-publish) starts with a local preview.
+
+### Step-by-step commands
 
 Use the individual stage commands only when reusing one Hessian pack across multiple budgets, sharing a
 `--shard-pool`, running distributed layer shards, or inserting standalone PV-Tuning and gated promotion
@@ -119,7 +164,7 @@ utq quantize ./model-bf16 --hessian-dir ./hessians --scope all -b 4.0 --dense-bp
 ```
 
 - Presets select `fast` (LDLQ block 1, 32 warmup steps, standard mode), `balanced` (block 8, 64 steps,
-  standard mode), or `quality` (block 8, 128 steps, defaults to `--mode sequential` unless overridden).
+  standard mode), or `quality` (block 8, 128 steps); all presets default to `--mode standard` (`utq convert` also adds `max` with `--max-docs 1568` and `--pv-preset thorough`).
 - 1.0 bpw (`bpw_x2=2`, feature `rate_1p0`) is supported only with codebook 0 (`gauss128_i8`); codebooks 1
   and 2 fail closed.
 - `--shard-pool` hardlinks identical encoded layers across multiple budgets on the same filesystem mount when
@@ -155,7 +200,7 @@ utq card ./model-utq-16g --repo-id org/Model-UTQ --collection-url https://huggin
 
 `--base-dir` copies config, tokenizer, and license files and streams unquantized tensors into a self-contained
 checkpoint. You can also append `--pv-tune --pv-corpus FILE` directly to `utq quantize`, `utq calibrate`, or
-`utq convert`, writing the tuned checkpoint to the sibling `<output>-pv` directory. Optional auxiliary formats
+`utq convert`, promoting the verified tuned checkpoint atomically in place into `-o` while retaining the pre-PV checkpoint in `<output>.pre-pv`. Optional auxiliary formats
 declare `required_features`, so readers without support fail closed:
 
 | Flag | Feature | Applies to |
@@ -189,7 +234,7 @@ The published example below uses
 checkpoints from 2.0 to 5.0 bpw, 12 domain router profiles, and 3 published recipes):
 
 ```bash
-# Requires: pip install "utq[hub]==0.2.0" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.3.0" "numpy>=1.24"
 # Preview a 19 GiB code/tools plan on CPU
 utq mix --index swbiggart/Qwen4-35B-A3B-UTQ-Sources --granularity expert \
   --tie-mode gud --max-k 2 --rare-prior 0.50 --target-gib 19 \
@@ -206,15 +251,16 @@ utq mix --local-checkpoint ./Qwen4-35B-A3B-UTQ-4.0bpw-19G --index swbiggart/Qwen
 ```
 
 To mix your own model, encode two or more uniform rates plus a higher-precision reference tier with a shared
-`--shard-pool`, compute per-expert stats sidecars (`utq index stats` defaults to CPU; pass `--device` to
-accelerate), index them, and plan a mix:
+`--shard-pool`, index them, and plan a mix. Calibrated `utq quantize` runs write `utq_stats.json` inline; run
+`utq index stats` (CPU by default; pass `--device` to accelerate) only for checkpoints lacking inline stats or to
+recompute every tier under one offline metric source:
 
 ```bash
 utq index stats ./model-utq-3.5bpw --ref-dir ./model-utq-5.0bpw --hessian-dir ./hessians \
   -o ./model-utq-3.5bpw/utq_stats.json
 utq index build --source ./model-utq-3.5bpw --source ./model-utq-4.5bpw \
   --base-model org/Model-BF16 -o ./utq_index.json
-utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --max-k 2 -o ./recipe.json
+utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --max-k 3 -o ./recipe.json
 utq mix --recipe ./recipe.json --no-finalize -o ./model-utq-mixed --dry-run
 ```
 
@@ -226,12 +272,14 @@ Run `utq doctor` for a zero-download hardware check and exact serve command, `ut
 inspect launch flags, and `utq bench --url http://127.0.0.1:8000` to measure streaming TTFT and tok/s.
 Review model code before passing `--trust-remote-code`.
 
+Full two-matrix NemoChonk checkpoints require TensorFold; see the [hardware guide](docs/hardware-guide.md).
+
 **NVIDIA CUDA (vLLM).** Accepts a local directory or Hugging Face repo ID. Install vLLM separately
 (vLLM >= 0.8.0 for plugin auto-detection; Qwen4 runs in `vllm/vllm-openai:nightly-x86_64` or
 `vllm/vllm-openai:qwen4` with NVIDIA Container Toolkit).
 
 ```bash
-pip install utq==0.2.0
+pip install utq==0.3.0
 vllm serve ./model-utq-16g --trust-remote-code --max-model-len 16384
 ```
 
@@ -241,10 +289,10 @@ wraps oMLX 0.8.7 or 0.8.8 and takes a local parent directory via `--model-dir` (
 requiring custom model code.
 
 ```bash
-python -m pip install --no-deps utq==0.2.0
+python -m pip install --no-deps utq==0.3.0
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
-pip install "utq[mlx,vlm]==0.2.0" tiktoken xgrammar
+pip install "utq[mlx,vlm]==0.3.0" tiktoken xgrammar
 utq mlx generate ./model-utq-16g --trust-remote-code -p "Write a Python LRU cache." -n 128
 utq mlx serve ./model-utq-16g --trust-remote-code --host 127.0.0.1 --port 8080
 ```
@@ -292,17 +340,10 @@ excludes the vision tower (0.83 GiB), NF4 MTP drafter (0.43 GiB), and `nf4_ple_g
 
 | Tier | Decoder VRAM (GiB) | Total weights w/ NF4 PLE (GiB) | `fast_core` macro KL | Fidelity | 3-way gate |
 |---|---:|---:|---:|---:|---|
-| 8 GB (PV-Tuned `{1.5, 2.0}`) | 7.825 | 19.216 | 0.267258 | 76.55% | PROMOTE (10/10 domains) |
-| 12 GB (PV-Tuned `{2.5, 3.0}`) | 11.833 | 23.224 | 0.097074 | 90.75% | PROMOTE (10/10 domains) |
+| 8 GB (PV-Tuned 1.5/2.0 bpw) | 7.825 | 19.216 | 0.267258 | 76.55% | PROMOTE (10/10 domains) |
+| 12 GB (PV-Tuned 2.5/3.0 bpw) | 11.833 | 23.224 | 0.097074 | 90.75% | PROMOTE (10/10 domains) |
 | 16 GB (joint mix, pre-PV retained) | 15.853 | 27.244 | 0.051792 | 94.95% | Pre-PV retained |
 
-- **Matched BF16-PLE comparison (utq 0.1.0, 39 Qwen4 checkpoints):** On the 360-doc multi-domain panel and
-  580-doc WikiText-2 panel, Qwen4-35B-A3B-UTQ-4.0bpw-19G records 10.7% lower multi-domain KL and 2.3% lower
-  WikiText-2 KL than EXL3 4.17 (−0.07 GiB smaller pure text), and 7.4% lower multi-domain KL than oMLX
-  oQ4h-mtp (−1.78 GiB smaller). Deployed `nf4_ple_gs64` adds +0.00029 to +0.00087 nats multi-domain KL while
-  saving 28.0 GiB vs BF16 PLE. Weight-only TFQ (with Q8 dense layers and sequential calibration) achieves
-  lower raw BF16-activation KL; NVFP4 leads CUDA C=8 throughput (980 tok/s) and prefill; native oMLX oQh leads
-  Apple decode (133–136 tok/s on M5 Max, 66–68 tok/s on M4 Pro).
 - **Serving speed (historical 0.1.0 / 0.1.1 wheels):** 4.0bpw-19G measured 248.0 tok/s C=1 (342.6 MTP-1,
   912 C=8, 260K KV) on RTX 5090, 227.1–238.3 tok/s (311.5–333.6 MTP-1, 16.5K long prefill) on RTX PRO 6000,
   163.1 tok/s (217.5 MTP-1, 17.4K long prefill) on H100 PCIe, 133.1 tok/s (186.8 MTP-1, 493K KV) on
@@ -320,21 +361,21 @@ Pre-encoded Qwen4 checkpoints and `UTQ-Sources` live in the
 |---|---|---|
 | vLLM (`utq.vllm`) | Fused MoE (single-launch ragged K=2–8, TP ≥ 1), dynamic cuBLAS long prefill, fused INT8 decode, pinned or `mmap` PLE, NF4 MTP, CUDA Graphs | RTX PRO 6000, RTX 5090, RTX 4090, RTX 5080, H100, A100, RTX 3090 (0.1.0 / 0.1.1) |
 | oMLX / MLX (`utq omlx serve`, `utq.mlx`) | oMLX 0.8.7/0.8.8 wrapper with specialized dual-rate kernels; generic Metal/MLX fused ragged K=2–8 dispatch; resident or `mmap` PLE | M5 Ultra (0.2.0 native checks), M5 Max, M4 Pro (0.1.0) |
-| Transformers (`utq.hf`) | `utq.hf.load()` and `transformers >= 5.0` quantizer | RTX PRO 6000 |
-| C ABI | `libutq_cuda_runtime.so` (sm_80–sm_120, 0 B spills) and `libutq_metal_runtime.dylib` | RTX PRO 6000 (0.2.0 native checks), M5 Ultra (0.2.0 native checks), plus 0.1.0 / 0.1.1 serving matrix |
+| Transformers (`utq.hf`) | `utq.hf.load()` (`transformers >= 4.45`) and `utq.hf.register()` (`transformers >= 5.0`) | RTX PRO 6000 |
+| C ABI | `libutq_cuda_runtime.so` (x86_64 and aarch64) and `libutq_metal_runtime.dylib` | [Native checks on 0.2.0 and serving results on 0.1.0 and 0.1.1](docs/verification.md) |
 
 The vLLM plugin stays dormant until a UTQ checkpoint loads (`VLLM_PLUGINS=""` disables it). Full matrix and
 build provenance: [docs/verification.md](docs/verification.md).
 
 ## CLI commands
 
-`utq` exposes 23 top-level commands (full flag tables in [docs/cli.md](docs/cli.md)):
+`utq` exposes 26 top-level commands (full flag tables in [docs/cli.md](docs/cli.md)):
 
 | Workflow | Commands |
 |---|---|
 | Create & refine | `convert`, `plan`, `calibrate`, `quantize`, `finalize`, `tune` (`run`, `build-corpus`, `gate`) |
 | Index & mix | `search`, `index` (`build`, `verify`, `stats`, `plan`), `trace-router`, `mix` |
-| Inspect & evaluate | `inspect`, `verify`, `card`, `eval`, `compare` |
+| Inspect & evaluate | `discover`, `inspect`, `verify`, `card`, `reproduce`, `publish`, `eval`, `compare` |
 | Serve & runtime | `doctor`, `serve`, `bench`, `omlx` (`serve`), `mlx` (`generate`, `serve`) |
 | Developer | `codebooks`, `build-encoder`, `completion` (`bash`, `zsh`, `fish`) |
 

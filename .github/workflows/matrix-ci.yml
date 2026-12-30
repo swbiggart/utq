@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Runtime compatibility
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, package: vllm, version: "0.15.1"}
+          - {os: ubuntu-24.04, package: transformers, version: "4.45.2"}
+          - {os: ubuntu-24.04, package: transformers, version: "5.0.0"}
+          - {os: macos-15, package: mlx-lm, version: "0.32.2"}
+          - {os: macos-15, package: mlx-vlm, version: "0.8.5"}
+    env:
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tools/runtime_matrix.py --check
+      - name: Free runner disk space for vLLM wheel install
+        if: matrix.package == 'vllm'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+      - name: Install stock runtime
+        run: |
+          if [ "${{ matrix.package }}" = transformers ]; then
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          fi
+          python -m pip install --no-cache-dir "${{ matrix.package }}==${{ matrix.version }}"
+          python -m pip install "setuptools>=77.0.3" wheel
+          python -m pip install --no-deps --no-build-isolation .
+      - name: Check runtime integration without weights
+        run: python tools/runtime_smoke.py "${{ matrix.package }}"

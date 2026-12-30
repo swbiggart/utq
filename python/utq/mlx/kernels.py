@@ -457,11 +457,14 @@ def _detect_ultra_apple_cpu() -> bool:
         return False
 
 
+def _ultra_batch_enabled(allow_in_omlx: bool) -> bool:
+    return (not _env_flag("UTQ_MLX_DISABLE_ULTRA_CMD_BATCH") and (allow_in_omlx or "omlx" not in sys.modules)
+            and _detect_ultra_apple_cpu())
+
+
 def _ultra_mlx_cmd_batch_defaults(*, allow_in_omlx: bool = False) -> dict[str, str]:
     """Return unset dual-die Ultra Metal buffer env defaults when eligible."""
-    if _env_flag("UTQ_MLX_DISABLE_ULTRA_CMD_BATCH") or not _detect_ultra_apple_cpu():
-        return {}
-    if not allow_in_omlx and "omlx" in sys.modules:
+    if not _ultra_batch_enabled(allow_in_omlx):
         return {}
     return {
         k: v
@@ -480,11 +483,9 @@ def _configure_ultra_mlx_cmd_batch(*, allow_in_omlx: bool = False) -> bool:
     on first read, so toggling `UTQ_MLX_DISABLE_ULTRA_CMD_BATCH` after Metal init only affects the
     decode eval stride). Respects any explicit user `MLX_MAX_*_PER_BUFFER` settings.
     Inside an `omlx` process, leaves process-wide buffer env untouched unless invoked from the
-    version-gated `utq omlx serve` entry point (`allow_in_omlx=True`).
+    contract-checked `utq omlx serve` entry point (`allow_in_omlx=True`).
     """
-    if _env_flag("UTQ_MLX_DISABLE_ULTRA_CMD_BATCH") or not _detect_ultra_apple_cpu():
-        return False
-    if not allow_in_omlx and "omlx" in sys.modules:
+    if not _ultra_batch_enabled(allow_in_omlx):
         return False
     set_external_env_default("MLX_MAX_OPS_PER_BUFFER", _ULTRA_MAX_OPS_PER_BUFFER)
     set_external_env_default("MLX_MAX_MB_PER_BUFFER", _ULTRA_MAX_MB_PER_BUFFER)
@@ -528,13 +529,7 @@ def _is_compatible_qwen4_model_fn(cls: Any, orig_model: Any) -> bool:
 
 
 def _install_ultra_qwen4_decode_stride(mx: Any, model: Any = None) -> bool:
-    """Idempotently coalesce per-layer decode `mx.async_eval` on dual-die Ultra for UTQ `qwen4_exp`.
-
-    Prefill (`total_tokens > 16`), empty inputs (`total_tokens == 0`), and non-UTQ models delegate
-    straight through unmodified upstream `_model`. On dual-die Ultra, decode/verify (`1 <= B*S <= 16`)
-    coalesces `mx.async_eval(hidden)` to every 3 layers to avoid 40 cross-die Metal commits/token
-    (trades a modest ~5-7% prefill variance on some tiers from larger command buffers for +26-32% decode).
-    """
+    """Coalesce Qwen4 verifier layer hints on tagged Ultra decode inputs."""
     if _env_flag("UTQ_MLX_DISABLE_ULTRA_CMD_BATCH") or not _is_ultra_apple_gpu(mx):
         return False
     _mark_utq_ultra_stride_target(model)
@@ -592,3 +587,11 @@ def _install_ultra_qwen4_decode_stride(mx: Any, model: Any = None) -> bool:
         cls._model = _utq_ultra_model
         cls._utq_ultra_stride_hooked = True
         return True
+
+
+def _install_ultra_decode_stride(mx: Any, model: Any) -> bool:
+    if _env_flag("UTQ_MLX_DISABLE_ULTRA_CMD_BATCH") or not _is_ultra_apple_gpu(mx):
+        return False
+    from .ultra_stride import install_decode_stride
+
+    return install_decode_stride(mx, model, _ULTRA_DECODE_EVAL_STRIDE, _ULTRA_DECODE_MAX_TOKENS)

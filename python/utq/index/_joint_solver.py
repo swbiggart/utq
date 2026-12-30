@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 import pathlib
 from typing import Any, Callable, Sequence
 
@@ -25,12 +24,12 @@ from ._exact_budget import (
     validate_exact_budget,
     validate_requested_domains,
 )
+from . import _defaults
 from ._exact_dp import (
     _INF,
     _TIE_TOL,
     combine_layers_exact_bytes,
     compute_role_marginals,
-    extract_layer_traffic_fp64,
     load_imputed_isotonic_h_err,
     solve_layer_subset_dp,
     solve_layer_subset_k2_masked,
@@ -196,7 +195,7 @@ def plan_joint_mix(
     auto_discover_donors: bool = False,
     fixed_non_routed_bytes: int = 0,
     tie_mode: str = "gu",
-    max_k: int = 2,
+    max_k: int = _defaults.MAX_K,
     max_rates: int | None = None,
     domain: str = "general",
     router_profile: dict[str, Any] | None = None,
@@ -205,8 +204,9 @@ def plan_joint_mix(
     max_rate_x2: int | None = None,
     kv_gib: float = 0.0,
     fixed_overhead_gib: float = 0.0,
-    rare_prior: float = 0.0,
-    protect_early_layers: int = 0,
+    rare_prior: float = _defaults.RARE_PRIOR,
+    traffic_power: float = _defaults.TRAFFIC_POWER,
+    protect_early_layers: int | str = "auto",
     role_weights: dict[str, float] | None = None,
     min_hits: int = 200,
     dense_weight: float = 1.0,
@@ -289,14 +289,15 @@ def plan_joint_mix(
         step_bytes_lr[lk] = (s_steps[0], s_steps[1], s_steps[2])
         param_per_er[lk] = (p_cnts[0], p_cnts[1], p_cnts[2])
 
-    traffic = {lk: extract_layer_traffic_fp64(lk, e_by_layer[lk], index_doc, domain_blend, router_profile, rare_prior) for lk in common_layers}
+    protect_early_layers = _defaults.protected_count(protect_early_layers, n_layers)
+    traffic = _defaults.layer_traffic(
+        index_doc, e_by_layer, source_keys, domain_blend, router_profile, rare_prior, traffic_power,
+    )
     h_star, imputed_curves = load_imputed_isotonic_h_err(source_stats, source_keys, common_layers, roles_by_layer, e_by_layer, bpw_x2s=bpw_x2s, min_hits=min_hits)
     marginals = compute_role_marginals(h_star, traffic, common_layers, bpw_x2s)
     geo_m = (marginals[0] * marginals[1] * marginals[2]) ** (1.0 / 3.0)
-    rw_raw = [float(role_weights[r]) for r in ("gate_proj", "up_proj", "down_proj")] if role_weights else [1.0, 1.0, 1.0]
-    if any((not math.isfinite(w)) or w <= 0.0 for w in rw_raw):
-        raise ValueError(f"role_weights must be positive finite values, got {role_weights!r}")
-    role_scale = [(w / sum(rw_raw)) * (geo_m / marginals[i]) for i, w in enumerate(rw_raw)]
+    weights = _defaults.normalized_weights(role_weights)
+    role_scale = [w * (geo_m / marginals[i]) for i, w in enumerate(weights)]
     scale_h = calibrate_herr_scale(h_star, bpw_x2s)
 
     resolved_dense, has_explicit_dense, dense_losses, embed_opts, lm_opts = resolve_joint_donor_pool(

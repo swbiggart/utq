@@ -2,6 +2,7 @@
 """Exact per-tier shard overhead, base-component byte, and fail-closed domain helpers for `exact_planner`."""
 from __future__ import annotations
 
+import json
 import math
 import pathlib
 from typing import Any, Sequence
@@ -132,6 +133,75 @@ def resolve_component_bytes(selected_components: dict[str, dict[str, Any]]) -> i
     return total
 
 
+def _donor_routed_meta_bytes(
+    lkey: str,
+    sources: Sequence[dict[str, Any]],
+    source_stats: dict[str, Any],
+    source_keys: Sequence[str],
+    roles_by_layer: dict[str, tuple[str, str, str]],
+) -> int:
+    """Estimate routed `.scales`, deduplicated `.signs`, and 16 KiB header growth absent from a dense-only carrier."""
+    max_local_meta: int | None = None
+    for src in sources:
+        if str(src.get("source_kind")) != "local":
+            continue
+        ldir = src.get("local_dir")
+        sinfo = (src.get("shards") or {}).get(lkey)
+        fn = sinfo.get("filename") if isinstance(sinfo, dict) else None
+        if not (isinstance(ldir, str) and isinstance(fn, str)):
+            continue
+        donor_path = pathlib.Path(ldir).expanduser() / fn
+        if not donor_path.is_file():
+            continue
+        dhdr, _, _ = read_safetensors_header(donor_path)
+        d_su_al = json.loads((dhdr.get("__metadata__") or {}).get("signs_alias_json", "{}"))
+        routed_prefixes: list[str] = []
+        for k, v in dhdr.items():
+            if k == "__metadata__" or not isinstance(v, dict):
+                continue
+            if k.endswith(".trellis") and len(v.get("shape") or []) == 4:
+                routed_prefixes.append(k[: -len(".trellis")])
+            elif k.endswith(".trellis_flat"):
+                routed_prefixes.append(k[: -len(".trellis_flat")])
+        routed_meta = 0
+        seen_signs: set[str] = set()
+        for rpfx in sorted(set(routed_prefixes)):
+            sc_entry = dhdr.get(f"{rpfx}.scales")
+            if isinstance(sc_entry, dict):
+                offs = sc_entry.get("data_offsets") or [0, 0]
+                routed_meta += max(0, int(offs[1]) - int(offs[0]))
+            su_key = f"{rpfx}.signs" if f"{rpfx}.signs" in dhdr else d_su_al.get(rpfx)
+            if su_key and su_key not in seen_signs and isinstance(dhdr.get(su_key), dict):
+                seen_signs.add(su_key)
+                offs = dhdr[su_key].get("data_offsets") or [0, 0]
+                routed_meta += max(0, int(offs[1]) - int(offs[0]))
+        max_local_meta = routed_meta if max_local_meta is None else max(max_local_meta, routed_meta)
+    if max_local_meta is not None:
+        return max_local_meta + (_SHARD_HEADER_PAD if max_local_meta > 0 else 0)
+    if source_keys and source_keys[0] in source_stats and lkey in roles_by_layer:
+        p0 = source_stats[source_keys[0]]
+        lay_map = p0["layers"] if ("layers" in p0 and lkey not in p0) else p0
+        projs = lay_map[lkey]["projections"]
+        roles = roles_by_layer[lkey]
+        scales_b = sum(
+            int(sh[0]) * int(sh[1]) * 4
+            for r in roles
+            for sh in [projs[r].get("shape") or [0, 0, 0]]
+            if len(sh) >= 2
+        )
+        shared_gu = bool(sources and all(source_shard_gu_signs_shared(s, lkey) for s in sources))
+        sign_roles = (roles[0], roles[2]) if (shared_gu and len(roles) >= 3) else roles
+        signs_b = sum(
+            int(sh[0]) * ((int(sh[2]) + 31) // 32) * 4
+            for r in sign_roles
+            for sh in [projs[r].get("shape") or [0, 0, 0]]
+            if len(sh) >= 3
+        )
+        routed_meta = scales_b + signs_b
+        return routed_meta + (_SHARD_HEADER_PAD if routed_meta > 0 else 0)
+    return 0
+
+
 def resolve_dense_carrier_overheads(
     dense_carrier_dir: str | pathlib.Path | None,
     common_layers: Sequence[str],
@@ -170,15 +240,13 @@ def resolve_dense_carrier_overheads(
                 (".trellis_flat", ".expert_bpw_x2", ".expert_codebook_id")
             ):
                 routed_var_bytes += span
-        if routed_var_bytes <= 0:
-            p0 = source_stats[source_keys[0]]
-            lay_map = p0["layers"] if ("layers" in p0 and lkey not in p0) else p0
-            projs = lay_map[lkey]["projections"]
-            roles = roles_by_layer[lkey]
-            routed_var_bytes = sum(
-                int(projs[r]["num_experts"]) * int(projs[r]["trellis_bytes_per_expert"]) for r in roles
-            )
-        out[lkey] = max(_SHARD_HEADER_PAD, int(sp.stat().st_size) - routed_var_bytes)
+        # A dense-only carrier contributes its entire file plus the donor's routed scales/signs.
+        extra_meta = (
+            _donor_routed_meta_bytes(lkey, sources, source_stats, source_keys, roles_by_layer)
+            if routed_var_bytes == 0
+            else 0
+        )
+        out[lkey] = max(_SHARD_HEADER_PAD, int(sp.stat().st_size) - routed_var_bytes + extra_meta)
     return out
 
 

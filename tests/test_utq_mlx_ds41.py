@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline unit tests for DeepSeek-V4.1 Apple Silicon MLX & oMLX 0.8.7/0.8.8 support (no GPU/network)."""
+"""Offline unit tests for DeepSeek-V4.1 Apple Silicon MLX & oMLX support (no GPU/network)."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -166,22 +166,17 @@ class TestDS41OmlxDispatchAndHooks(unittest.TestCase):
             )
             self.assertTrue(omlx_ds41.is_ds41_checkpoint(ov))
 
-    def test_omlx_adapter_routes_ds41_on_087_and_088_with_pin_fallback(self) -> None:
-        import hashlib
-        import inspect
-
+    def test_omlx_adapter_routes_ds41_with_contract_fallback(self) -> None:
         def fake_loader(model_name: str, *, is_vlm: bool):
             return ("orig", model_name, is_vlm)
 
-        digest = hashlib.sha256(inspect.getsource(fake_loader).encode()).hexdigest()
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             (root / "utq_config.json").write_text("{}", encoding="utf-8")
             (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}), encoding="utf-8")
 
-            for ver in ("0.8.7", "0.8.8"):
+            for ver in ("0.8.7", "0.8.8", "0.9.2"):
                 with (
-                    mock.patch.object(omlx, "_LOADER", digest),
                     mock.patch.object(omlx, "env_bool", return_value=True),
                     mock.patch.object(omlx_ds41, "load_omlx_deepseek_v41", return_value=("ds41_m", "ds41_p")) as m_ld,
                 ):
@@ -189,14 +184,13 @@ class TestDS41OmlxDispatchAndHooks(unittest.TestCase):
                     self.assertEqual(dispatch(root, is_vlm=True), ("ds41_m", "ds41_p"))
                     m_ld.assert_called_once_with(root, version=ver, fused=True, hooks=None)
 
-            # Pin drift falls back cleanly to fused=False.
+            # Hook drift falls back cleanly to fused=False.
             with (
-                mock.patch.object(omlx, "_LOADER", digest),
                 mock.patch.object(omlx, "env_bool", return_value=True),
                 mock.patch.object(
                     omlx_ds41,
                     "load_omlx_deepseek_v41",
-                    side_effect=[omlx._PinError("drift"), ("ds41_unfused", "ds41_p")],
+                    side_effect=[omlx.ContractError("drift"), ("ds41_unfused", "ds41_p")],
                 ) as m_ld,
                 self.assertLogs(omlx._LOG, "WARNING"),
             ):
@@ -313,7 +307,7 @@ class TestDS41OmlxDispatchAndHooks(unittest.TestCase):
             self.assertIs(fused_mod.decode_block, orig_noop)
             self.assertIs(fused_mod.draft_block_nb, orig_noop)
 
-    def test_core_pin_error_falls_back_to_stock_mlx_and_partial_hook_rolls_back(self) -> None:
+    def test_core_contract_error_falls_back_to_stock_mlx_and_partial_hook_rolls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mdir = pathlib.Path(td) / "ds41_utq"
             mdir.mkdir()
@@ -323,7 +317,7 @@ class TestDS41OmlxDispatchAndHooks(unittest.TestCase):
             def _orig(model_name, *, is_vlm):
                 return ("orig", model_name, is_vlm)
 
-            core_err = omlx._PinError("drifted language module")
+            core_err = omlx.ContractError("drifted language module")
             core_err.core = True  # type: ignore[attr-defined]
             calls = []
 
@@ -332,7 +326,7 @@ class TestDS41OmlxDispatchAndHooks(unittest.TestCase):
                 raise core_err
 
             with (
-                mock.patch.object(omlx, "_check"),
+                mock.patch.object(omlx, "_matches", return_value=True),
                 mock.patch.object(omlx_ds41, "load_omlx_deepseek_v41", side_effect=_fake_load_ds41),
                 mock.patch("utq.mlx.load", return_value=("stock_mlx", "proc")) as m_stock,
                 mock.patch.object(omlx, "_install", return_value=None),
@@ -377,8 +371,8 @@ class TestDS41OmlxDispatchAndHooks(unittest.TestCase):
             )
             rb()
             self.assertIs(drifted_fused.supported, orig_sup)
-            # Missing decode_fused.supported MUST fail closed with core _PinError (and roll back hooks).
-            with self.assertRaises(omlx._PinError) as ctx:
+            # Missing decode_fused.supported MUST fail closed with core ContractError (and roll back hooks).
+            with self.assertRaises(omlx.ContractError) as ctx:
                 omlx_ds41_hooks._install_ds41_hooks(
                     types.SimpleNamespace(float32="f32"), {**mods, "decode_fused": types.SimpleNamespace()},
                     fused=False, hooks=None,
@@ -603,66 +597,65 @@ class TestDS41DualBankAndGroupedLinear(unittest.TestCase):
         k_gu, k_dn, rng = mx.random.split(rng, 3)
         su_gu = mx.random.randint(0, 1 << 30, (h // 32,), dtype=mx.uint32, key=k_gu)
         su_dn = mx.random.randint(0, 1 << 30, (inter // 32,), dtype=mx.uint32, key=k_dn)
-        with mock.patch.dict(dual_rate._SUPPORTED_GEOMS, {(num_e, h, inter): 6}):
-            sw = pe_cls(
-                _make_ragged(gu_rates, inter, h, su_gu),
-                _make_ragged(gu_rates, inter, h, su_gu),
-                _make_ragged(dn_rates, h, inter, su_dn),
-                act_mode=1, swiglu_limit=10.0, layout="lane_major",
-            )
-            banks = getattr(sw, "_dual_banks", None)
-            self.assertIsNotNone(banks)
-            self.assertEqual(len(sw.buckets), 3)
-            self.assertNotEqual(banks["routes_gu"], banks["routes_dn"])
+        sw = pe_cls(
+            _make_ragged(gu_rates, inter, h, su_gu),
+            _make_ragged(gu_rates, inter, h, su_gu),
+            _make_ragged(dn_rates, h, inter, su_dn),
+            act_mode=1, swiglu_limit=10.0, layout="lane_major",
+        )
+        banks = getattr(sw, "_dual_banks", None)
+        self.assertIsNotNone(banks)
+        self.assertEqual(len(sw.buckets), 3)
+        self.assertNotEqual(banks["routes_gu"], banks["routes_dn"])
 
-            # 1. Forced BM=16 (UTQ_MLX_NAX_MOE=0) + DECODE signed/unsigned sentinels.
-            with temporary_env({"UTQ_MLX_NAX_MOE": "0"}):
-                plan_16 = dual_rate.DualRate(sw)
-                plan_16.minimum = 16
-                plan_16.verify(sw)
-                # Explicit decode signed (-1) & unsigned (num_e) sentinel check.
-                xd = mx.random.normal((2, 1, h), dtype=mx.bfloat16, key=rng)
-                ids_s = mx.array([[[0, 11, 20, -1, 5, -1]], [[2, 15, 23, 8, -1, 19]]], dtype=mx.int32)
-                ids_u = mx.array([[[0, 11, 20, num_e, 5, num_e]], [[2, 15, 23, 8, num_e, 19]]], dtype=mx.uint32)
-                for ids in (ids_s, ids_u):
-                    ref = sw._call_buckets(xd, ids)
-                    got = plan_16.run(sw, xd, ids)
-                    mx.eval(ref, got)
-                    self.assertTrue(bool(mx.array_equal(ref, got).item()))
-                # Forced BM=16 prefill (rows=16).
-                xp = mx.random.normal((1, 16, h), dtype=mx.bfloat16, key=rng)
-                ip = mx.random.randint(0, num_e, (1, 16, 6), dtype=mx.uint32, key=rng)
-                ref_16, got_16 = sw._call_buckets(xp, ip), plan_16.run(sw, xp, ip)
-                mx.eval(ref_16, got_16)
-                self.assertTrue(bool(mx.array_equal(ref_16, got_16).item()))
+        # 1. Forced BM=16 (UTQ_MLX_NAX_MOE=0) + DECODE signed/unsigned sentinels.
+        with temporary_env({"UTQ_MLX_NAX_MOE": "0"}):
+            plan_16 = dual_rate.DualRate(sw, top_k=6)
+            plan_16.minimum = 16
+            plan_16.verify(sw)
+            # Explicit decode signed (-1) & unsigned (num_e) sentinel check.
+            xd = mx.random.normal((2, 1, h), dtype=mx.bfloat16, key=rng)
+            ids_s = mx.array([[[0, 11, 20, -1, 5, -1]], [[2, 15, 23, 8, -1, 19]]], dtype=mx.int32)
+            ids_u = mx.array([[[0, 11, 20, num_e, 5, num_e]], [[2, 15, 23, 8, num_e, 19]]], dtype=mx.uint32)
+            for ids in (ids_s, ids_u):
+                ref = sw._call_buckets(xd, ids)
+                got = plan_16.run(sw, xd, ids)
+                mx.eval(ref, got)
+                self.assertTrue(bool(mx.array_equal(ref, got).item()))
+            # Forced BM=16 prefill (rows=16).
+            xp = mx.random.normal((1, 16, h), dtype=mx.bfloat16, key=rng)
+            ip = mx.random.randint(0, num_e, (1, 16, 6), dtype=mx.uint32, key=rng)
+            ref_16, got_16 = sw._call_buckets(xp, ip), plan_16.run(sw, xp, ip)
+            mx.eval(ref_16, got_16)
+            self.assertTrue(bool(mx.array_equal(ref_16, got_16).item()))
 
-            # 2. Forced NAX BM=32 and BM=64 when NAX is active on this GPU.
-            if dual_rate._nax_moe_enabled(mx):
-                plan_nax = dual_rate.DualRate(sw)
-                plan_nax.minimum = 16
-                for wide_min, rows in ((64, 16), (16, 32)):
-                    plan_nax.wide_min = wide_min
-                    xp = mx.random.normal((1, rows, h), dtype=mx.bfloat16, key=rng)
-                    ip = mx.random.randint(0, num_e, (1, rows, 6), dtype=mx.uint32, key=rng)
-                    ref, got = sw._call_buckets(xp, ip), plan_nax.run(sw, xp, ip)
-                    mx.eval(ref, got)
-                    self.assertLessEqual(float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32)))), 0.1)
+        # 2. Forced NAX BM=32 and BM=64 when NAX is active on this GPU.
+        if dual_rate._nax_moe_enabled(mx):
+            plan_nax = dual_rate.DualRate(sw, top_k=6)
+            plan_nax.minimum = 16
+            for wide_min, rows in ((64, 16), (16, 32)):
+                plan_nax.wide_min = wide_min
+                xp = mx.random.normal((1, rows, h), dtype=mx.bfloat16, key=rng)
+                ip = mx.random.randint(0, num_e, (1, rows, 6), dtype=mx.uint32, key=rng)
+                ref, got = sw._call_buckets(xp, ip), plan_nax.run(sw, xp, ip)
+                mx.eval(ref, got)
+                self.assertLessEqual(float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32)))), 0.1)
 
-            # 3. exact_rows=True pins singleton Split-K across K=1 bucket AND K=2 fallback buckets (0-ULP).
-            x12 = mx.random.normal((1, 12, h), dtype=mx.bfloat16, key=rng)
-            i12 = mx.random.randint(0, num_e, (1, 12, 6), dtype=mx.uint32, key=rng)
-            sw._dual_rate = None
-            sw._try_dual_rate = False
-            ref_pe = mx.concatenate([sw(x12[:, r : r + 1], i12[:, r : r + 1], exact_rows=True) for r in range(12)], 1)
-            got_pe = sw(x12, i12, exact_rows=True)
-            mx.eval(ref_pe, got_pe)
-            self.assertTrue(bool(mx.array_equal(ref_pe, got_pe).item()))
-            b0 = sw.buckets[0]
-            ib0 = mx.random.randint(0, b0.num_experts, (1, 12, 6), dtype=mx.uint32, key=rng)
-            ref_k1 = mx.concatenate([b0(x12[:, r : r + 1], ib0[:, r : r + 1], exact_rows=True) for r in range(12)], 1)
-            got_k1 = b0(x12, ib0, exact_rows=True)
-            mx.eval(ref_k1, got_k1)
-            self.assertTrue(bool(mx.array_equal(ref_k1, got_k1).item()))
+        # 3. exact_rows=True pins singleton Split-K across K=1 bucket AND K=2 fallback buckets (0-ULP).
+        x12 = mx.random.normal((1, 12, h), dtype=mx.bfloat16, key=rng)
+        i12 = mx.random.randint(0, num_e, (1, 12, 6), dtype=mx.uint32, key=rng)
+        sw._dual_rate = None
+        sw._try_dual_rate = False
+        ref_pe = mx.concatenate([sw(x12[:, r : r + 1], i12[:, r : r + 1], exact_rows=True) for r in range(12)], 1)
+        got_pe = sw(x12, i12, exact_rows=True)
+        mx.eval(ref_pe, got_pe)
+        self.assertTrue(bool(mx.array_equal(ref_pe, got_pe).item()))
+        b0 = sw.buckets[0]
+        ib0 = mx.random.randint(0, b0.num_experts, (1, 12, 6), dtype=mx.uint32, key=rng)
+        ref_k1 = mx.concatenate([b0(x12[:, r : r + 1], ib0[:, r : r + 1], exact_rows=True) for r in range(12)], 1)
+        got_k1 = b0(x12, ib0, exact_rows=True)
+        mx.eval(ref_k1, got_k1)
+        self.assertTrue(bool(mx.array_equal(ref_k1, got_k1).item()))
 
     @unittest.skipUnless(HAS_MLX, "requires UTQ_RUN_METAL_GPU_TESTS=1 and MLX Metal")
     def test_moe_fp32_accumulation_cancellation_live_mlx(self) -> None:

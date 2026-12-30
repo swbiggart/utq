@@ -25,6 +25,7 @@ from .config import (  # noqa: F401
 from .runner import quantize_model, quantize_model_builtin
 from .sequential_runner import run_sequential_calibration
 
+
 __all__ = [
     "QuantizeConfig",
     "VALID_QUANTIZE_MODES",

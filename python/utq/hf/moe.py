@@ -6,6 +6,7 @@ import pathlib
 from typing import Any
 
 from .._core.cuda_binders import default_moe_prefill_mode, default_moe_prefill_threshold
+from .._core.cuda_fp8 import UTQ_CUDA_MOE_PREFILL_BF16, UTQ_CUDA_MOE_PREFILL_FP8, is_deterministic_batch_active
 from .._core.cuda_ops import UtqCudaRuntime
 from .linear import _torch_nn_module_base
 
@@ -50,6 +51,10 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
         self.linear_beta = float(linear_beta)
         eff_thresh = default_moe_prefill_threshold() if prefill_threshold is None else int(prefill_threshold)
         eff_mode = default_moe_prefill_mode() if prefill_mode is None else int(prefill_mode)
+        if eff_mode not in (1, 2, 4):
+            raise ValueError(f"Unsupported prefill_mode={eff_mode} (expected 1, 2, or 4)")
+        if eff_mode == UTQ_CUDA_MOE_PREFILL_FP8 and is_deterministic_batch_active():
+            eff_mode = UTQ_CUDA_MOE_PREFILL_BF16
         self.prefill_threshold = max(1, eff_thresh)
         self.prefill_mode = eff_mode
         self._runtime = runtime
@@ -129,6 +134,8 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
             prefill_threshold=prefill_threshold,
             prefill_mode=prefill_mode,
         )
+        if mod.prefill_mode == 4 and getattr(runtime, "has_warm_decode_scratch_api", False):
+            runtime.warm_decode_scratch(1, 8, int(pad_h), int(pad_i))
         mod.tp_rank = rank
         mod.tp_world = world
         return mod

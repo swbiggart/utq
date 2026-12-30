@@ -201,7 +201,8 @@ class TestExactPlannerAndPackagingRegressions(unittest.TestCase):
                         target_bytes=cap_b,
                         tie_mode=tie_mode,
                         max_k=max_k,
-                        router_profile=rprof,
+                        router_profile=rprof, rare_prior=0.0, protect_early_layers=0,
+                        role_weights=dict.fromkeys(("gate_proj", "up_proj", "down_proj"), 1.0),
                         include_ragged_u8_overhead=True,
                     )
                     self.assertLessEqual(rec["estimated_total_bytes"], cap_b)

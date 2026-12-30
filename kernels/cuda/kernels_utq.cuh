@@ -254,16 +254,49 @@ struct UtqLmHalf {
 
     template <uint32_t LT>
     __device__ __forceinline__ void unpack(uint32_t half, uint32_t lane, uint32_t (&s)[8]) const {
-        uint32_t lo32, hi32;
-        unpack_lo_hi<LT>(half, lane, lo32, hi32);
-        s[0] = utq_ext16<0u>(lo32, hi32);
-        s[1] = utq_ext16<k_odd>(lo32, hi32);
-        s[2] = utq_ext16<RATE_X2>(lo32, hi32);
-        s[3] = utq_ext16<RATE_X2 + k_odd>(lo32, hi32);
-        s[4] = utq_ext16<2u * RATE_X2>(lo32, hi32);
-        s[5] = utq_ext16<2u * RATE_X2 + k_odd>(lo32, hi32);
-        s[6] = utq_ext16<3u * RATE_X2>(lo32, hi32);
-        s[7] = utq_ext16<3u * RATE_X2 + k_odd>(lo32, hi32);
+        // At four bits a lane owns the entire current word. Keep it live: the
+        // last five fields do not need a second alignment of the 64-bit window.
+        if constexpr (RATE_X2 == 8u) {
+            const uint32_t own = v[LT];
+            const uint32_t prev = __shfl_sync(0xffffffffu, own, (lane + 31u) & 31u);
+            const uint32_t lo = __funnelshift_r(prev, own, 20u);
+            s[0] = lo & 0xffffu;
+            s[3] = own & 0xffffu;
+            // The top two bytes of s[3] are known zero, so PRMT also zero extends.
+            s[1] = __byte_perm(prev, s[3], 0x6643);
+            s[2] = __byte_perm(lo, 0u, 0x4421);
+            s[4] = (own >> 4) & 0xffffu;
+            s[5] = __byte_perm(own, 0u, 0x4421);
+            s[6] = (own >> 12) & 0xffffu;
+            s[7] = own >> 16;
+        } else if constexpr (HIGH) {
+            const uint32_t own = v[LT];
+            const uint32_t prev = __shfl_sync(0xffffffffu, own, (lane + 31u) & 31u);
+            const uint32_t pre = half == 0u ? extract_rel<S, LT, 0u>(v + 4u)
+                                            : extract_rel<S, 4u + LT, PRE1_START>(v + 4u);
+            // First window includes P bits from the previous lane. The middle
+            // window starts at the first prefix bit. The last is the raw suffix.
+            const uint32_t mid = pre | (own << S);
+            const uint32_t lo = __funnelshift_r(prev, mid, 32u - P);
+            #pragma unroll
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t pos = (j >> 1) * RATE_X2 + (j & 1u) * k_odd;
+                const uint32_t word = pos >= P + S ? own : (pos >= P ? mid : lo);
+                const uint32_t shift = pos >= P + S ? pos - P - S : (pos >= P ? pos - P : pos);
+                s[j] = shift == 8u ? __byte_perm(word, 0u, 0x4421) : (word >> shift) & 0xffffu;
+            }
+        } else {
+            uint32_t lo32, hi32;
+            unpack_lo_hi<LT>(half, lane, lo32, hi32);
+            s[0] = utq_ext16<0u>(lo32, hi32);
+            s[1] = utq_ext16<k_odd>(lo32, hi32);
+            s[2] = utq_ext16<RATE_X2>(lo32, hi32);
+            s[3] = utq_ext16<RATE_X2 + k_odd>(lo32, hi32);
+            s[4] = utq_ext16<2u * RATE_X2>(lo32, hi32);
+            s[5] = utq_ext16<2u * RATE_X2 + k_odd>(lo32, hi32);
+            s[6] = utq_ext16<3u * RATE_X2>(lo32, hi32);
+            s[7] = utq_ext16<3u * RATE_X2 + k_odd>(lo32, hi32);
+        }
     }
 };
 
@@ -476,7 +509,7 @@ static __global__ void __launch_bounds__(128) utq_prep_bf16_from_bf16_su_kernel(
     __nv_bfloat16*  __restrict__ X_rot_bf16, // [M_tot, K]
     int K, int M_tot, int su_shared,
     const uint32_t* __restrict__ src_tok = nullptr, // optional [M_tot] token gather map
-    uint32_t E = 0u
+    uint32_t E = 0u, uint32_t slots_per_token = 1u
 ) {
     const int blk  = blockIdx.x;
     const int warp = threadIdx.x >> 5;
@@ -486,7 +519,9 @@ static __global__ void __launch_bounds__(128) utq_prep_bf16_from_bf16_su_kernel(
     uint32_t e = (expert_ids && !su_shared) ? expert_ids[row] : 0u;
     if (E > 0u && e >= E) e = 0u;
     const uint32_t* su_e = su_all + static_cast<size_t>(e) * (K >> 5);
-    const uint32_t in_row = src_tok ? src_tok[row] : static_cast<uint32_t>(row);
+    // Decode slots are in token order. Grouped prefill supplies an explicit gather map.
+    const uint32_t in_row = src_tok ? src_tok[row] :
+        (slots_per_token > 1u ? static_cast<uint32_t>(row) / slots_per_token : static_cast<uint32_t>(row));
     const uint16_t* x_row = X_bf16 + static_cast<size_t>(in_row) * K;
     const size_t col0 = static_cast<size_t>(blk) * 128u + static_cast<size_t>(lane) * 4u;
     float4 v;
@@ -571,7 +606,7 @@ __device__ __forceinline__ T& utq_decode_shared() {
 
 // A single CTA owns a routed slot and sees a uniform tag. Dispatch before
 // unpacking, so all active buckets use the same specialized arithmetic as solo decode.
-// Specializing on CB_MASK (1=cb0, 2=cb1, 4=cb2, 0/7=all) keeps cb-homogeneous mixes
+// Specializing on CB_MASK (1=cb0, 2=cb1, 4=cb2, 5=cb0+cb2, 0/7=all) keeps mixes
 // compact and 0-spill across sm_80..sm_120a. Invalid slots take an active specialization's
 // existing zero-fill path.
 template <uint32_t CB_MASK = 7u, typename Fn>
@@ -598,6 +633,17 @@ __device__ __forceinline__ void utq_route_pair(uint32_t expert, uint32_t count, 
         case 0x2c: if constexpr ((EFF_MASK & 4u) != 0u) { run(std::integral_constant<uint32_t, 0x2c>{}); } return;
         default: return;
     }
+}
+
+// Pick the active table, size or shift once per CTA. The mask is known at
+// compile time, so a cb0+cb2 projection has no cb1 selection or lookup.
+template <uint32_t MASK, typename T>
+__device__ __forceinline__ T utq_select_lut(uint32_t cb, T cb0, T cb1, T cb2) {
+    if constexpr (MASK == 1u) return cb0;
+    if constexpr (MASK == 2u) return cb1;
+    if constexpr (MASK == 4u) return cb2;
+    if constexpr (MASK == 5u) return cb == 0u ? cb0 : cb2;
+    return cb == 0u ? cb0 : (cb == 1u ? cb1 : cb2);
 }
 
 // CTA-uniform rate-only router for prefill/dequant kernels where codebook shift/LUT is
@@ -911,14 +957,8 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
     const int tg   = lane & 3;
 
     if constexpr (RATE_X2 == 0u) {
-        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
-            : ((EFF_MASK == 2u) ? 512u
-            : ((EFF_MASK == 4u) ? 1024u
-            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
-        const uint16_t* lut_src = (EFF_MASK == 1u) ? d_lut_bf16
-            : ((EFF_MASK == 2u) ? d_lut_bf16_1
-            : ((EFF_MASK == 4u) ? d_lut_bf16_2
-            : ((active_cb == 0u) ? d_lut_bf16 : ((active_cb == 1u) ? d_lut_bf16_1 : d_lut_bf16_2))));
+        const uint32_t lut_sz = utq_select_lut<EFF_MASK>(active_cb, 128u, 512u, 1024u);
+        const uint16_t* lut_src = utq_select_lut<EFF_MASK>(active_cb, d_lut_bf16, d_lut_bf16_1, d_lut_bf16_2);
         for (uint32_t i = static_cast<uint32_t>(tid); i < lut_sz; i += 128u) {
             s_lut[i] = __ldg(lut_src + i);
         }
@@ -929,10 +969,7 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_bf16_tc_kernel(
     }
     __syncthreads();
 
-    const uint32_t shift = (EFF_MASK == 1u) ? 25u
-        : ((EFF_MASK == 2u) ? 23u
-        : ((EFF_MASK == 4u) ? 22u
-        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
+    const uint32_t shift = utq_select_lut<EFF_MASK>(active_cb, 25u, 23u, 22u);
 
     const int rt       = blockIdx.x;
     const int n_rt     = N >> 5;
@@ -1129,24 +1166,15 @@ __global__ void __launch_bounds__(128, 6) utq_prefill_i8_tc_kernel(
     const int tg   = lane & 3;
 
     if constexpr (RATE_X2 == 0u) {
-        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
-            : ((EFF_MASK == 2u) ? 512u
-            : ((EFF_MASK == 4u) ? 1024u
-            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
-        const int8_t* lut_src = (EFF_MASK == 1u) ? d_lut_i8
-            : ((EFF_MASK == 2u) ? d_lut_i8_1
-            : ((EFF_MASK == 4u) ? d_lut_i8_2
-            : ((active_cb == 0u) ? d_lut_i8 : ((active_cb == 1u) ? d_lut_i8_1 : d_lut_i8_2))));
+        const uint32_t lut_sz = utq_select_lut<EFF_MASK>(active_cb, 128u, 512u, 1024u);
+        const int8_t* lut_src = utq_select_lut<EFF_MASK>(active_cb, d_lut_i8, d_lut_i8_1, d_lut_i8_2);
         for (uint32_t i = static_cast<uint32_t>(tid); i < lut_sz; i += 128u) s_lut[i] = __ldg(lut_src + i);
     } else {
         for (uint32_t i = static_cast<uint32_t>(tid); i < LUT_CAP; i += 128u) s_lut[i] = __ldg(d_lut_i8 + i);
     }
     __syncthreads();
 
-    const uint32_t shift = (EFF_MASK == 1u) ? 25u
-        : ((EFF_MASK == 2u) ? 23u
-        : ((EFF_MASK == 4u) ? 22u
-        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
+    const uint32_t shift = utq_select_lut<EFF_MASK>(active_cb, 25u, 23u, 22u);
 
     const int rt       = blockIdx.x;
     const int n_rt     = N >> 5;
@@ -1282,30 +1310,43 @@ static __global__ void __launch_bounds__(256) utq_swiglu_kernel(
     out[idx] = utq_swiglu_act(gate[idx], up[idx], act_mode, limit, linear_beta);
 }
 
-static __global__ void __launch_bounds__(256) utq_swiglu_bf16_in_kernel(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const float*         __restrict__ gate_srow, // [E, I] folded s_row_eff
-    const float*         __restrict__ up_srow,   // [E, I] folded s_row_eff
-    const uint32_t*      __restrict__ grp_eid,   // [slots] expert id per grouped row
-    float*               __restrict__ out,
-    uint32_t slots, uint32_t I, uint32_t E,
-    uint32_t act_mode, float limit, float linear_beta = 0.0f
+// Keep four FP32 activations per lane through the down projection's sign and
+// Hadamard transform. Only the rotated vector is rounded and written to memory.
+static __global__ void __launch_bounds__(128) utq_swiglu_bf16_prep_kernel(
+    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ up,
+    const float* __restrict__ gate_srow, const float* __restrict__ up_srow,
+    const uint32_t* __restrict__ grp_eid, const uint32_t* __restrict__ down_su,
+    __nv_bfloat16* __restrict__ rotated, uint32_t slots, uint32_t I, uint32_t E,
+    uint32_t su_shared, uint32_t act_mode, float limit, float linear_beta
 ) {
-    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t n   = slots * I;
-    if (idx >= n) return;
-    const uint32_t slot = idx / I;
-    const uint32_t col  = idx - slot * I;
-    const uint32_t e    = grp_eid[slot];
-    if (e >= E) {
-        out[idx] = 0.0f;
-        return;
+    const uint32_t slot = blockIdx.y * 4u + (threadIdx.x >> 5);
+    if (slot >= slots) return;
+    const int lane = threadIdx.x & 31;
+    const uint32_t col = blockIdx.x * 128u + lane * 4u;
+    const size_t idx = static_cast<size_t>(slot) * I + col;
+    const uint32_t e = grp_eid[slot];
+    float4 v = make_float4(0, 0, 0, 0);
+    if (e < E) {
+        const size_t sr = static_cast<size_t>(e) * I + col;
+        const float4 gs = *reinterpret_cast<const float4*>(gate_srow + sr);
+        const float4 us = *reinterpret_cast<const float4*>(up_srow + sr);
+        const uint2 g = *reinterpret_cast<const uint2*>(gate + idx);
+        const uint2 u = *reinterpret_cast<const uint2*>(up + idx);
+        auto act = [&](uint32_t gv, uint32_t uv, float sg, float su) {
+            return utq_swiglu_act(__uint_as_float(gv << 16) * sg, __uint_as_float(uv << 16) * su,
+                                  act_mode, limit, linear_beta);
+        };
+        v.x = act(g.x, u.x, gs.x, us.x);
+        v.y = act(g.x >> 16, u.x >> 16, gs.y, us.y);
+        v.z = act(g.y, u.y, gs.z, us.z);
+        v.w = act(g.y >> 16, u.y >> 16, gs.w, us.w);
     }
-    const size_t sr_idx = static_cast<size_t>(e) * I + col;
-    const float g = __bfloat162float(gate[idx]) * __ldg(gate_srow + sr_idx);
-    const float u = __bfloat162float(up[idx])   * __ldg(up_srow + sr_idx);
-    out[idx] = utq_swiglu_act(g, u, act_mode, limit, linear_beta);
+    const uint32_t sign_row = (su_shared || e >= E) ? 0u : e;
+    utq_apply_su4(v, down_su + static_cast<size_t>(sign_row) * (I >> 5), blockIdx.x, lane);
+    utq_fwht128_warp(v, lane);
+    auto* dst = reinterpret_cast<__nv_bfloat162*>(rotated + idx);
+    dst[0] = __floats2bfloat162_rn(v.x, v.y);
+    dst[1] = __floats2bfloat162_rn(v.z, v.w);
 }
 
 // Expand [M, H] input (F32 or BF16) into [slots, H] F32 (contiguous or grouped via dst_tok_map)
@@ -1341,9 +1382,34 @@ __host__ __device__ __forceinline__ uint32_t utq_max_expert_tiles(uint32_t slots
     return k + ((slots - k) >> tile_m_shift);
 }
 
-// 100% GPU-side deterministic expert grouping & tile builder (zero host syncs, zero D2H/H2D).
-// Single CTA (256 threads) handles any E >= 1 (in 256-expert strips) and any chunk `slots`.
-// `tile_m_shift`: 5 -> 32-row tiles (INT8 TC), 7 -> 128-row tiles (BF16 TC 4-subtile weight reuse).
+// For large batches, distribute the two slot scans across the GPU. Only the
+// exclusive prefix and the small expert tile list need a single block.
+static __global__ void utq_count_experts_kernel(
+    const uint32_t* __restrict__ ids, uint32_t slots, uint32_t E, uint32_t* __restrict__ counts
+) {
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s < slots && ids[s] < E) atomicAdd(counts + ids[s], 1u);
+}
+
+static __global__ void utq_scatter_experts_kernel(
+    const uint32_t* __restrict__ ids, uint32_t slots, uint32_t topk, uint32_t E,
+    uint32_t* __restrict__ cursor, uint32_t* __restrict__ src_tok,
+    uint32_t* __restrict__ grouped, uint32_t* __restrict__ slot_map
+) {
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= slots) return;
+    const uint32_t e = ids[s];
+    if (e >= E) {
+        slot_map[s] = 0xFFFFFFFFu;
+        return;
+    }
+    const uint32_t dst = atomicAdd(cursor + e, 1u);
+    src_tok[dst] = s / topk;
+    grouped[dst] = e;
+    slot_map[s] = dst;
+}
+
+template <bool PARALLEL_SLOTS = false>
 static __global__ void __launch_bounds__(256) utq_build_expert_tiles_kernel(
     const uint32_t* __restrict__ d_eids,         // [slots]
     uint32_t                     slots,
@@ -1369,16 +1435,15 @@ static __global__ void __launch_bounds__(256) utq_build_expert_tiles_kernel(
     __shared__ uint32_t s_row_w[8];
     __shared__ uint32_t s_tile_w[8];
 
-    for (uint32_t e = tid; e < E; e += 256u) {
-        d_counts[e] = 0u;
+    if constexpr (!PARALLEL_SLOTS) {
+        for (uint32_t e = tid; e < E; e += 256u) d_counts[e] = 0u;
+        __syncthreads();
+        for (uint32_t s = tid; s < slots; s += 256u) {
+            const uint32_t e = d_eids[s];
+            if (e < E) atomicAdd(&d_counts[e], 1u);
+        }
+        __syncthreads();
     }
-    __syncthreads();
-
-    for (uint32_t s = tid; s < slots; s += 256u) {
-        const uint32_t e = d_eids[s];
-        if (e < E) atomicAdd(&d_counts[e], 1u);
-    }
-    __syncthreads();
 
     uint32_t row_carry  = 0u;
     uint32_t tile_carry = 0u;
@@ -1456,6 +1521,7 @@ static __global__ void __launch_bounds__(256) utq_build_expert_tiles_kernel(
         d_src_tok[r] = 0u;
         d_grp_eid[r] = 0u;
     }
+    if constexpr (PARALLEL_SLOTS) return;
     __syncthreads();
 
     for (uint32_t s = tid; s < slots; s += 256u) {
@@ -1550,6 +1616,36 @@ static __global__ void __launch_bounds__(256) utq_moe_reduce_bf16_in_f32_kernel(
     y_out[static_cast<size_t>(tok) * H + col] = acc;
 }
 
+// Four adjacent outputs share one set of routing metadata. Accumulate each
+// column in the original order, including the FP32 scale multiply before FMA.
+static __global__ void utq_moe_reduce_bf16_top8_kernel(
+    const __nv_bfloat16* __restrict__ slot_out, const float* __restrict__ down_srow,
+    const uint32_t* __restrict__ ids, const float* __restrict__ weights,
+    const uint32_t* __restrict__ slot_map, uint16_t* __restrict__ y,
+    uint32_t H, uint32_t orig_H, uint32_t E
+) {
+    const uint32_t col = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (col >= orig_H) return;
+    const uint32_t tok = blockIdx.y;
+    float4 a = make_float4(0, 0, 0, 0);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t s = tok * 8u + i;
+        const uint32_t e = ids[s], row = slot_map[s];
+        if (e >= E || row == 0xFFFFFFFFu) continue;
+        const uint2 v = *reinterpret_cast<const uint2*>(slot_out + static_cast<size_t>(row) * H + col);
+        const float4 f = *reinterpret_cast<const float4*>(down_srow + static_cast<size_t>(e) * H + col);
+        const float w = weights[s];
+        a.x = fmaf(__uint_as_float(v.x << 16) * f.x, w, a.x);
+        a.y = fmaf(__uint_as_float(v.x & 0xFFFF0000u) * f.y, w, a.y);
+        a.z = fmaf(__uint_as_float(v.y << 16) * f.z, w, a.z);
+        a.w = fmaf(__uint_as_float(v.y & 0xFFFF0000u) * f.w, w, a.w);
+    }
+    auto* dst = reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(tok) * orig_H + col);
+    dst[0] = __floats2bfloat162_rn(a.x, a.y);
+    dst[1] = __floats2bfloat162_rn(a.z, a.w);
+}
+
 static __global__ void __launch_bounds__(256) utq_moe_reduce_bf16_in_bf16_kernel(
     const __nv_bfloat16* __restrict__ slot_out,   // [M * topk, H] BF16 unscaled (grouped)
     const float*         __restrict__ down_srow,  // [E, H] folded s_row_eff
@@ -1582,18 +1678,21 @@ static __global__ void __launch_bounds__(256) utq_moe_reduce_bf16_in_bf16_kernel
 
 // ============================================================================
 // 5. ROOFLINE DENSE KERNELS (sm_80 / sm_86 / sm_89 / sm_90 / sm_120)
-//    - Compact bank-conflict-minimized SMEM LUT (`UtqLutSmem`, 0-way on cb=0!)
+//    - Shared signed-byte lookup with a compact option for short-lived tables
 //    - Lane-major 4-tile half-group loader (`UtqLmHalf`: 0-shfl coalesced __ldg!)
 //    - 1D-flattened zero-pad FWHT-128 activation prep (100% warp util at M=1)
 //    - Coalesced uint4 BF16 weight dequant kernel for external Tensor Core GEMM (prefill)
 //    - Fused multi-projection batched (B_TOK in {1,2,4,8,16}) direct-BF16 decode kernel
 // ============================================================================
-template <uint32_t CB_ID>
+// The runtime supplies both signed halves of each canonical table. Reading
+// the signed byte directly removes the per-weight magnitude mask and sign merge.
+template <uint32_t CB_ID, bool COMPACT = false>
 struct UtqLutSmem {
-    static constexpr uint32_t BYTES = (CB_ID == 0u) ? 128u : ((CB_ID == 1u) ? 256u : 512u);
-    static constexpr uint32_t NVEC  = BYTES / 16u;
-    using ElemT = typename std::conditional<(CB_ID == 0u), int8_t, uint8_t>::type;
-
+    static constexpr uint32_t SHIFT = CB_ID == 0u ? 25u : (CB_ID == 1u ? 23u : 22u);
+    static constexpr bool RESTORE_SIGN = COMPACT && CB_ID != 0u;
+    static constexpr uint32_t BYTES = 1u << (32u - SHIFT - RESTORE_SIGN);
+    static constexpr uint32_t NVEC = BYTES / 16u;
+    using ElemT = typename std::conditional<RESTORE_SIGN, uint8_t, int8_t>::type;
     alignas(16) ElemT data[BYTES];
 
     __device__ __forceinline__ void load(const int8_t* __restrict__ d_lut_i8, uint32_t tid) {
@@ -1604,15 +1703,11 @@ struct UtqLutSmem {
 
     __device__ __forceinline__ float lookup_i8_f32(uint32_t st16) const {
         const uint32_t h = st16 * MUL_CONST;
-        if constexpr (CB_ID == 0u) {
-            return static_cast<float>(data[h >> 25u]);
-        } else if constexpr (CB_ID == 1u) {
-            const float mag = static_cast<float>(data[(h >> 23u) & 255u]);
-            return __uint_as_float(__float_as_uint(mag) | (h & 0x80000000u));
-        } else {
-            const float mag = static_cast<float>(data[(h >> 22u) & 511u]);
+        if constexpr (RESTORE_SIGN) {
+            const float mag = static_cast<float>(data[(h >> SHIFT) & (BYTES - 1u)]);
             return __uint_as_float(__float_as_uint(mag) | (h & 0x80000000u));
         }
+        return static_cast<float>(data[h >> SHIFT]);
     }
 };
 
@@ -1705,7 +1800,8 @@ __global__ void __launch_bounds__(128) utq_dequant_dense_bf16_kernel(
 ) {
     constexpr int      LD_BF16 = 136; // 272B (16B-aligned, 0-way SMEM bank conflict!)
 
-    __shared__ UtqLutSmem<CB_ID> s_lut;
+    // The 32 x 128 strip has little reuse to amortize a full KiB of table setup.
+    __shared__ UtqLutSmem<CB_ID, (CB_ID == 2u && RATE_X2 <= 10u)> s_lut;
     __shared__ alignas(16) uint16_t s_W[32][LD_BF16];
 
     const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
@@ -1716,7 +1812,6 @@ __global__ void __launch_bounds__(128) utq_dequant_dense_bf16_kernel(
     const uint32_t rt   = rt_start + rt_l;
 
     s_lut.load(d_lut_i8, tid);
-    __syncthreads();
 
     const uint32_t global_row = rt * 32u + lane;
     const float sc_eff = (s_row_or_null ? __ldg(s_row_or_null + global_row) : 1.0f) * LUT_UNIT_SCALE;
@@ -1726,6 +1821,8 @@ __global__ void __launch_bounds__(128) utq_dequant_dense_bf16_kernel(
     const auto hd = UtqLmHalf<RATE_X2>::load(w_base, static_cast<int>(blk * 4u + warp), lane);
     const uint32_t half = warp & 1u;
 
+    // Issue the independent scale and packed-weight loads before waiting for the LUT.
+    __syncthreads();
     auto store_dq_tile = [&](uint32_t k8, const uint32_t (&st)[8]) {
         const __nv_bfloat162 b0 = __floats2bfloat162_rn(s_lut.lookup_i8_f32(st[0]) * sc_eff,
                                                         s_lut.lookup_i8_f32(st[1]) * sc_eff);
@@ -1875,28 +1972,17 @@ __global__ void __launch_bounds__(128) utq_dequant_moe_bf16_kernel(
     const uint32_t rt   = static_cast<uint32_t>(blockIdx.y);
 
     if constexpr (RATE_X2 == 0u) {
-        const uint32_t lut_sz = (EFF_MASK == 1u) ? 128u
-            : ((EFF_MASK == 2u) ? 512u
-            : ((EFF_MASK == 4u) ? 1024u
-            : ((active_cb == 0u) ? 128u : ((active_cb == 1u) ? 512u : 1024u))));
-        const uint16_t* lut_src = (EFF_MASK == 1u) ? d_lut_bf16
-            : ((EFF_MASK == 2u) ? d_lut_bf16_1
-            : ((EFF_MASK == 4u) ? d_lut_bf16_2
-            : ((active_cb == 0u) ? d_lut_bf16 : ((active_cb == 1u) ? d_lut_bf16_1 : d_lut_bf16_2))));
-        for (uint32_t i = tid; i < lut_sz; i += 128u) {
-            s_lut[i] = __ldg(lut_src + i);
+        const uint32_t lut_sz = utq_select_lut<EFF_MASK>(active_cb, 128u, 512u, 1024u);
+        const uint16_t* lut_src = utq_select_lut<EFF_MASK>(active_cb, d_lut_bf16, d_lut_bf16_1, d_lut_bf16_2);
+        if (tid < lut_sz / 8u) {
+            reinterpret_cast<uint4*>(s_lut)[tid] = __ldg(reinterpret_cast<const uint4*>(lut_src) + tid);
         }
-    } else {
-        for (uint32_t i = tid; i < LUT_CAP; i += 128u) {
-            s_lut[i] = __ldg(d_lut_bf16 + i);
-        }
+    } else if (tid < LUT_CAP / 8u) {
+        reinterpret_cast<uint4*>(s_lut)[tid] = __ldg(reinterpret_cast<const uint4*>(d_lut_bf16) + tid);
     }
     __syncthreads();
 
-    const uint32_t shift = (EFF_MASK == 1u) ? 25u
-        : ((EFF_MASK == 2u) ? 23u
-        : ((EFF_MASK == 4u) ? 22u
-        : ((active_cb == 0u) ? 25u : ((active_cb == 1u) ? 23u : 22u))));
+    const uint32_t shift = utq_select_lut<EFF_MASK>(active_cb, 25u, 23u, 22u);
 
     const size_t n_grp     = static_cast<size_t>(K >> 6);
     const size_t stride_rt = n_grp * (32ull * static_cast<size_t>(RATE_X2 ? RATE_X2 : active_r));
@@ -2015,12 +2101,12 @@ __device__ __forceinline__ void utq_prep_dense_smem_bf16(
     const uint32_t* __restrict__ su_bits,    // [pad_k / 32]
     __nv_bfloat16*  __restrict__ s_xrot,     // [b_actual, pad_k] in SMEM
     uint32_t orig_k, uint32_t pad_k, uint32_t b_actual,
-    uint32_t warp, uint32_t lane
+    uint32_t warp, uint32_t lane, uint32_t first_block = 0u, uint32_t end_block = 0u
 ) {
     const uint32_t n_b128      = pad_k >> 7;
-    const uint32_t total_warps = b_actual * n_b128;
-    for (uint32_t gw = warp; gw < total_warps; gw += static_cast<uint32_t>(NWARPS)) {
-        const uint32_t row  = gw / n_b128;
+    const uint32_t total_warps = end_block ? end_block : b_actual * n_b128;
+    for (uint32_t gw = first_block + warp; gw < total_warps; gw += static_cast<uint32_t>(NWARPS)) {
+        const uint32_t row  = b_actual == 1u ? 0u : gw / n_b128;
         const uint32_t blk  = gw - row * n_b128;
         const uint32_t col0 = (blk << 7) + (lane << 2);
         const uint16_t* x_row = X_raw_bf16 + static_cast<size_t>(row) * orig_k;
@@ -2073,14 +2159,27 @@ __device__ __forceinline__ void utq_prep_f32_row_smem_bf16(
     }
 }
 
+// On SM 12.x, give the two-row single-token path enough registers to keep
+// both packed words and the unpacked lookups live across independent FMAs.
+// Retain the existing launch bounds for other targets and smaller codebooks.
+template <uint32_t RATE_X2>
+static constexpr int utq_decode_min_blocks =
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+    RATE_X2 >= 8u ? 3 : 4;
+#else
+    4;
+#endif
+
 // Roofline Fused Dense Decode Kernel (B_TOK in {1, 2, 4, 8}, 8 warps/CTA, RPT=2 row-tiles = 64 rows/CTA).
 // - Reuses X_rot LDG.128/LDS.128 + BF16->FP32 unpack across 2 independent row-tiles (2x activation reuse + 2x MLP!)
-// - B_TOK == 1 supports optional in-CTA BF16->s_u->FWHT128 prep in unioned 8KB SMEM (0 occupancy loss!)
+// - B_TOK == 1 supports optional in-CTA BF16->s_u->FWHT128 prep in dynamically sized SMEM.
 // - B_TOK in {2, 4, 8} preserves exact 0-ULP summation order to B_TOK == 1 with uint4 LDG.128 + double-buffered weights.
 // - split_k == 1: single-pass direct BF16 strided write with orig_n crop (zero partial traffic!)
 // - split_k >  1: deterministic FP32 partial write -> utq_dense_splitk_reduce_bf16_kernel
 template <uint32_t CB_ID, uint32_t RATE_X2, int B_TOK, bool FUSE_PREP = false>
-__global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) utq_dense_decode_bf16_kernel(
+__global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : B_TOK >= 4 ? 3 :
+                                        B_TOK == 1 ? utq_decode_min_blocks<RATE_X2> : 4))
+utq_dense_decode_bf16_kernel(
     UtqFusedDenseDesc                 desc,
     const __nv_bfloat16* __restrict__ X_rot_bf16, // [B_actual, K] (unused if FUSE_PREP)
     float*               __restrict__ d_part,     // [split_k, B_actual, total_N] (unused if split_k == 1)
@@ -2094,7 +2193,6 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
     static_assert(B_TOK == 1 || B_TOK == 2 || B_TOK == 4 || B_TOK == 8, "utq_dense_decode_bf16_kernel targets B_TOK in {1, 2, 4, 8}");
     static_assert(!FUSE_PREP || B_TOK == 1, "FUSE_PREP is only supported for B_TOK == 1");
     constexpr int      NWARPS        = 8;
-    constexpr uint32_t SMEM_XROT_CAP = FUSE_PREP ? 4096u : 1u;
 
     const uint32_t g_rt0 = static_cast<uint32_t>(blockIdx.x) * 2u;
     const uint32_t sk    = static_cast<uint32_t>(blockIdx.z);
@@ -2103,18 +2201,28 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
     const bool     has_r1 = (g_rt1 < desc.total_n_rt);
 
     __shared__ UtqLutSmem<CB_ID> s_lut;
-    __shared__ union {
-        alignas(16) __nv_bfloat16 s_xrot[SMEM_XROT_CAP];
-        alignas(16) float         s_warp_acc[NWARPS][2][B_TOK][32];
-    } smem;
+    // Keep the reduction separate so warps can publish results without a reuse barrier.
+    extern __shared__ uint4 xrot_vec[];
+    __shared__ alignas(16) float s_warp_acc[NWARPS][2][B_TOK][32];
 
     const uint32_t tid  = static_cast<uint32_t>(threadIdx.x);
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
+    const uint32_t K       = desc.K;
+    const int      n_cb    = static_cast<int>(K >> 3);
+    const int      sk_tot  = (split_k > 1) ? split_k : 1;
+    const int      cb_per  = (n_cb + sk_tot - 1) / sk_tot;
+    const int      cb0     = static_cast<int>(sk) * cb_per;
+    const int      cb1     = (cb0 + cb_per < n_cb) ? (cb0 + cb_per) : n_cb;
+
     s_lut.load(d_lut_i8, tid);
     if constexpr (FUSE_PREP) {
-        utq_prep_dense_smem_bf16<NWARPS>(X_raw_bf16, su_bits, smem.s_xrot, orig_k, desc.K, 1u, warp, lane);
+        // Each split needs only the FWHT-128 blocks intersecting its 8-column tiles.
+        // Non-aligned splits both transform the boundary block in full.
+        utq_prep_dense_smem_bf16<NWARPS>(
+            X_raw_bf16, su_bits, reinterpret_cast<__nv_bfloat16*>(xrot_vec), orig_k, K, 1u,
+            warp, lane, uint32_t(cb0) >> 4, (uint32_t(cb1) + 15u) >> 4);
     }
     __syncthreads();
 
@@ -2123,13 +2231,6 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
     uint32_t local_rt0 = 0u, local_rt1 = 0u;
     utq_resolve_fused_words(desc, g_rt0, proj_words0, local_rt0);
     utq_resolve_fused_words(desc, has_r1 ? g_rt1 : g_rt0, proj_words1, local_rt1);
-
-    const uint32_t K       = desc.K;
-    const int      n_cb    = static_cast<int>(K >> 3);
-    const int      sk_tot  = (split_k > 1) ? split_k : 1;
-    const int      cb_per  = (n_cb + sk_tot - 1) / sk_tot;
-    const int      cb0     = static_cast<int>(sk) * cb_per;
-    const int      cb1     = (cb0 + cb_per < n_cb) ? (cb0 + cb_per) : n_cb;
 
     const int cb_cnt   = (cb1 > cb0) ? (cb1 - cb0) : 0;
     const int cb_per_w = (cb_cnt + NWARPS - 1) / NWARPS;
@@ -2156,7 +2257,7 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
             if constexpr (B_TOK == 1) {
                 uint4 xp;
                 if constexpr (FUSE_PREP) {
-                    xp = *reinterpret_cast<const uint4*>(smem.s_xrot + k0);
+                    xp = xrot_vec[cb_idx];
                 } else {
                     xp = __ldg(reinterpret_cast<const uint4*>(X_rot_bf16 + k0));
                 }
@@ -2225,7 +2326,7 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
                 cur1 = nxt1;
             }
         } else if constexpr (B_TOK == 1) {
-            // RATE_X2 in 11..12: single-buffered 4-tile half-groups keeps <= 48 regs (0B spills across sm_80..sm_120).
+            // The additional prefix words at 5.5 and 6 bpw favor single buffering.
             for (int h = w_h0; h < w_h1; ++h) {
                 const auto cur0 = UtqLmHalf<RATE_X2>::load(w_base0, h, lane);
                 const auto cur1 = UtqLmHalf<RATE_X2>::load(w_base1, h, lane);
@@ -2288,7 +2389,8 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
                         if (cb_base + 3 >= w_cb0 && cb_base + 3 < w_cb1) { hd.template unpack_lo_hi<3u>(half, lane, lo32, hi32); dot_tile(cb_base + 3, lo32, hi32); }
                     }
                 };
-                if constexpr (RATE_X2 <= 10u) {
+                // Single-buffer 5.0 bpw at B_TOK == 8 to stay within the 128-reg launch-bounds cap (0B spills on sm_120/sm_121).
+                if constexpr (RATE_X2 <= (B_TOK >= 8 ? 9u : 10u)) {
                     auto cur = UtqLmHalf<RATE_X2>::load(w_b, w_h0, lane);
                     for (int h = w_h0; h < w_h1; ++h) {
                         UtqLmHalf<RATE_X2> nxt = UtqLmHalf<RATE_X2>::zero();
@@ -2304,7 +2406,7 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
                 }
                 #pragma unroll
                 for (int b = 0; b < B_TOK; ++b) {
-                    if (b < B_actual) smem.s_warp_acc[warp][r][b][lane] = a_ev[b] + a_od[b];
+                    if (b < B_actual) s_warp_acc[warp][r][b][lane] = a_ev[b] + a_od[b];
                 }
             }
         }
@@ -2312,18 +2414,17 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
         #pragma unroll
         for (int b = 0; b < B_TOK; ++b) {
             if (b < B_actual) {
-                smem.s_warp_acc[warp][0][b][lane] = 0.0f;
-                smem.s_warp_acc[warp][1][b][lane] = 0.0f;
+                s_warp_acc[warp][0][b][lane] = 0.0f;
+                s_warp_acc[warp][1][b][lane] = 0.0f;
             }
         }
     }
 
     if constexpr (B_TOK == 1) {
-        if constexpr (FUSE_PREP) __syncthreads();
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
             if (0 < B_actual) {
-                smem.s_warp_acc[warp][r][0][lane] = acc0[r] + acc1[r];
+                s_warp_acc[warp][r][0][lane] = acc0[r] + acc1[r];
             }
         }
     }
@@ -2344,10 +2445,10 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
                     #pragma unroll
                     for (int b = 0; b < B_TOK; ++b) {
                         if (b < B_actual) {
-                            const float s0 = (smem.s_warp_acc[0][r][b][lane] + smem.s_warp_acc[1][r][b][lane]) +
-                                             (smem.s_warp_acc[2][r][b][lane] + smem.s_warp_acc[3][r][b][lane]);
-                            const float s1 = (smem.s_warp_acc[4][r][b][lane] + smem.s_warp_acc[5][r][b][lane]) +
-                                             (smem.s_warp_acc[6][r][b][lane] + smem.s_warp_acc[7][r][b][lane]);
+                            const float s0 = (s_warp_acc[0][r][b][lane] + s_warp_acc[1][r][b][lane]) +
+                                             (s_warp_acc[2][r][b][lane] + s_warp_acc[3][r][b][lane]);
+                            const float s1 = (s_warp_acc[4][r][b][lane] + s_warp_acc[5][r][b][lane]) +
+                                             (s_warp_acc[6][r][b][lane] + s_warp_acc[7][r][b][lane]);
                             const __nv_bfloat16 bv = __float2bfloat16_rn(((s0 + s1) * LUT_UNIT_SCALE) * sc);
                             uint16_t raw_b;
                             memcpy(&raw_b, &bv, 2);
@@ -2362,10 +2463,10 @@ __global__ void __launch_bounds__(256, (B_TOK >= 8 ? 2 : (B_TOK >= 4 ? 3 : 4))) 
                 #pragma unroll
                 for (int b = 0; b < B_TOK; ++b) {
                     if (b < B_actual) {
-                        const float s0 = (smem.s_warp_acc[0][r][b][lane] + smem.s_warp_acc[1][r][b][lane]) +
-                                         (smem.s_warp_acc[2][r][b][lane] + smem.s_warp_acc[3][r][b][lane]);
-                        const float s1 = (smem.s_warp_acc[4][r][b][lane] + smem.s_warp_acc[5][r][b][lane]) +
-                                         (smem.s_warp_acc[6][r][b][lane] + smem.s_warp_acc[7][r][b][lane]);
+                        const float s0 = (s_warp_acc[0][r][b][lane] + s_warp_acc[1][r][b][lane]) +
+                                         (s_warp_acc[2][r][b][lane] + s_warp_acc[3][r][b][lane]);
+                        const float s1 = (s_warp_acc[4][r][b][lane] + s_warp_acc[5][r][b][lane]) +
+                                         (s_warp_acc[6][r][b][lane] + s_warp_acc[7][r][b][lane]);
                         d_part[static_cast<size_t>(sk) * plane_stride +
                                static_cast<size_t>(b) * total_N + g_row] = s0 + s1;
                     }
@@ -2648,6 +2749,188 @@ __global__ void __launch_bounds__(128, (B_MMA == 32) ? 5 : 6) utq_dense_tc_decod
     }
 }
 
+// A fixed number of 32-column halves per warp. Stage the same rounded BF16 values
+// as the general kernel and keep the even and odd FMA chains separate.
+template <uint32_t R, int NH, uint32_t CB>
+__device__ __forceinline__ void utq_accum_fixed(
+    const uint32_t* __restrict__ src, const UtqLutSmem<CB>& lut, uint32_t lane,
+    const uint4* __restrict__ rot, float& even, float& odd
+) {
+    UtqLmHalf<R> halves[NH];
+    #pragma unroll
+    for (int j = 0; j < NH; ++j) halves[j] = UtqLmHalf<R>::load(src, j, lane);
+    #pragma unroll
+    for (int h = 0; h < NH; ++h) {
+        const auto hd = halves[h];
+        auto dot = [&](auto tile) {
+            constexpr unsigned T = decltype(tile)::value;
+            uint32_t s[8];
+            hd.template unpack<T>(h & 1u, lane, s);
+            const uint4 xp = rot[h * 4 + T];
+            const uint32_t x[] = {xp.x, xp.y, xp.z, xp.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                even = fmaf(lut.lookup_i8_f32(s[2 * i]), __uint_as_float(x[i] << 16), even);
+                odd = fmaf(lut.lookup_i8_f32(s[2 * i + 1]), __uint_as_float(x[i] & 0xffff0000u), odd);
+            }
+        };
+        dot(std::integral_constant<uint32_t, 0>{});
+        dot(std::integral_constant<uint32_t, 1>{});
+        dot(std::integral_constant<uint32_t, 2>{});
+        dot(std::integral_constant<uint32_t, 3>{});
+    }
+}
+
+template <uint32_t R, int NH = 4, int STEP = NH, uint32_t CB>
+__device__ __forceinline__ float utq_dot_fixed(
+    const uint32_t* __restrict__ words, const UtqLutSmem<CB>& lut, uint32_t blk, uint32_t lane,
+    const uint4* __restrict__ rot
+) {
+    // Both halves share a packed group, including at odd rates. Advance by
+    // whole groups so the overlapping word is never counted twice.
+    static_assert(STEP % 2 == 0 && NH % STEP == 0);
+    constexpr unsigned stride = UtqLmHalf<R>::GRP_STRIDE;
+    const auto* src = words + blk * (NH / 2) * stride;
+    float even = 0.f, odd = 0.f;
+    #pragma unroll 1
+    for (int h = 0; h < NH; h += STEP) {
+        utq_accum_fixed<R, STEP>(src + (h / 2) * stride, lut, lane, rot + h * 4, even, odd);
+    }
+    return even + odd;
+}
+
+// K_TILE is the number of input columns for this CTA. A 1024-column tile
+// writes a split partial. Unsliced projections finish in the first warp.
+template <int K_TILE>
+__global__ void __launch_bounds__(256) utq_dense_fixed_kernel(
+    UtqFusedDenseDesc desc, const uint16_t* __restrict__ x,
+    const uint32_t* __restrict__ signs, float* __restrict__ partial,
+    const int8_t* __restrict__ table, uint16_t* __restrict__ output
+) {
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned rt = blockIdx.x, split = blockIdx.z;
+    const unsigned blk = split * 8 + warp;
+    __shared__ UtqLutSmem<2> lut;
+    __shared__ uint4 rotated[K_TILE / 8];
+    __shared__ float acc[8][32];
+    const uint32_t* words;
+    uint32_t tile;
+    utq_resolve_fused_words(desc, rt, words, tile);
+    const uint32_t* src = words + static_cast<size_t>(tile) * desc.K * 5;
+    lut.load(table, threadIdx.x);
+    auto* rot = reinterpret_cast<__nv_bfloat16*>(rotated);
+    if constexpr (K_TILE == 1024) {
+        utq_prep_dense_smem_bf16<1>(x + blk * 128, signs + blk * 4, rot + warp * 128, 128, 128, 1, 0, lane);
+    } else {
+        utq_prep_dense_smem_bf16<8>(x, signs, rot, K_TILE, K_TILE, 1, warp, lane);
+    }
+    __syncthreads();
+    acc[warp][lane] = utq_dot_fixed<10, K_TILE / 256>(src, lut, blk, lane, rotated + warp * (K_TILE / 64));
+    __syncthreads();
+    if (warp == 0) {
+        float sum = (acc[0][lane] + acc[1][lane]) + (acc[2][lane] + acc[3][lane]);
+        sum += (acc[4][lane] + acc[5][lane]) + (acc[6][lane] + acc[7][lane]);
+        if constexpr (K_TILE == 1024) {
+            partial[(static_cast<size_t>(split) * desc.total_n_rt + rt) * 32 + lane] = sum;
+        } else {
+            const float* scales;
+            uint32_t col, n, local;
+            utq_resolve_fused_epilogue(desc, rt, scales, col, n, local);
+            const uint32_t row = local * 32 + lane;
+            if (row < n) {
+                const float y = (sum * LUT_UNIT_SCALE) * __ldg(scales + row);
+                output[col + row] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+            }
+        }
+    }
+}
+
+// One routed token, eight slots. The gate and up projections each have two
+// K splits in separate planes. Down uses one. Preserve the left-to-right
+// warp sum of the expert kernels, which differs from the dense reduction.
+// R=0 shares one CTA-uniform router for all per-expert cb0/cb2 mixes.
+// Keep at least 24 warps resident on Ampere and 16 on newer devices.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ <= 860
+static constexpr int utq_moe128_min_warps = 24;
+#else
+static constexpr int utq_moe128_min_warps = 16;
+#endif
+template <bool DOWN, uint32_t R = 8u>
+__global__ void __launch_bounds__(DOWN ? 128 : 256, utq_moe128_min_warps / (DOWN ? 4 : 8))
+utq_moe128_kernel(
+    const uint32_t* __restrict__ w, const uint32_t* __restrict__ up, const float* __restrict__ scales,
+    const uint32_t* __restrict__ ids, unsigned experts, const uint16_t* __restrict__ x,
+    const float* __restrict__ act, const uint32_t* __restrict__ signs, const int8_t* __restrict__ table,
+    float* __restrict__ result, const uint8_t* __restrict__ expert_rate_cb = nullptr,
+    const uint64_t* __restrict__ expert_word_off = nullptr, const int8_t* __restrict__ lut2 = nullptr,
+    uint32_t write_oob_zero = 1u
+) {
+    constexpr unsigned NW = DOWN ? 4 : 8;
+    constexpr unsigned N = DOWN ? 2048 : 512;
+    constexpr unsigned K = DOWN ? 512 : 2048;
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const unsigned rt = blockIdx.x, slot = blockIdx.y, z = blockIdx.z;
+    const unsigned row = rt * 32 + lane;
+    const unsigned e = ids[slot], dst = (z * 8 + slot) * N + row;
+    if (e >= experts) {
+        if (warp == 0 && write_oob_zero) result[dst] = 0.f;
+        return;
+    }
+    const unsigned blk = (z & 1u) * NW + warp;
+    __shared__ uint4 rotated[NW][16];
+    __shared__ float acc[NW][32];
+    auto* rot = reinterpret_cast<__nv_bfloat16*>(rotated[warp]);
+    if constexpr (DOWN)
+        utq_prep_f32_row_smem_bf16<1>(act + slot * K + blk * 128, signs + blk * 4, rot, 128, 0, lane);
+    else
+        utq_prep_dense_smem_bf16<1>(x + blk * 128, signs + blk * 4, rot, 128, 128, 1, 0, lane);
+    const auto* weights = (!DOWN && z >= 2) ? up : w;
+    auto run = [&](auto pair) {
+        constexpr unsigned tag = decltype(pair)::value;
+        constexpr unsigned cb = tag >> 4, rate = tag & 15u;
+        constexpr size_t stride_rt = (K / 64) * UtqLmHalf<rate>::GRP_STRIDE;
+        const size_t base = R == 0u ? size_t(expert_word_off[e]) : size_t(e) * (N / 32) * stride_rt;
+        const auto* src = weights + base + rt * stride_rt;
+        auto& lut = utq_decode_shared<UtqLutSmem<cb>>();
+        lut.load((R == 0u && cb == 2u) ? lut2 : table, threadIdx.x);
+        __syncthreads();
+        // Keep the common boundary fully unrolled. Other mixed rates reuse
+        // one group of instructions without rounding the running sums.
+        constexpr int step = (R != 0u || rate == 7u || rate == 8u) ? 4 : 2;
+        acc[warp][lane] = utq_dot_fixed<rate, 4, step>(src, lut, blk, lane, rotated[warp]);
+    };
+    if constexpr (R == 0u) {
+        utq_route_pair<5u>(e, experts, expert_rate_cb, run);
+    } else {
+        constexpr unsigned tag = R < 8u ? R : (0x20u | R);
+        run(std::integral_constant<uint32_t, tag>{});
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float sum = DOWN ? acc[0][lane] : 0.0f;
+        #pragma unroll
+        for (unsigned i = DOWN ? 1 : 0; i < NW; ++i) sum += acc[i][lane];
+        if constexpr (DOWN) sum *= __ldg(scales + size_t(e) * N + row) * LUT_UNIT_SCALE;
+        result[dst] = sum;
+    }
+}
+
+// One block per 64 columns. Skip invalid slots before reading their values.
+static __global__ void utq_reduce8_kernel(
+    const float* __restrict__ slots, const float* __restrict__ weights, const uint32_t* __restrict__ ids,
+    uint16_t* __restrict__ out, unsigned experts
+) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        if (ids[i] < experts) sum = fmaf(slots[i * 2048 + col], weights[i], sum);
+    }
+    out[col] = __bfloat16_as_ushort(__float2bfloat16_rn(sum));
+}
+
+
 // Deterministic Pass-2 Split-K reduction writing directly to strided BF16 output with orig_n crop.
 static __global__ void __launch_bounds__(256) utq_dense_splitk_reduce_bf16_kernel(
     UtqFusedDenseDesc         desc,
@@ -2706,7 +2989,7 @@ __global__ void __launch_bounds__(128) utq_embed_lookup_bf16_kernel(
 ) {
     constexpr uint32_t k_odd  = (RATE_X2 + 1u) >> 1;
 
-    __shared__ UtqLutSmem<CB_ID> s_lut;
+    __shared__ UtqLutSmem<CB_ID, true> s_lut;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     s_lut.load(d_lut_i8, tid);
     __syncthreads();
@@ -2813,7 +3096,7 @@ __global__ void __launch_bounds__(128) utq_dequant_canonical_bf16_kernel(
     constexpr bool TWO_WORD = (RATE_X2 == 2u || RATE_X2 == 3u || RATE_X2 == 4u ||
                                RATE_X2 == 5u || RATE_X2 == 6u || RATE_X2 == 8u);
 
-    __shared__ UtqLutSmem<CB_ID> s_lut;
+    __shared__ UtqLutSmem<CB_ID, true> s_lut;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     s_lut.load(d_lut_i8, tid);
     __syncthreads();
@@ -2897,7 +3180,7 @@ __global__ void __launch_bounds__(128) utq_dequant_canonical_bf16_kernel(
 // ============================================================================
 // 6. ROOFLINE FUSED MoE DECODE KERNELS (0-ULP deterministic, 0B spills)
 //    - `utq_moe_decode_gu_swiglu_kernel`: fuses gate + up + SwiGLU epilogue into
-//      1 launch (8 warps/CTA, compact UtqLutSmem, 2x X_rot reuse, shared-token
+//      1 launch (8 warps/CTA, signed UtqLutSmem, 2x X_rot reuse, shared-token
 //      X_rot indexing, in-kernel OOB expert_id guard, adaptive Split-K).
 //    - `utq_moe_decode_down_kernel`: 4-warp RPT=2 (64 rows/CTA) down_proj decode
 //      with UtqLutSmem, 2x d_drot reuse, in-kernel OOB guard, adaptive Split-K.
@@ -3101,7 +3384,8 @@ __device__ __forceinline__ void utq_moe_decode_gu_swiglu_cta(
 }
 
 template <uint32_t CB_ID, uint32_t RATE_X2, bool FUSE_PREP = false>
-__global__ void __launch_bounds__(256, RATE_X2 == 0 ? 3 : 4) utq_moe_decode_gu_swiglu_kernel(
+__global__ void __launch_bounds__(256, RATE_X2 == 0 ? 3 : utq_decode_min_blocks<RATE_X2>)
+utq_moe_decode_gu_swiglu_kernel(
     const uint32_t*      __restrict__ words_gate, // [E, I/32, H/8, ...] or flat per-expert
     const float*         __restrict__ srow_gate,  // [E, I]
     const uint32_t*      __restrict__ words_up,   // [E, I/32, H/8, ...] or flat per-expert

@@ -6,12 +6,14 @@ import importlib.util
 import pathlib
 from typing import Any
 
-from .._core.model_specs import is_mtp_key, is_visual_key
+from .._core.model_specs import is_mtp_key
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR, OverlayBase
 from .._core.paths import read_safetensors_header, require_safe_rel_path
 from .aux_bind import bind_mlx_aux_passthrough
 from .deepseek_v41 import load_safetensors_selected_mlx, patch_ds41_vlm_utq_modules, prepare_mlx_engram_offload
 from .ds41_engram_resolve import attach_external_mlx_engram
+from .mla_absorb import mla_parent, split_mla_kv_b
+from .module_paths import has_visual_modules, is_visual_prefix
 from .ple_fp8 import prepare_mlx_ple_offload
 from .skeleton import (
     _apply_mlx_base_quantization,
@@ -77,6 +79,7 @@ def _load_sanitized_passthrough(
     config: dict[str, Any],
     raw_cfg: dict[str, Any],
     use_vlm: bool,
+    skel_has_visual: bool,
     vlm_model_class: Any,
     vlm_model_config: Any,
     out_dtype: Any,
@@ -165,6 +168,11 @@ def _load_sanitized_passthrough(
 
     # Additive `int8_gs64` linears bind directly; `nf4_mtp_gs64` dequantizes only for MTP-owning skeletons.
     aux_param_keys = bind_mlx_aux_passthrough(model, raw_passthrough, utq_cfg, out_dtype) if overlay is None else set()
+    # Drop visual passthrough tensors before native sanitize() on text-only skeletons.
+    # Leave source key prefixes intact so VLM sanitizers run their own conversions.
+    for key in list(raw_passthrough):
+        if not skel_has_visual and is_visual_prefix(key):
+            del raw_passthrough[key]
     i8_dt, u8_dt = getattr(mx, "int8", None), getattr(mx, "uint8", None)
     for k, v in raw_passthrough.items():
         stem = k.removesuffix(".weight").removesuffix(".scale")
@@ -187,6 +195,35 @@ def _load_sanitized_passthrough(
             dict(model.sanitize(raw_passthrough)) if hasattr(model, "sanitize") else dict(raw_passthrough)
         )
     raw_passthrough.clear()
+
+    # Some sanitizers preserve the source wrapper or the attention gate spelling.
+    for key in list(sanitized_passthrough):
+        prefix, dot, suffix = key.rpartition(".")
+        if not dot or _get_mlx_submodule(model, prefix) is not None:
+            continue
+        path = _resolve_mlx_module_path(model, prefix)
+        if path is not None:
+            dest = f"{path}.{suffix}"
+            if dest in sanitized_passthrough:
+                raise ValueError(f"Duplicate passthrough weights for {dest!r}")
+            sanitized_passthrough[dest] = sanitized_passthrough.pop(key)
+
+    # Absorb any unquantized kv_b_proj left after sanitize() (e.g. wrapper-aliased sources).
+    for key in list(sanitized_passthrough):
+        if not key.endswith(".kv_b_proj.weight"):
+            continue
+        prefix = key[: -len(".weight")]
+        if f"{prefix}.scales" in sanitized_passthrough:
+            continue
+        parent = mla_parent(model, prefix)
+        if parent is None:
+            continue
+        qk_key, wv_key = f"{parent}.embed_q.weight", f"{parent}.unembed_out.weight"
+        if qk_key in sanitized_passthrough or wv_key in sanitized_passthrough:
+            raise ValueError(f"Duplicate passthrough weights for {parent!r} MLA projections")
+        wk, wv = split_mla_kv_b(mx, model, parent, sanitized_passthrough.pop(key))
+        sanitized_passthrough[qk_key] = wk
+        sanitized_passthrough[wv_key] = wv
 
     # Run superseded-key filtering defensively in BOTH complete and overlay modes
     sanitized_passthrough = {
@@ -245,17 +282,20 @@ def _validate_and_load_passthrough(
     mdir: pathlib.Path,
     sanitized_passthrough: dict[str, Any],
     loaded_param_keys: set[str],
+    *,
+    skel_has_visual: bool | None = None,
 ) -> None:
     from mlx.utils import tree_flatten
 
     expected_params = {k: v for k, v in tree_flatten(model.parameters()) if k not in loaded_param_keys}
-    skel_has_visual = any(is_visual_key(k) for k in expected_params)
+    if skel_has_visual is None:
+        skel_has_visual = has_visual_modules(model)
     skel_has_mtp = any(is_mtp_key(k) for k in expected_params)
     if not skel_has_visual or not skel_has_mtp:
         sanitized_passthrough = {
             k: v
             for k, v in sanitized_passthrough.items()
-            if (skel_has_visual or not is_visual_key(k)) and (skel_has_mtp or not is_mtp_key(k))
+            if (skel_has_visual or not is_visual_prefix(k)) and (skel_has_mtp or not is_mtp_key(k))
         }
     missing = sorted(set(expected_params) - set(sanitized_passthrough))
     if missing:

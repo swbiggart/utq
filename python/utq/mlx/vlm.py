@@ -9,23 +9,20 @@ All third-party imports (`mlx_vlm`, `uvicorn`) remain strictly lazy so `import u
 from __future__ import annotations
 
 import functools
-import importlib
 import importlib.util
-import inspect
 import json
 import pathlib
 import sys
 import threading
 from typing import Any, Iterator
 
-from .._core.env import temporary_env
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR
 from .._core.paths import assert_contained_file
 from . import linear as _mlx_linear_mod
-from ._state import _pkg
+from ._vlm_server import run_mlx_vlm_server
 from .exact_verify import utq_exact_verify_linear, utq_exact_verify_linears
 from .siblings import _run_c1_fused_linears_direct, _sibling_fusion_scope
-from .skeleton import _resolve_model_dir, _resolve_vlm_model_class
+from .skeleton import _resolve_vlm_model_class
 
 _OVERLAY_SUBDIRS = (OVERLAY_BUNDLED_SUBDIR,)
 _VERIFY_HOOK_LOCK = threading.Lock()
@@ -460,130 +457,6 @@ def iter_mlx_vlm_generate(
         temperature=temperature,
         top_p=top_p,
     )
-
-
-def run_mlx_vlm_server(
-    args: Any,
-    *,
-    model_ref: str,
-    port: int,
-) -> int:
-    """Serve a `utq.v1` VLM checkpoint via `mlx_vlm.server` with UTQ loader interception."""
-    from .._cli_util import CliUsageError
-
-    # Validate options that mlx_vlm.server does not support so policies (especially CORS) are never silently ignored.
-    if getattr(args, "allowed_origins", None):
-        raise CliUsageError(
-            "--allowed-origins is not supported with the mlx_vlm server backend "
-            "(use --backend mlx_lm or a reverse proxy to enforce explicit CORS origin policies)"
-        )
-    unsupported: list[str] = []
-    if getattr(args, "chat_template", ""):
-        unsupported.append("--chat-template")
-    if bool(getattr(args, "use_default_chat_template", False)):
-        unsupported.append("--use-default-chat-template")
-    if str(getattr(args, "chat_template_args", "{}") or "{}").strip() not in ("", "{}"):
-        unsupported.append("--chat-template-args")
-    if unsupported:
-        raise CliUsageError(
-            f"{', '.join(unsupported)} not supported with the mlx_vlm server backend"
-        )
-
-    _require_mlx_vlm()
-    import uvicorn
-    from mlx_vlm import server as vlm_server
-
-    pkg = _pkg()
-    load_targets: list[tuple[Any, Any]] = []
-    try:
-        gen_mod: Any = importlib.import_module("mlx_vlm.server.generation")
-    except Exception:
-        gen_mod = None
-    for mod in (vlm_server, gen_mod):
-        if mod is not None and callable(getattr(mod, "load", None)):
-            load_targets.append((mod, getattr(mod, "load")))
-    if not load_targets:
-        vlm_utils = _require_mlx_vlm()
-        load_targets.append((vlm_utils, vlm_utils.load))
-    orig_load = load_targets[0][1]
-    base_dir_arg, engram_dir_arg = getattr(args, "base_dir", None), getattr(args, "engram_dir", None)
-    allow_unverified = bool(getattr(args, "allow_unverified_base", False))
-    revision_arg = getattr(args, "revision", None)
-    materialize_emb = bool(getattr(args, "materialize_embedding", False))
-    trc_default = bool(getattr(args, "trust_remote_code", False))
-
-    def _utq_vlm_load(
-        path_or_hf_repo: str, adapter_path: str | None = None, *pos_args: Any, **kw: Any
-    ) -> tuple[Any, Any]:
-        if adapter_path is not None:
-            return orig_load(path_or_hf_repo, adapter_path=adapter_path, *pos_args, **kw)
-        mdir = _resolve_model_dir(path_or_hf_repo, revision=revision_arg)
-        utq_cfg = assert_contained_file(
-            mdir, "utq_config.json", "model utq_config.json", allowed_snapshot_subdirs=_OVERLAY_SUBDIRS
-        )
-        if utq_cfg is None:
-            return orig_load(path_or_hf_repo, adapter_path=adapter_path, *pos_args, **kw)
-        trc = bool(kw.get("trust_remote_code", trc_default))
-        rev = revision_arg if revision_arg is not None else kw.get("revision")
-        return pkg.load(
-            mdir,
-            base_dir=base_dir_arg,
-            engram_dir=engram_dir_arg,
-            allow_unverified_base=allow_unverified,
-            revision=rev,
-            trust_remote_code=trc,
-            materialize_embedding=materialize_emb,
-            backend="mlx_vlm",
-        )
-
-    missing = object()
-    orig_srv_default = getattr(vlm_server, "DEFAULT_MODEL_PATH", missing)
-    orig_gen_default = getattr(gen_mod, "DEFAULT_MODEL_PATH", missing) if gen_mod is not None else missing
-    rt_mod: Any = None
-    orig_rt_config: Any = missing
-    rt_config_set = False
-    env_updates = {
-        "MLX_TRUST_REMOTE_CODE": "true" if trc_default else "false",
-        "PREFILL_STEP_SIZE": str(int(args.prefill_step_size)),
-        "MLX_VLM_PRELOAD_MODEL": model_ref,
-    }
-    try:
-        for mod, _ in load_targets:
-            setattr(mod, "load", _utq_vlm_load)
-        vlm_server.DEFAULT_MODEL_PATH = model_ref
-        if gen_mod is not None and hasattr(gen_mod, "DEFAULT_MODEL_PATH"):
-            gen_mod.DEFAULT_MODEL_PATH = model_ref
-        with temporary_env(env_updates):
-            try:
-                rt_mod = importlib.import_module("mlx_vlm.server.runtime")
-                rc_mod = importlib.import_module("mlx_vlm.server.runtime_config")
-                if hasattr(rt_mod, "runtime") and hasattr(rc_mod, "RuntimeConfig"):
-                    orig_rt_config = getattr(rt_mod.runtime, "config", missing)
-                    rt_mod.runtime.config = rc_mod.RuntimeConfig.from_env()
-                    rt_config_set = True
-            except Exception:
-                pass
-            upd_fn = getattr(vlm_server, "update_runtime_settings", None)
-            if callable(upd_fn) and not inspect.iscoroutinefunction(upd_fn):
-                upd_fn(trust_remote_code=trc_default, prefill_step_size=int(args.prefill_step_size))
-            uvicorn.run(vlm_server.app, host=str(args.host), port=int(port), log_level=str(args.log_level).lower())
-    finally:
-        for mod, orig_fn in load_targets:
-            setattr(mod, "load", orig_fn)
-        if orig_srv_default is missing:
-            if hasattr(vlm_server, "DEFAULT_MODEL_PATH"):
-                delattr(vlm_server, "DEFAULT_MODEL_PATH")
-        else:
-            vlm_server.DEFAULT_MODEL_PATH = orig_srv_default
-        if gen_mod is not None and orig_gen_default is not missing:
-            gen_mod.DEFAULT_MODEL_PATH = orig_gen_default
-        if rt_config_set and rt_mod is not None and hasattr(rt_mod, "runtime"):
-            if orig_rt_config is missing:
-                if hasattr(rt_mod.runtime, "config"):
-                    delattr(rt_mod.runtime, "config")
-            else:
-                rt_mod.runtime.config = orig_rt_config
-    return 0
 
 
 __all__ = [

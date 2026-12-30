@@ -16,6 +16,7 @@ from typing import Any
 
 from .._cli_util import CliUsageError
 from .._core.env import env_str
+from . import doctor_model
 from .._ple_policy import linux_host_ram_gib, resolve_vllm_ple_mmap
 
 # Published Qwen4-35B-A3B checkpoint slots (exact verified footprints from docs/hardware-guide.md).
@@ -89,10 +90,9 @@ PUBLISHED_SLOTS: tuple[dict[str, Any], ...] = (
 )
 
 _VERIFIED_SMS = frozenset({"sm_80", "sm_86", "sm_89", "sm_90", "sm_120"})
-_WHEEL_COMPILED_SMS = frozenset({"sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"})
+_WHEEL_COMPILED_SMS = frozenset({"sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120", "sm_121"})
 _COMPAT_CUBIN_SMS = frozenset({"sm_103"})
-_SOURCE_JIT_SMS = frozenset({"sm_121"})
-_SUPPORTED_SMS = _WHEEL_COMPILED_SMS | _COMPAT_CUBIN_SMS | _SOURCE_JIT_SMS
+_SUPPORTED_SMS = _WHEEL_COMPILED_SMS | _COMPAT_CUBIN_SMS
 _NF4_PLE_TABLE_GIB = 10.13
 _PINNED_PLE_HOST_RSS_GIB = 15.0
 _MMAP_PLE_HOST_RSS_GIB = 4.0
@@ -140,6 +140,20 @@ def _probe_vllm_plugin_registered() -> bool:
         return False
 
 
+def _unified_memory_gib(device_id: int) -> float:
+    """Prefer CUDA's view of shared memory, then the Linux host memory counters."""
+    try:
+        import torch
+
+        size = torch.cuda.get_device_properties(device_id).total_memory
+        if size > 0:
+            return round(size / (1 << 30), 2)
+    except Exception:
+        pass  # Torch is optional and may be installed without CUDA support.
+    total, available = linux_host_ram_gib()
+    return total or available or 0.0
+
+
 def _detect_nvidia_gpus() -> list[dict[str, Any]]:
     if not shutil.which("nvidia-smi"):
         return []
@@ -153,17 +167,21 @@ def _detect_nvidia_gpus() -> list[dict[str, Any]]:
     if not out:
         return []
     gpus: list[dict[str, Any]] = []
-    for line in out.splitlines():
+    for device_id, line in enumerate(out.splitlines()):
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 4:
             continue
+        cc = parts[2].replace(".", "")
+        sm = f"sm_{cc}" if cc.isdigit() else parts[2]
+        gpu: dict[str, Any] = {"name": parts[0], "sm": sm, "driver": parts[3]}
         try:
             vram_gib = round(float(parts[1]) / 1024.0, 2)
         except ValueError:
             vram_gib = 0.0
-        cc = parts[2].replace(".", "")
-        sm = f"sm_{cc}" if cc.isdigit() else parts[2]
-        gpus.append({"name": parts[0], "vram_gib": vram_gib, "sm": sm, "driver": parts[3]})
+            if parts[1].upper() in ("[N/A]", "N/A") and (sm == "sm_121" or "GB10" in parts[0].upper()):
+                gpu["unified_memory"] = True
+                vram_gib = _unified_memory_gib(device_id)
+        gpus.append({**gpu, "vram_gib": vram_gib})
     return gpus
 
 
@@ -194,6 +212,7 @@ def detect_hardware(
     vram_gib: float | None = None,
     ram_gib: float | None = None,
     sm_override: str | None = None,
+    profile: dict | None = None,
 ) -> dict[str, Any]:
     """Collect local GPU, RAM, runtime, and disk telemetry without downloading weights."""
     sys_name = platform.system()
@@ -246,17 +265,15 @@ def detect_hardware(
                 "vllm_plugin_registered": _probe_vllm_plugin_registered(),
                 "cublas_grouped_prefill_lib": cublas_lib,
                 "nvcc_present": shutil.which("nvcc") is not None,
-                "ple_mmap_env": env_str("UTQ_VLLM_PLE_MMAP") or "auto",
             }
         )
+        if gpu0.get("unified_memory"):
+            info["unified_memory"] = True
+            info["warnings"].append("CPU and GPU share memory. Reserve host RAM when sizing the KV cache.")
         if eff_sm and eff_sm != "unknown":
             if eff_sm not in _SUPPORTED_SMS:
                 info["warnings"].append(
                     f"Compute capability {eff_sm} is below Ampere (sm_80) or unsupported by UTQ CUDA kernels."
-                )
-            elif eff_sm in _SOURCE_JIT_SMS:
-                info["warnings"].append(
-                    f"{eff_sm} compiles from source via sdist + nvcc JIT (not in the x86_64 wheel fatbin)."
                 )
             elif eff_sm in _COMPAT_CUBIN_SMS:
                 info["warnings"].append(
@@ -264,10 +281,12 @@ def detect_hardware(
                 )
             elif eff_sm not in _VERIFIED_SMS:
                 info["warnings"].append(
-                    f"{eff_sm} is compiled into the x86_64 wheel fatbin but not yet hardware-verified on physical "
-                    "silicon for K=2; run `utq bench` after launch."
+                    f"{eff_sm} is bundled in the CUDA wheel. Physical hardware verification for K=2 is pending. "
+                    "Run `utq bench` after launch."
                 )
-        if eff_ram is not None and eff_ram < 24.0:
+        if profile is None or profile["has_ple"]:
+            info["ple_mmap_env"] = env_str("UTQ_VLLM_PLE_MMAP") or "auto"
+        if profile is None and eff_ram is not None and eff_ram < 24.0:
             info["warnings"].append(
                 f"Host RAM is {eff_ram:.1f} GiB (< 24 GiB); pinned NF4 PLE needs ~{_PINNED_PLE_HOST_RSS_GIB:.0f} GiB "
                 "RSS. UTQ auto-enables disk-backed mmap NF4 PLE "
@@ -277,10 +296,15 @@ def detect_hardware(
             info["warnings"].append("No NVIDIA GPU detected via nvidia-smi; pass --vram-gib to size another host.")
         if sys_name == "Linux" and vllm_ver is None and vram_gib is None:
             info["warnings"].append("vLLM not installed in this environment (required for NVIDIA serving).")
-        if sys_name == "Linux" and cublas_lib is None and gpus:
+        moe = profile is None or profile["family"] in ("moe_3matrix", "mla_moe", "hybrid_gdn_ple")
+        if sys_name == "Linux" and cublas_lib is None and gpus and moe:
             info["warnings"].append(
                 "libcublas.so.{13,12} not found on dynamic library path; long MoE prefill will use fused TC fallback."
             )
+        if sys_name == "Linux" and vram_gib is None and (profile is None or profile["has_gdn"]):
+            from .gdn_preflight import probe_gdn_runtime
+            info["gdn_kernels"] = probe_gdn_runtime(sm=eff_sm)
+            info["warnings"].extend(info["gdn_kernels"]["warnings"])
     else:
         manual_mac = (ram_gib is not None) or not is_apple
         mac = _detect_macos_hw() if not manual_mac else {"chip": "Apple Silicon (manual)", "ram_gib": None}
@@ -310,7 +334,7 @@ def detect_hardware(
                 'Neither oMLX nor mlx-lm is installed; install oMLX 0.8.7 or `pip install "utq[mlx,vlm]"`.'
             )
 
-    if disk_free_gib < 28.0:
+    if profile is None and disk_free_gib < 28.0:
         info["warnings"].append(
             f"Only {disk_free_gib:.1f} GiB free on current volume; complete Qwen4 checkpoints need 22–34 GiB."
         )
@@ -481,63 +505,6 @@ def recommend_for_hardware(hw: dict[str, Any], *, lm_only: bool = False) -> dict
     }
 
 
-def _render_doctor_text(hw: dict[str, Any], rec: dict[str, Any]) -> str:
-    lines: list[str] = ["UTQ Hardware & Runtime Doctor (zero-download pre-flight)", ""]
-    if hw["platform"] == "cuda":
-        lines.append(f"  Platform:   NVIDIA CUDA ({hw['os']} {hw['arch']}, Python {hw['python']})")
-        gpu_desc = f"{hw['gpu_name']} ({hw['vram_gib']:.1f} GiB VRAM, {hw['sm']}, driver {hw['driver']})"
-        lines.append(f"  GPU:        {gpu_desc}")
-        ram_s = f"{hw['host_ram_gib']:.1f} GiB" if hw.get("host_ram_gib") is not None else "unknown"
-        ple_mode = "mmap ~4 GiB RSS" if rec["use_ple_mmap"] else "pinned ~15 GiB RSS"
-        lines.append(f"  Host RAM:   {ram_s} (NF4 PLE table {rec['ple_table_gib']:.1f} GiB; mode: {ple_mode})")
-        cublas_s = hw.get("cublas_grouped_prefill_lib") or "not found (fused TC fallback)"
-        lines.append(f"  cuBLAS:     {cublas_s}")
-        vllm_s = hw.get("vllm_version") or "not installed"
-        plug_s = "yes" if hw.get("vllm_plugin_registered") else "no"
-        lines.append(f"  vLLM:       {vllm_s} (utq plugin registered: {plug_s})")
-    else:
-        lines.append(f"  Platform:   Apple Silicon ({hw['chip']}, Python {hw['python']})")
-        ram_s = f"{hw['ram_gib']:.1f} GiB" if hw.get("ram_gib") is not None else "unknown"
-        wl, sw = hw.get("wired_limit_mb"), hw.get("swap_used_mb")
-        lines.append(f"  Memory:     {ram_s} unified (wired_limit_mb={wl}, swap={sw} MiB)")
-        omlx_s = "installed" if hw.get("omlx_installed") else "missing"
-        mlx_lm_s = hw.get("mlx_lm_version") or "missing"
-        mlx_vlm_s = hw.get("mlx_vlm_version") or "missing"
-        lines.append(f"  Runtimes:   oMLX={omlx_s}, mlx-lm={mlx_lm_s}, mlx-vlm={mlx_vlm_s}")
-    lines.append(f"  Disk free:  {hw['disk_free_gib']:.1f} GiB")
-
-    if hw["warnings"]:
-        lines.append("")
-        lines.append("Warnings:")
-        for w in hw["warnings"]:
-            lines.append(f"  - {w}")
-
-    lines.append("")
-    lines.append("Published Qwen4-35B-A3B Checkpoint Fit:")
-    if hw["platform"] == "cuda":
-        lines.append(f"  {'Checkpoint':<14} {'GPU Non-PLE':>11} {'Disk':>8} {'Est KV':>8}  Status")
-        for s in rec["slots"]:
-            lines.append(
-                f"  {s['slug']:<14} {s['non_ple_gib']:>8.2f} GiB {s['disk_gib']:>5.1f} GiB "
-                f"{s['est_kv_gib']:>5.1f} GiB  {s['status']}"
-            )
-    else:
-        lines.append(f"  {'Checkpoint':<14} {'Non-PLE':>11} {'Disk':>8}  Status")
-        for s in rec["slots"]:
-            lines.append(f"  {s['slug']:<14} {s['non_ple_gib']:>8.2f} GiB {s['disk_gib']:>5.1f} GiB  {s['status']}")
-
-    lines.append("")
-    if rec["recommended"]:
-        lines.append(f"Recommended: {rec['recommended']['repo']}")
-        lines.append(f"  Quick serve: {rec['serve_command']}")
-        lines.append(f"  Direct cmd:  {rec['raw_command']}")
-        if rec.get("mix_hint"):
-            lines.append(f"  Custom mix:  {rec['mix_hint']}")
-    else:
-        lines.append("Recommended: none of the published Qwen4-35B-A3B slots fit this memory budget.")
-    return "\n".join(lines)
-
-
 def _cmd_doctor(args: argparse.Namespace) -> int:
     plat = str(args.platform)
     ram_gib = args.ram_gib
@@ -549,18 +516,32 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     for label, val in (("--vram-gib", args.vram_gib), ("--ram-gib", ram_gib)):
         if val is not None and float(val) <= 0.0:
             raise CliUsageError(f"{label} must be > 0, got {val}")
+    profile = doctor_model.inspect_model_target(args.model) if args.model is not None else None
     hw = detect_hardware(
         platform_override=plat,
         vram_gib=args.vram_gib,
         ram_gib=ram_gib,
-        sm_override=args.sm,
+        sm_override=args.sm, profile=profile,
     )
-    rec = recommend_for_hardware(hw, lm_only=bool(args.lm_only))
-    payload = {"ok": True, "hardware": hw, "recommendation": rec}
+    readiness = {name: _pkg_version(name) for name in ("vllm", "transformers", "mlx-lm", "mlx-vlm", "omlx")}
+    readiness["utq.hf"] = readiness["transformers"] if _pkg_version("torch") and _pkg_version("safetensors") else None
+    payload = {"ok": True, "hardware": hw, "runtime_readiness": readiness}
+    if profile is not None:
+        rec = doctor_model.recommend_model(hw, profile, args.lm_only, _CUDA_RUNTIME_OVERHEAD_GIB)
+        payload["model_profile"] = profile
+    else:
+        rec = recommend_for_hardware(hw, lm_only=bool(args.lm_only))
+        payload["multi_family_examples"] = doctor_model.EXAMPLES
+    payload["recommendation"] = rec
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        print(_render_doctor_text(hw, rec))
+        print("Runtime packages: " + ", ".join(f"{k}={v or 'missing'}" for k, v in readiness.items()))
+        if profile is not None:
+            print(doctor_model.render_model(profile, hw, rec))
+        else:
+            print("Inspect a model:", *doctor_model.EXAMPLES.values(), sep="\n  ")
+            print(doctor_model.render_published(hw, rec))
     return 0
 
 
@@ -571,16 +552,18 @@ def register_doctor_parser(sub: argparse._SubParsersAction) -> None:
         help="Inspect local hardware/runtime readiness and recommend a fitting checkpoint",
         description=(
             "Inspect NVIDIA CUDA or Apple Silicon hardware, host RAM, cuBLAS/vLLM/oMLX readiness, "
-            "and recommend the best-fitting published checkpoint without downloading weights."
+            "and size a local checkpoint or Hub repo without downloading weights."
         ),
         epilog=(
             "Examples:\n"
             "  utq doctor\n"
+            "  utq doctor ./model-utq --json\n"
             "  utq doctor --vram-gib 24 --ram-gib 16 --sm sm_86\n"
             "  utq doctor --mac-ram-gib 48 --json"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("model", nargs="?", default=None, metavar="MODEL", help="Checkpoint directory or Hub repo ID")
     p.add_argument("--platform", choices=("auto", "cuda", "macos"), default="auto", help="Target hardware platform")
     p.add_argument("--vram-gib", type=float, default=None, help="Override NVIDIA GPU VRAM in GiB for offline sizing")
     p.add_argument("--sm", default=None, help="Override CUDA compute capability (e.g. sm_86, sm_89, sm_120)")

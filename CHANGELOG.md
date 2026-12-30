@@ -15,6 +15,115 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Python package `utq` [0.3.0] - 2026-12-26
+
+### Added
+
+- `--config FILE` launches TOML jobs with CLI overrides. `utq plan` writes `utq.plan.v1` files in TOML or JSON,
+  and `convert`, `quantize`, `calibrate` and `finalize` accept both formats.
+- Roofline CUDA runtime upgrades isolate shared-expert scratch for vLLM CUDA Graphs, extend `launch_moe128` to uniform and mixed codebooks, align active decode byte estimates and planning profiles, and pin local expert hashes during index builds.
+- Tile-aligned dense and vocabulary tensor parallelism (`TP >= 2`) for `utq.vllm` (column-parallel, row-parallel, QKV, merged projections, and padded partial-vocab embeddings/heads).
+- Header-only checkpoint discovery (`utq discover`) and signed local remote-code approvals (`utq approve-code`) enforced across Transformers and MLX CLI loaders, including overlay bases and server backend pins.
+- Vision linear weight quantization (`--vision-bpw`) with strict resume, provenance checks, and explicit text-only evaluation reporting.
+- Multi-GPU `utq index tune --gpus-per-worker` candidate scoring across disjoint CUDA groups and optional trailing MTP layer exclusion.
+- Document-buffered stacked MoE Hessian calibration (`UTQ_MOE_HESSIAN_FLUSH_DOCS`, `UTQ_MOE_HESSIAN_FLUSH_MIB`), VRAM-gated CUDA lookup-table placement (`UTQ_CALIBRATE_NO_PLACE_ON_GPU`), and same-backend shard-pool reuse.
+- CPU-only Hugging Face Space for `utq plan` (`spaces/utq-plan/`, excluded from wheels and sdist).
+- `utq index tune` compares local dense checkpoints or MoE mixes under a measured text-weight cap.
+  It reuses teacher log probabilities and carrier templates, then optionally verifies the selected checkpoint.
+- `utq calibrate` and `utq convert` add `--dataset diverse` with 1,664 text documents and 384 conversations across eight domains.
+  Both commands render JSONL `messages` and optional `tools` with the source tokenizer and preserve tool calls in plain JSON when needed.
+- Routed quantization records per-expert Hessian errors and traffic counts. Exact planning uses these counts by default and allows up to three tiers per layer.
+- The balanced preset uses 128 warmup steps. The default expert shrinkage weight is 50.
+- Hessian capture stops after the requested layers and saves routed accumulators one layer at a time. `--deterministic` fails on unsupported operations.
+- Dense-only carriers pair with compatible expert shards and retain their full size in budget estimates.
+- Corpus loading preserves JSONL records through snapshot links. Publication checks catch array-style credential keys and validate packed per-expert arrays.
+- `utq publish` previews files locally and requires `--confirm` to upload. Repositories default to private.
+  `utq reproduce` checks the conversion recipe, metadata, licenses and shard digests.
+- `utq convert --tiers` shares calibration across budgets. `--source-format` validates FP8 and MXFP4 inputs,
+  and `--low-disk` selects overlay packaging. Hub plans record the source repository and revision.
+- `utq card` accepts `--gpu`, `--tok-s`, `--kv-context` and `--eval-report` for measured results.
+- Teacher-cache reuse requires the zero-swap self-KL floor and validates logit postprocessing.
+- [The vLLM image](docker/Dockerfile.vllm) pins the runtime and package versions.
+  [The runtime matrix](docs/runtime-matrix.md) lists model families and supported runtimes.
+- Linux x86_64 and aarch64 wheels bundle the CUDA encoder, runtime and selector. Native targets include
+  GH200 and GB10. `utq doctor` detects shared memory on GB10 when `nvidia-smi` cannot report VRAM.
+- `utq index plan` and per-expert mixing use exact byte accounting. Large MoE plans use a near-optimal
+  Lagrangian solver. Small plans retain exact dynamic programming.
+- CUDA fuses wide BF16 decode preparation and balances prefill strips. vLLM sizes dequantization
+  workspace from the device L2 cache. `UTQ_CUDA_DEQUANT_WORKSPACE_MIB` accepts 8 to 256 MiB.
+- MLX memory-maps Qwen4 FP8 PLE by default. With mlx-vlm 0.8.5, `UTQ_MLX_RESIDENT_PLE=1` keeps
+  the table in unified memory and adds about 19 GiB to peak MLX allocation for Qwen4-35B-A3B.
+- MLX checks activation support before sparse expert dispatch. oMLX checks fusion compatibility and
+  falls back independently for unsupported operations.
+- Budgeted conversion counts packed INT8 passthrough weights and scales. Router tracing keeps
+  offloaded embedding tables on the host. Layer and projection planning without measured statistics
+  reduces estimated distortion by a factor of four per extra bit per weight.
+- **Fail-closed target coverage and fused dense support (`utq._core.target_coverage`, `utq.calibrate.coverage`):** Rejects incomplete target coverage before encoding across `plan`, `calibrate`, `quantize`, `convert`, `finalize`, and programmatic APIs, reporting exact missing or unrecognized tensor names. Adds intact fused dense matrix conversion (`self_attn.qkv_proj`, `mlp.gate_up_proj`) with explicit sign tags, whole-matrix `--exclude-proj` rules, and `--antithetic-mlp` conflict guards. Reconciles DeepSeek MLA projections across offline header discovery and live calibration, and validates GLM KDA and two-matrix MoE schemas.
+- Stock vLLM and MLX runtimes can load supported split dense, fused dense, three-matrix MoE,
+  hybrid GDN and PLE, and MLA MoE architectures. Qwen4-specific paths require `qwen4_moe` or `qwen4_exp`.
+  `utq.hf.load` requires Transformers 4.45 or later. `utq.hf.register` requires Transformers 5.0 or later.
+- `utq serve` accepts local NemoChonk checkpoints encoded with `--scope dense` when the runtime
+  supports the source-format experts. Quantized two-matrix experts require TensorFold.
+- **Generic CLI sizing, preflight, and integrated evaluation (`utq.cli.doctor_model`, `utq.cli.cmd_serve`, `utq.cli.convert_preflight`):** Replaces hardcoded Qwen4 defaults in `utq doctor` and `utq serve` with header-only sizing from `config.json`, `utq_config.json`, and safetensors headers across local paths and Hub repos (using the shared 128 MiB reader without a 128-shard cap). Adds conversion resource preflight with advisory downgrades for variable-precision flags, `--exclude-prefix`, same-mount shard pools/PLE, and non-16-bit sources, plus `utq convert --eval` with scale and softcap teacher logit reconstruction (`utq.eval.teacher_cache`, `utq.eval.scoring`).
+- **Hugging Face model card metadata (`utq.card.render`):** Emits `library_name: utq` alongside `pipeline_tag: text-generation`, `base_model`, and `base_model_relation: quantized`.
+- **Sequential auxiliary projection and head quantization (`utq.sequential.aux_embed`):** Extends `utq convert --mode sequential` to support `--embed-bpw`, `--lm-head-bpw`, `--dense-bpw`, `:lm_head=`, and `--capture-lm-head-fisher` / Hessian capture via GPU `lm_head` streaming (`utq calibrate --mode sequential` still rejects `--embed-bpw`, `--lm-head-bpw`, and `--capture-lm-head-fisher`), plus `--aux-sim` BF16 auxiliary simulation and multi-GPU deterministic seeding (`CUBLAS_WORKSPACE_CONFIG=:4096:8` restored on exit).
+- **`--preset max`, decoupled gated PV-Tuning, and self-replaying plans:**
+  - Added `--preset max` to `utq convert` (`block_ldl=8`, `warm_steps=128`, `--mode standard`, default `--max-docs 1568`, default `--pv-preset thorough`).
+  - Decoupled `--pv-docs` (default 256), `--pv-discrete-scope`, and `--pv-top-experts` (default 16) from calibration `--max-docs`, with safe in-place PV staging (`.utq-pre-pv.*` / `.utq-pv-cand.*`), `--pv-skip-gate`, strict candidate verification, Stage-1/Stage-2 summary checks (no extra pre-PV end-to-end teacher pass is run automatically), and default preservation of `<output>.pre-pv` on promotion (`--keep-pre-pv` remains accepted as an explicit strict-destination option).
+  - Emitted self-replaying `utq_plan.json` (`plan_format = "utq.plan.v2"`, compatible with `utq.plan.v1` readers) with header-only byte breakdowns (`decoder_bytes`, `non_ple_bytes`, `ple_bytes`, `total_bytes`), sanitized provenance, and live layer-type-aware ETA reporting (`utq.cli.eta_live`).
+- **Finalize-level PLE repackaging (`--repackage-ple`):** Hardlink-based BF16, FP8, and NF4 PLE repackaging with atomic manifest updates and fail-closed guards against mixed non-donor shards and overlapping directories.
+- **Optional `[gdn]` extra and model-aware Triton/FLA preflight checks:** Added Linux Python 3.10+ gated `pip install "utq[gdn]"` (`einops`, `fla-core`, `flash-linear-attention`) and pure-stdlib probing (`utq.cli.gdn_preflight`) surfaced in `utq doctor`, `utq convert`, and `utq tune run` without importing `fla` or aborting on broken optional installs.
+- **FP8 prefill wiring in `utq.vllm` and opt-in `utq.hf` (`utq._core.cuda_fp8`):**
+  - Exposes existing CUDA runtime FP8 E4M3 MoE (`UTQ_MOE_PREFILL_MODE=fp8|auto`, alongside `bf16` and `int8`) and cuBLASLt FP8 E4M3 dense prefill (`UTQ_DENSE_PREFILL_MODE=fp8|auto`, via `utq_cuda_load_dense_bundle_slices` and `utq_cuda_dense_linear_dev` for eager `m > 64`).
+  - Defaults remain off (`VLLM_MOE_FP8_DEFAULT = False`, `VLLM_DENSE_FP8_DEFAULT = False`) because Qwen4 KL deltas exceeded the +0.001 nats default gate; `utq.hf` and `utq eval` stay on BF16 unless explicitly overridden.
+  - `UTQ_VLLM_DETERMINISTIC_BATCH=1`, `VLLM_BATCH_INVARIANT=1`, and `UTQ_CUDA_DENSE_FP8=0` force BF16 for both MoE and dense prefill, overriding explicit `fp8` and mode `4`.
+  - Adds `warm_decode_scratch` preparation and logged post-capture dense stream-mismatch fallback to BF16.
+
+### Verified hardware results
+
+- **Multi-family internal architecture and runtime validation (validation checkpoints encoded at `0a854a541a89`, one 96 GB Blackwell Max-Q GPU, full CUDA Graphs, one request, `max_model_len=2048`; not `0.3.0` model drops).**
+  - Qwen3-8B (split dense, 4.0 bpw, 5.57 GiB): WikiText-2 KL 0.0305, Top-1 93.20%, vLLM 0.15.1 decode 164.2 tok/s, MLX and `utq.hf` verified.
+  - Phi-4 (14B fused dense, 4.0 bpw, 8.28 GiB): WikiText-2 KL 0.0363, Top-1 91.70%, vLLM 0.15.1 decode 82.3 tok/s, MLX and `utq.hf` verified.
+  - Qwen3-Coder-30B-A3B (3-matrix MoE, 4.0 bpw, 15.20 GiB): WikiText-2 KL 0.0245, Top-1 93.77%, vLLM 0.15.1 decode 214.3 tok/s, MLX and `utq.hf` verified.
+  - Muse-Glimmer-1.5-30B (30B dense, 5.0 bpw, 23.28 GiB): WikiText-2 FP64 KL 0.006647 ([0.006379, 0.006935]), Top-1 96.872%, confident flips 0.0044% (2/45,773), ΔPPL +0.42% (6.7142 → 6.7421), vLLM 0.35.0 nightly decode 51.34 tok/s, MLX verified.
+  - Muse-Glimmer-1.5-30B (30B dense, 4.75 bpw, 22.55 GiB): WikiText-2 FP64 KL 0.010188 ([0.009784, 0.010620]), Top-1 96.200%, confident flips 0.0087% (4/45,773), ΔPPL +0.84% (6.7142 → 6.7704).
+
+- **RTX PRO 6000 (sm_120) FP8 vs BF16+cuBLAS op-layer & CUDA-Graph check (`utq.vllm` custom ops over frozen `libutq_cuda_runtime.so`, vLLM 0.35.0rc1.dev1031+g5443de9e9, torch 2.14.0+cu132, Qwen4-35B-A3B `utq.v1` tensors; op-layer check only; no end-to-end Qwen4 serving run in this environment):**
+  - MoE `L000` (`per_expert_bpw`, E=256, H=2048, I=512, topk=8): `m=1` 0.0457 ms BF16 vs 0.0462 ms FP8 (CUDA Graph `m=1` replay diff `0.0`, `fp8_moe_warmed=true`); `m=128` 0.6000 → 0.5058 ms (1.19×); `m=2900` 2.1818 → 1.3322 ms (1.64×); `m=11600` 7.0076 → 4.7180 ms (1.49×).
+  - Dense (`dense_fused_forward_bf16`, 240/240 eager FP8 calls, 0 errors): `L0.in_proj_qkv` `m=128` 0.0557 → 0.0446 ms (1.25×), `m=2900` 0.3664 → 0.2745 ms (1.33×), `m=11600` 1.3350 → 1.0472 ms (1.27×); `L3.q_proj` `m=2900` 0.3664 → 0.2734 ms (1.34×), `m=11600` 1.3361 → 1.0483 ms (1.27×). Smaller `shared_expert` projections (`L0.shared.gate`, `L0.shared.down`) were faster at `m=128` (1.20–1.27×) but slower at `m=2900`/`11600` (e.g. 0.0512 → 0.0599 ms, 0.1232 → 0.1661 ms).
+  - Post-CUDA-Graph-capture fallback and deterministic override: after capturing `m=1` on a non-default stream, default-stream eager `m=2900` caught 1 stream-mismatch error, permanently blocked FP8 on that stream (0 errors on call 2), and matched BF16 (`max_abs_diff=0.0`). `UTQ_VLLM_DETERMINISTIC_BATCH=1` forces BF16 for both MoE and dense prefill.
+- **Qwen4 FP8 vs BF16 KL gate (`utq.hf`, RTX PRO 6000, `bf16_bf16` repeat `max_abs_diff=0.000000`, 0 NaNs):** across the 28 pure non-chat raw `fast_core` rows (`canary_legal`, `canary_literary`, `canary_scientific`, `prose`), `bf16_bf16` averaged 0.083417 nats vs `fp8_bf16` 0.086376 (+0.002959 nats; `KL(bf16 || fp8)` 0.043–0.065), `bf16_fp8` 0.095994 (+0.012577 nats; `KL(bf16 || fp8)` 0.053–0.071), and `fp8_fp8` 0.103183 (+0.019766 nats; `KL(bf16 || fp8)` 0.055–0.089). Both default flags remain `False`.
+- **Apple M5 Ultra MLX parity & microbench (0.00 MB swap, `lane_major` default, Metal 4 NAX):** 4096×4096 4 bpw `M=1` decode `lane_major` vs `canonical` `max_abs_diff=0.000000e+00`, pipelined 75.9 µs/op (110.5 GB/s); `M=128` NAX prefill 0.42 ms/op (10.3 TF/s, `max_abs_diff=0.000000e+00`); `M=1024` NAX prefill 0.87 ms/op (39.4 TF/s).
+- **Multi-GPU `TP >= 2` scope and live serving verification:** Live `vllm/vllm-openai:nightly-x86_64` (`v0.35.0rc1.dev1031+g5443de9e9`, full CUDA Graphs, `max_model_len=4096`, `temperature=0`, 64-token greedy completions, 0 NaNs) passed on the `7d7684ce` Linux CUDA wheel (`c05597651ee3` / source `185d710a87e2`) on NVIDIA RTX PRO 6000 Blackwell Max-Q:
+  - `TP=1`: `Qwen4-35B-A3B` (`4.0 bpw`, `--language-model-only`) — 241.96 / 266.99 tok/s (7s graph capture, 618,496 KV tokens).
+  - `TP=2` (2 GPUs): `Qwen3-8B` (`4.0 bpw`, split dense) — 229.14 / 242.15 tok/s (15s graph capture, 1,014,784 KV tokens); `Qwen3-Coder-30B-A3B` (`4.0 bpw`, 3-matrix MoE) — 162.58 / 248.62 tok/s (16s graph capture, 1,386,496 KV tokens).
+  - Live multi-GPU serving of large MLA/hybrid MoE models (such as GLM-5.3-Flash) remains unverified until dedicated multi-GPU model drops complete.
+
+### Changed
+
+- **PV-Tuning output path:** `--pv-tune` now promotes the tuned checkpoint into `-o` and keeps the original in `<output>.pre-pv`. Version 0.2.0 wrote `<output>-pv`.
+- **Sequential seeds:** `--mode sequential --deterministic` derives a distinct seed per layer, so output differs from 0.2.0.
+- Resume and `--shard-pool` require an exact encoder tag match. Finalization and mixing accept equivalent
+  tags within a backend. Release wheels and the source distribution register both Linux binary tags.
+  The macOS wheel also registers its Metal binary tag.
+- **Sequential safety hardening and preset defaults (`utq.sequential`, `utq.cli`):**
+  - All presets (`fast`, `balanced`, `quality`, and `max`) now default to `--mode standard`, enabling multi-GPU encoding, `--hessian-dir`, and `--shard-pool`.
+  - `--mode sequential` remains available as an experimental opt-in with safe damped defaults (`alpha=0.25`, `alpha_gdn=0.15`, `lambda_rel=0.05` decoupled from `--hessian-damping`, K-scaled hit gate `max(n0, 8*K)`, and per-expert `max_step_rel=0.15` trust-region cap).
+  - Honors `pool_moe_c=False` instead of hard-coded pooling, wires `is_gdn` and `weight_by_routing`, enforces a 1.5× MSE guard on `cross_gram` scale refit, and populates `LayerDiagnostics` telemetry with a low-hit warning.
+- **PV-Tuning throughput (`utq.pv_tuning`):**
+  - Micro-batched captured decoder-layer kwargs (`position_embeddings`, `attention_mask`, `ple_input_ids`, `conv_mask`), warmed the shared memmap BF16 PLE ID cache (`max_rows=524288`, safe fallback on out-of-range IDs), and reused the native encoder handle across layers.
+  - Packed mixed-length PV corpus sequences into uniform token-length windows to avoid singleton micro-batches.
+  - Pre-collated GPU-resident block-wise PV-Tuning chunks bounded by live free CUDA VRAM (including collated tensor kwargs) and kept native teacher output dtype.
+  - Accumulated block-wise MoE gradients on GPU when the training chunk cache is active and vectorized expert norm ranking.
+
+### Fixed
+
+- **Live VRAM micro-batch clamping and cleanup (`utq.pv_tuning`):** Prevented eval and train micro-batch boosting from overriding explicit `--s1-micro-batch` values below 4 or exceeding live free VRAM, reported the real effective batch size in logs and summaries, initialized `prepared_map` before the `try` block so baseline failures release cached tensors, and treated non-`None` tensor `cache` kwargs as unbatchable.
+- **Sequential planning and passthrough tags:** Excluded `linear_attn.out_proj` in sequential budget planning (`utq.allocate.dense_pin`), isolated automatic PLE handling, allowed upstream safetensors format tags on verbatim passthrough shards, and resolved trunk post-layer mixer/norm modules via `layer_pfx` for GPU `lm_head` capture.
+- **Documentation wording:** Updated attribution wording in `THIRD_PARTY_NOTICES.md`, `python/utq/allocate/vram_budget.py`, and the model-card generator (`python/utq/card/render.py`).
+
+---
+
 ## Python package `utq` [0.2.0] - 2026-12-24
 
 ### Added
@@ -39,8 +148,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   - Optional post-quantization `--pv-tune`, `--pv-corpus`, and `--pv-preset` flags on `utq quantize`, `utq calibrate`, and `utq convert`.
 - **Joint dense / embedding / `lm_head` / MoE budget solver in `utq index plan` and `utq mix`:** Exact byte-cap joint allocation via `--joint-dense`, repeatable `--dense-donor`, `--embed-donor`, `--lm-head-donor`, and `--max-rates`, plus 1.0 and 5.5 bpw source compatibility.
 - **Benchmark receipts and verification ([docs/benchmarks/qwen4-35b-a3b.md](docs/benchmarks/qwen4-35b-a3b.md), [docs/verification.md](docs/verification.md)):**
-  - `Qwen4-35B-A3B` 10-domain QuantMark v1.0 `fast_core` (`deployed_nf4_ple`): **8 GB (`7.825 GiB` decoder)** `76.55%` (`0.267258` KL, `+2.81 pts`, 3-way `PROMOTE`, `10/10` domains improved), **12 GB (`11.833 GiB` decoder)** `90.75%` (`0.097074` KL, `+0.48 pts`, 3-way `PROMOTE`, `10/10` domains improved), and **16 GB (`15.853 GiB` decoder)** `94.95%` (`0.051792` KL, pre-PV joint mix retained by the strict 3-way gate).
-  - Apple M5 Ultra Metal 4 verification (up to `642 GB/s` lane-major decode, `+82.8%` vs `v1`, `94.8 TF/s` NAX-64) and CUDA `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120a` zero-spill native verification.
+  - Qwen4-35B-A3B 10-domain QuantMark v1.0 `fast_core` (`deployed_nf4_ple`): **8 GB (7.825 GiB decoder)** 76.55% (0.267258 KL, +2.81 pts, 3-way PROMOTE, 10/10 domains improved), **12 GB (11.833 GiB decoder)** 90.75% (0.097074 KL, +0.48 pts, 3-way PROMOTE, 10/10 domains improved), and **16 GB (15.853 GiB decoder)** 94.95% (0.051792 KL, pre-PV joint mix retained by the strict 3-way gate).
+  - Apple M5 Ultra Metal 4 verification (up to 642 GB/s lane-major decode, +82.8% vs v1, 94.8 TF/s NAX-64) and CUDA sm_80/sm_86/sm_89/sm_90/sm_100/sm_120a zero-spill native verification.
 
 ---
 

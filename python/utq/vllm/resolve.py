@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Checkpoint/prefix resolution, MoE triplet validation, and chunked embedding materializer for `utq.vllm`."""
+"""Checkpoint/prefix resolution and MoE triplet validation for `utq.vllm`."""
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 import re
@@ -11,11 +10,19 @@ from typing import Any
 from .._core.cuda_ops import materialize_embedding_requested
 from .._core.env import env_bool
 from .._core.model_specs import (
-    DEFAULT_FUSED_SUFFIX_MAP, EMBED_PREFIXES, LM_HEAD_PREFIXES,
-    is_mtp_key, is_utq_packed_tensor, is_visual_key, merge_packed_modules_mapping,
+    DEFAULT_FUSED_SUFFIX_MAP as _CORE_FUSED_MAP, EMBED_PREFIXES, LM_HEAD_PREFIXES,
+    is_mtp_key, is_utq_packed_tensor, merge_packed_modules_mapping,
     read_config_tie_word_embeddings, resolve_tied_word_embeddings,
 )
-from ..pack import verify_utq_safetensors
+from .compat import is_vllm_visual
+from .embedding import _materialize_embedding_chunked as _materialize_embedding_chunked
+
+DEFAULT_FUSED_SUFFIX_MAP = {
+    **_CORE_FUSED_MAP,
+    "fused_qkv_a_proj": ("q_a_proj", "kv_a_proj_with_mqa"),
+    "fused_wqa_wkv": ("wq_a", "wkv"),
+    "fused_wkv_wgate": ("wkv", "wgate"),
+}
 
 _UTQ_SKIP_SUFFIXES: tuple[str, ...] = (".trellis", ".trellis_flat", ".expert_bpw_x2", ".expert_codebook_id")
 
@@ -71,6 +78,14 @@ def _prefix_candidates(vllm_prefix: str) -> list[str]:
     _add(vllm_prefix)
     if is_mtp_key(vllm_prefix):
         return out
+    if is_vllm_visual(vllm_prefix):
+        bare = vllm_prefix.removeprefix("model.")
+        root, sep, tail = bare.partition(".")
+        roots = ("vision_encoder", "vision_tower") if root in ("vision_encoder", "vision_tower") else (root,)
+        for name in roots:
+            _add(name + sep + tail)
+            _add("model." + name + sep + tail)
+        return out
     if vllm_prefix.startswith("model.language_model.model."):
         rest = vllm_prefix[len("model.language_model.model.") :]
         _add("model.language_model." + rest)
@@ -92,12 +107,6 @@ def _prefix_candidates(vllm_prefix: str) -> list[str]:
         _add("model.language_model." + rest)
         _add("model." + rest)
         _add(rest)
-    elif vllm_prefix.startswith("model.visual."):
-        rest = vllm_prefix[len("model.visual.") :]
-        _add("visual." + rest)
-    elif vllm_prefix.startswith("visual."):
-        rest = vllm_prefix[len("visual.") :]
-        _add("model.visual." + rest)
     elif vllm_prefix.startswith("model."):
         rest = vllm_prefix[len("model.") :]
         _add("model.language_model." + rest)
@@ -107,6 +116,14 @@ def _prefix_candidates(vllm_prefix: str) -> list[str]:
         _add("model.language_model." + vllm_prefix)
         _add("language_model.model." + vllm_prefix)
         _add("model." + vllm_prefix)
+
+    # Expand only attention gates, never the gated MLP's gate_proj.
+    parent, _, leaf = vllm_prefix.rpartition(".")
+    if parent == "self_attn" or parent.endswith(".self_attn"):
+        alias = {"output_gate_proj": "gate_proj", "gate_proj": "output_gate_proj"}.get(leaf)
+        if alias:
+            for cand in tuple(out):
+                _add(cand.rpartition(".")[0] + "." + alias)
 
     if vllm_prefix == "lm_head" or vllm_prefix.endswith(".lm_head"):
         _add("lm_head")
@@ -212,11 +229,15 @@ def _claim_utq_prefixes(
 
 def _verify_passthrough_completeness_impl(quant_config: Any, state: Any) -> None:
     """Verify all expected passthrough tensors, UTQ embeddings, and unquantized linears were loaded."""
-    has_visual_modules = any(is_visual_key(p) for p in state.unquantized_linear_prefixes)
+    has_visual_modules = any(
+        is_vllm_visual(p)
+        for group in ("unquantized_linear_prefixes", "claimed_utq_prefixes", "base_delegated_linear_prefixes")
+        for p in getattr(state, group, ())
+    )
     expected_pt = {
         k
         for k in quant_config.passthrough_tensors
-        if not is_mtp_key(k) and (has_visual_modules or not is_visual_key(k))
+        if not is_mtp_key(k) and (has_visual_modules or not is_vllm_visual(k))
     }
     missing_pt = sorted(
         k for k in expected_pt if not any(v in state.seen_passthrough_keys for v in _canonical_weight_variants(k))
@@ -229,7 +250,7 @@ def _verify_passthrough_completeness_impl(quant_config: Any, state: Any) -> None
     expected_embs = {
         pfx
         for pfx, info in quant_config.tensors.items()
-        if str(info.get("kind")) == "embedding" and not is_visual_key(pfx)
+        if str(info.get("kind")) == "embedding" and not is_vllm_visual(pfx)
     }
     missing_embs = sorted(expected_embs - (state.materialized_embeddings | state.native_embeddings))
     if missing_embs:
@@ -239,11 +260,11 @@ def _verify_passthrough_completeness_impl(quant_config: Any, state: Any) -> None
         )
     uninit_linears: list[str] = []
     packed_map = getattr(quant_config, "packed_modules_mapping", None)
-    has_visual_pt = any(is_visual_key(k) for k in quant_config.passthrough_tensors)
+    has_visual_pt = any(is_vllm_visual(k) for k in quant_config.passthrough_tensors)
     for vllm_pfx in sorted(state.unquantized_linear_prefixes):
         if is_mtp_key(vllm_pfx):
             continue
-        if is_visual_key(vllm_pfx) and quant_config.packaging_mode == "overlay" and not has_visual_pt:
+        if is_vllm_visual(vllm_pfx) and quant_config.packaging_mode == "overlay" and not has_visual_pt:
             continue
         if (vllm_pfx == "lm_head" or vllm_pfx.endswith(".lm_head")) and (
             getattr(quant_config, "tie_word_embeddings", False)
@@ -279,7 +300,7 @@ def _resolve_utq_embed_entry(
         return None
     cands: list[tuple[str, dict[str, Any]]] = []
     for pfx, tinfo in tensors.items():
-        if not isinstance(tinfo, dict) or str(tinfo.get("kind")) != "embedding" or is_visual_key(pfx):
+        if not isinstance(tinfo, dict) or str(tinfo.get("kind")) != "embedding" or is_vllm_visual(pfx):
             continue
         osh = tinfo.get("orig_shape") or tinfo.get("shape")
         if isinstance(osh, list) and len(osh) == 2:
@@ -372,7 +393,8 @@ def resolve_utq_linear_specs(
         raise NotImplementedError(
             f"Fused projection {vllm_prefix!r} is partially quantized in utq_config.json "
             f"(quantized={[p for p, _ in found]}, missing={missing_leaves}); "
-            "all sub-projections of a fused linear must be either UTQ-quantized or passthrough."
+            "all sub-projections of a fused linear must be either UTQ-quantized or passthrough. "
+            "Re-encode with --exclude-proj for each quantized component or use --scope experts on MoE models."
         )
     return found
 
@@ -405,6 +427,15 @@ def _moe_base_candidates(vllm_prefix: str) -> list[str]:
     return out
 
 
+def _reject_ungated_pair(base: str, leaves: set[str]) -> None:
+    if leaves in ({"w1", "w2"}, {"up_proj", "down_proj"}):
+        raise NotImplementedError(
+            f"2-matrix ungated MoE at {base!r}: native utq.v1 fused CUDA MoE requires 3-matrix gated "
+            "experts (gate, up, down) or (w1, w3, w2). Use a 2-matrix MoE runtime "
+            "(e.g. TensorFold) or re-encode with --scope dense."
+        )
+
+
 def resolve_utq_moe_triplet(
     vllm_prefix: str, tensors: dict[str, dict[str, Any]]
 ) -> tuple[tuple[str, dict[str, Any]], tuple[str, dict[str, Any]], tuple[str, dict[str, Any]]] | None:
@@ -416,6 +447,7 @@ def resolve_utq_moe_triplet(
             if not present:
                 continue
             if len(present) != 3:
+                _reject_ungated_pair(base, {leaf for leaf in _MOE_VALID_LEAVES if f"{base}.{leaf}" in tensors})
                 missing = [k for k in (gk, uk, dk) if k not in tensors]
                 raise ValueError(
                     f"UTQ MoE prefix {vllm_prefix!r} matched an incomplete triplet under {base!r}: "
@@ -441,7 +473,7 @@ def _validate_moe_triplets(
 ) -> dict[int, tuple[tuple[str, dict[str, Any]], tuple[str, dict[str, Any]], tuple[str, dict[str, Any]]]]:
     grouped: dict[str, dict[str, tuple[str, dict[str, Any]]]] = {}
     for pfx, info in tensors.items():
-        if not isinstance(info, dict) or str(info.get("kind")) != "moe" or is_visual_key(pfx):
+        if not isinstance(info, dict) or str(info.get("kind")) != "moe" or is_vllm_visual(pfx):
             continue
         base, sep, leaf = pfx.rpartition(".")
         if not sep or leaf not in _MOE_VALID_LEAVES:
@@ -463,6 +495,7 @@ def _validate_moe_triplets(
                 matched = (leaves[g_leaf], leaves[u_leaf], leaves[d_leaf])
                 break
         if matched is None:
+            _reject_ungated_pair(base, set(leaves))
             raise ValueError(f"UTQ MoE triplet at {base!r} is incomplete or mixed: got leaves {sorted(leaves.keys())}")
         shards = {str(item[1].get("shard") or "") for item in matched}
         if len(shards) != 1 or "" in shards:
@@ -535,63 +568,3 @@ def _normalize_vllm_activation(activation: Any, configured_act_mode: int) -> int
 
 
 _normalize_vllm_moe_activation = _normalize_vllm_activation
-
-
-def _materialize_embedding_chunked(
-    shard_path: pathlib.Path, prefix: str, tinfo: dict[str, Any], *, out_dtype: Any, chunk_tiles: int = 128
-) -> Any:
-    """Materialize a `utq.v1` `kind='embedding'` tensor into `[V, D]` on CPU using bounded tile scratch."""
-    import torch
-    from safetensors import safe_open
-
-    from ..decode import dequantize_utq_tensor
-
-    info = verify_utq_safetensors(shard_path, strict_utq=True, strict_align=False)
-    meta = info["metadata"]
-    cb_map = json.loads(meta.get("codebook_map_json", "{}"))
-    su_aliases = json.loads(meta.get("signs_alias_json", "{}"))
-    orig_shapes = json.loads(meta.get("orig_shapes_json", "{}"))
-    eff_cb = int(tinfo["codebook_id"]) if "codebook_id" in tinfo else int(cb_map.get(prefix, meta["codebook_id"]))
-    eff_orig = tinfo.get("orig_shape") or orig_shapes.get(prefix)
-    cfg_alias = tinfo.get("signs_alias")
-
-    with safe_open(str(shard_path), framework="pt", device="cpu") as f:
-        keys = set(f.keys())
-        tw = f.get_tensor(f"{prefix}.trellis")
-        sr = f.get_tensor(f"{prefix}.scales")
-        shard_alias = su_aliases.get(prefix)
-        if cfg_alias is not None and shard_alias is not None and cfg_alias != shard_alias:
-            raise ValueError(
-                f"{prefix}: signs_alias={cfg_alias!r} disagrees with shard signs_alias_json={shard_alias!r}"
-            )
-        su_key = f"{prefix}.signs" if f"{prefix}.signs" in keys else (shard_alias or cfg_alias)
-        if not su_key or su_key not in keys:
-            raise KeyError(f"{prefix}: missing same-shard signs tensor {su_key!r} in {shard_path}")
-        su = f.get_tensor(su_key)
-
-    n_rt, n_cb = int(tw.shape[0]), int(tw.shape[1])
-    orig_v = int(eff_orig[0]) if (isinstance(eff_orig, list) and len(eff_orig) == 2) else n_rt * 32
-    orig_d = int(eff_orig[1]) if (isinstance(eff_orig, list) and len(eff_orig) == 2) else n_cb * 8
-    work_dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
-    out_cpu = torch.empty((orig_v, orig_d), dtype=out_dtype, device="cpu")
-    with torch.no_grad():
-        for rt0 in range(0, n_rt, chunk_tiles):
-            rt1 = min(rt0 + chunk_tiles, n_rt)
-            row_start = rt0 * 32
-            row_end = min(rt1 * 32, orig_v)
-            if row_end <= row_start:
-                continue
-            rows = dequantize_utq_tensor(
-                tw[rt0:rt1],
-                sr[row_start : rt1 * 32],
-                su,
-                cb_id=eff_cb,
-                orig_shape=[row_end - row_start, orig_d],
-                device=work_dev,
-                out_dtype=out_dtype,
-            )
-            out_cpu[row_start:row_end].copy_(rows.cpu())
-            del rows
-    if work_dev.type == "cuda":
-        torch.cuda.empty_cache()
-    return out_cpu

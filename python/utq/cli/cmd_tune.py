@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from .._cli_util import (
+    check_discovery_approval,
     CliUsageError,
     normalize_torch_device,
     resolve_progress_jsonl,
@@ -198,6 +199,7 @@ def _cmd_tune_run(
     hf_loader: HfDatasetLoader | None = None,
     runtime_loader: Any | None = None,
 ) -> int:
+    check_discovery_approval(args, args.base_model, args.checkpoint)
     use_json = bool(getattr(args, "json", False))
     no_tui = bool(getattr(args, "no_tui", False)) or use_json
     corpus_arg = getattr(args, "corpus", None)
@@ -233,6 +235,11 @@ def _cmd_tune_run(
                     )
         except PVGuardError as exc:
             raise CliUsageError(str(exc)) from exc
+    from .._core.paths import assert_contained_file
+    from .._core.target_coverage import check_routes
+    manifest = assert_contained_file(pathlib.Path(args.checkpoint).expanduser(), "utq_config.json", "utq tune run")
+    if manifest:
+        check_routes(json.loads(manifest.read_text(encoding="utf-8")).get("tensors", {}), pv=True)
     progress_jsonl = resolve_progress_jsonl(args, "utq tune run(--progress-jsonl)")
     from ..pv_tuning.corpus import CorpusContaminationError, CorpusGuardError, build_pv_corpus
     from ..pv_tuning.runner import build_pv_plan, make_pv_horizon_tui
@@ -274,6 +281,11 @@ def _cmd_tune_run(
     else:
         corpus_path = corpus_arg if corpus_arg is not None else f"dataset:{dataset_arg}"
 
+    from .gdn_preflight import collect_gdn_preflight_warnings, emit_gdn_preflight_warnings
+
+    gdn_warnings = collect_gdn_preflight_warnings(
+        model_dir=args.base_model, is_cuda=(not str(cfg.device).startswith(("cpu", "mps")))
+    )
     try:
         if getattr(args, "dry_run", False):
             plan = build_pv_plan(
@@ -283,12 +295,17 @@ def _cmd_tune_run(
                 overwrite=bool(args.overwrite), dry_run=True,
                 teacher_logits_cache=getattr(args, "teacher_logits_cache", None),
             )
+            if gdn_warnings:
+                plan["warnings"] = gdn_warnings
             if use_json:
                 print(json.dumps(plan, indent=2))
             else:
                 print(f"utq tune {mode} [dry-run]: {plan['checkpoint']} -> {plan['out_dir']} (device={cfg.device})")
+                for w in gdn_warnings:
+                    print(f"  Warning: {w}")
             return 0
 
+        emit_gdn_preflight_warnings(gdn_warnings, quiet=use_json or bool(getattr(args, "quiet", False)))
         res = run_pv_pipeline(
             mode=mode, checkpoint=args.checkpoint, base_model=args.base_model,
             corpus=corpus_path, out_dir=out_dir, config=cfg,
@@ -503,6 +520,20 @@ def _validate_post_quant_pv_tune_args(
     corp_p = pathlib.Path(str(pv_corpus).strip()).expanduser()
     if not corp_p.is_file():
         raise CliUsageError(f"--pv-corpus file not found: {corp_p}")
+    raw_docs = getattr(args, "pv_docs", None)
+    if raw_docs is not None and (isinstance(raw_docs, bool) or not isinstance(raw_docs, int) or raw_docs <= 0):
+        raise CliUsageError(f"--pv-docs must be a positive integer, got {raw_docs!r}")
+    raw_scope = getattr(args, "pv_discrete_scope", None)
+    if raw_scope is not None:
+        from ..pv_tuning.config import VALID_DISCRETE_SCOPES
+
+        if str(raw_scope).strip().lower() not in VALID_DISCRETE_SCOPES:
+            raise CliUsageError(
+                f"unsupported --pv-discrete-scope {raw_scope!r}: expected one of {', '.join(sorted(VALID_DISCRETE_SCOPES))}"
+            )
+    raw_top = getattr(args, "pv_top_experts", None)
+    if raw_top is not None and (isinstance(raw_top, bool) or not isinstance(raw_top, int) or raw_top <= 0):
+        raise CliUsageError(f"--pv-top-experts must be a positive integer, got {raw_top!r}")
     return str(corp_p)
 
 
@@ -519,22 +550,17 @@ def _maybe_run_post_quant_pv_tune(
     pv_corpus = _validate_post_quant_pv_tune_args(args)
     if pv_corpus is None:
         return None
-    from ..pv_tuning.config import PVTuningConfig, Stage1Config, Stage2Config, resolve_pv_preset
+    from .convert_pv import run_gated_post_quant_pv_tune
 
-    eff_dev = _resolve_pv_device(device, gpus)
-    pv_cycles, s2_steps = resolve_pv_preset(str(getattr(args, "pv_preset", None) or "balanced"))
-    pv_cfg = PVTuningConfig(
-        stage1=Stage1Config(pv_cycles=pv_cycles, deterministic=deterministic, seed=int(args.seed)),
-        stage2=Stage2Config(steps=s2_steps, deterministic=deterministic, seed=int(args.seed)),
-        device=eff_dev, deterministic=deterministic, seed=int(args.seed),
-    )
-    return run_pv_pipeline(
-        mode="run", checkpoint=ckpt_dir, base_model=model_dir, corpus=pv_corpus,
-        out_dir=ckpt_dir.with_name(f"{ckpt_dir.name}-pv"), config=pv_cfg,
-        cal_docs=int(getattr(args, "max_docs", 256)), cal_len=int(getattr(args, "tokens_per_doc", 1024)),
-        overwrite=False,
-        no_tui=bool(getattr(args, "no_tui", False)) or bool(getattr(args, "json", False)),
-        quiet=bool(getattr(args, "json", False)), progress_jsonl=progress_jsonl,
+    return run_gated_post_quant_pv_tune(
+        args,
+        model_dir=model_dir,
+        out_dir=ckpt_dir,
+        device=device,
+        gpus=gpus,
+        deterministic=deterministic,
+        progress_jsonl=progress_jsonl,
+        pv_runner_fn=run_pv_pipeline,
     )
 
 

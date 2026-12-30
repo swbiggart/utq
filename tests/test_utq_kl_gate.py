@@ -189,15 +189,14 @@ class TestProtectedHybridControlPaths(unittest.TestCase):
             layer_ids=[0, 1],
             model_name="hybrid-test",
         )
-        with self.assertRaises(ValueError):
-            _validate_calibrate_layer_specs(
-                layers,
-                "model.layers",
-                {0: moe_specs[0], 1: moe_specs[1]},
-                effective_scope="dense",
-                layer_ids=[0, 1],
-                model_name="hybrid-test",
-            )
+        _validate_calibrate_layer_specs(
+            layers,
+            "model.layers",
+            {0: moe_specs[0], 1: moe_specs[1]},
+            effective_scope="dense",
+            layer_ids=[0, 1],
+            model_name="hybrid-test",
+        )
 
 
 class TestStage1KlGateAndComponents(unittest.TestCase):

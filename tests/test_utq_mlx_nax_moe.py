@@ -141,8 +141,8 @@ class TestNaxMoeLiveParity(unittest.TestCase):
             self.skipTest("requires Apple Silicon M5+ Metal 4 NAX GPU")
 
         num_e, h_in, inter, h_out, top_k, rows = 16, 256, 128, 256, 4, 300
-        for cb_id, rate_x2 in ((0, 6), (1, 8), (2, 8)):
-            with self.subTest(cb_id=cb_id, rate_x2=rate_x2):
+        for cb_id, rate_x2, mode in ((0, 6, 0), (1, 8, 0), (2, 8, 0), (0, 6, 1)):
+            with self.subTest(cb_id=cb_id, rate_x2=rate_x2, mode=mode):
                 mx.random.seed(100 + cb_id * 10 + rate_x2)
                 g_w = transcode_to_lane_major(
                     mx.random.randint(0, 1 << 30, (num_e, inter // 32, h_in // 8, 4 * rate_x2), dtype=mx.uint32)
@@ -165,7 +165,7 @@ class TestNaxMoeLiveParity(unittest.TestCase):
                 kwargs = dict(
                     gate_orig_shape=(num_e, inter, h_in), up_orig_shape=(num_e, inter, h_in),
                     down_orig_shape=(num_e, h_out, inter), gate_bias=g_b, down_bias=d_b,
-                    act_mode=0, layout="lane_major",
+                    act_mode=mode, swiglu_limit=10.0 if mode else None, layout="lane_major",
                 )
                 with temporary_env({"UTQ_MLX_NAX_MOE": "0"}):
                     y_ref = utq_mlx_switch_glu(

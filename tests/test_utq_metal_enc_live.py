@@ -219,7 +219,7 @@ class TestUtqMetalEncoderLive(unittest.TestCase):
                 QuantizeConfig(
                     model_dir=dense_src,
                     out_dir=dense_out,
-                    rate_spec="2.5",
+                    bpw_spec="2.5",
                     hessian_dir=dense_h,
                     block_ldl=8,
                     warm_steps=64,
@@ -250,7 +250,7 @@ class TestUtqMetalEncoderLive(unittest.TestCase):
                 QuantizeConfig(
                     model_dir=dense_src,
                     out_dir=dense_out,
-                    rate_spec="2.5",
+                    bpw_spec="2.5",
                     hessian_dir=dense_h,
                     block_ldl=8,
                     warm_steps=64,
@@ -290,7 +290,7 @@ class TestUtqMetalEncoderLive(unittest.TestCase):
                 QuantizeConfig(
                     model_dir=moe_src,
                     out_dir=moe_out,
-                    rate_spec="3.0",
+                    bpw_spec="3.0",
                     hessian_dir=moe_h,
                     block_ldl=8,
                     chunk_experts=2,

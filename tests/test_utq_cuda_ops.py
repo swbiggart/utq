@@ -242,7 +242,7 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"UTQ_MOE_PREFILL_MODE": "bf16"}, clear=False):
             self.assertEqual(default_moe_prefill_mode(), 2)
-        for bad_mode in ("9", "auto"):
+        for bad_mode in ("9", "bogus"):
             with mock.patch.dict(os.environ, {"UTQ_MOE_PREFILL_MODE": bad_mode}, clear=False):
                 with self.assertRaises(ValueError):
                     default_moe_prefill_mode()
@@ -300,7 +300,6 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
     def test_cuda_c_abi_dense_embed_alignment_and_capture_query_fail_closed_cpu(self) -> None:
         """Host-stub check on `utq_cuda_runtime.cu`: dense/embed alignment & capture query error fail closed (-1)."""
         import shutil
-
         cxx = shutil.which("c++")
         if not cxx:
             self.skipTest("c++ compiler unavailable")
@@ -327,11 +326,12 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             "template<class...A>bool dispatch_dequant_dense_bf16(A...){++n_deq;return true;}\n"
             "template<class...A>bool dispatch_embed_lookup_bf16(A...){++n_emb;return true;}\n"
             + _sec("static constexpr uint32_t MOE_DECODE_SK", "static void set_err")
-            + _sec("struct DecScratch {", "struct HostIoScratch")
+            + "enum {cudaStreamCaptureStatusActive=1,cudaEventDisableTiming=2,cudaErrorNotReady};\n"
+            + "int cudaEventCreateWithFlags(void**,int){return 0;}\n"
+            + _sec("struct ScratchFence {", "struct HostIoScratch")
             + fn_tiles
             + "struct UtqCudaCtx{std::mutex mu;int device_id=0;int d_lut_i8=0;uint64_t vram_bytes=0,limit_bytes=0;std::vector<CudaProj> dense_projs{{}};\n"
-            + "DecScratch dec;PreScratch pre;DenseScratch dense;\n"
-            + "bool moe_graph_captured=false,pre_graph_captured=false,dense_graph_captured=false;};\n"
+            + "DecScratch dec;PreScratch pre;DenseScratch dense;};\n"
             + _sec("// Returns 0 (not capturing)", "static bool ensure_host_io_scratch")
             + _sec('extern "C" int utq_cuda_prep_dense_bf16(', 'extern "C" int utq_cuda_dequant_trellis_to_bf16(')
               .replace("<<<n_blocks, 128, 0, st>>>", "")
@@ -347,9 +347,8 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             + "assert(utq_cuda_embed_lookup_bf16(&ctx,nullptr,0,ids,1,2,32,128,reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out)+1))==-1);\n"
             + "assert(utq_cuda_embed_lookup_bf16(&ctx,nullptr,0,reinterpret_cast<const uint8_t*>(ids)+4,1,2,32,128,out)==-1);\n"
             + "assert(n_prep==1 && n_deq==1 && n_emb==1);\n"
-            + "assert(ensure_dense_scratch(&ctx,128,32,false)==0); qerr=1; cap_v=0;\n"
-            + "int cs=stream_is_capturing(&ctx); assert(cs==-1 && ensure_dense_scratch(&ctx,256,32,false,cs!=0)==-1 && frees==0);\n"
-            + "ctx.dense.ev_sync=reinterpret_cast<void*>(1); {DenseScratchScope s{&ctx,reinterpret_cast<void*>(1),false}; assert(s.enter()==0);} assert(ev_rec==1 && ctx.dense.ev_recorded); {DenseScratchScope s{&ctx,reinterpret_cast<void*>(2),false}; assert(s.enter()==0 && ev_wait==1); ev_rec_err=1; assert(s.finish(0)==-4);} assert(ctx.dense.fence_poisoned); {DenseScratchScope s{&ctx,reinterpret_cast<void*>(2),false}; assert(s.enter()==-4);} return 0;}\n"
+            + "assert(ensure_dense_scratch(ctx.dense,128,32,false)==0); qerr=1; assert(stream_is_capturing(&ctx)==-1);"
+            + "assert(ensure_dense_scratch(ctx.dense,256,32,false,true)==-1 && frees==0); return 0;}\n"
         )
         with tempfile.TemporaryDirectory() as td:
             exe = pathlib.Path(td) / "abi_chk"
@@ -779,15 +778,15 @@ class TestCudaOpsLiveExecution(unittest.TestCase):
                 torch.cuda.synchronize(dev)
                 self.assertEqual(float((y_cg - y_ref).abs().max().item()), 0.0)
 
-                big_eids = torch.zeros((1, 600), dtype=torch.int32, device=dev)
-                big_wts = torch.full((1, 600), 1.0 / 600.0, dtype=torch.float32, device=dev)
+                # Eager calls and replay use the original stream after side-stream capture.
                 y_big = torch.empty((1, 256), dtype=torch.bfloat16, device=dev)
-                with self.assertRaisesRegex(RuntimeError, "rc=-1"):
-                    rt.moe_forward_dev_bf16_io(st_ptr, 0, int(x_aligned[:1].data_ptr()), int(big_eids.data_ptr()), int(big_wts.data_ptr()), 1, 600, 0, 0, 0.0, 0.0, 256, int(y_big.data_ptr()))
-
-                tk32_eids = torch.zeros((1, 32), dtype=torch.int32, device=dev)
-                tk32_wts = torch.full((1, 32), 1.0 / 32.0, dtype=torch.float32, device=dev)
-                rt.moe_forward_dev_bf16_io(st_ptr, 0, int(x_aligned[:1].data_ptr()), int(tk32_eids.data_ptr()), int(tk32_wts.data_ptr()), 1, 32, 0, 0, 0.0, 0.0, 256, int(y_big.data_ptr()))
+                for k in (600, 32):
+                    ids = torch.zeros((1, k), dtype=torch.int32, device=dev)
+                    wt = torch.full((1, k), 1.0 / k, dtype=torch.float32, device=dev)
+                    args = (st_ptr, 0, x_aligned.data_ptr(), ids.data_ptr(), wt.data_ptr(),
+                            1, k, 0, 0, 0.0, 0.0, 256, y_big.data_ptr())
+                    with self.assertRaisesRegex(RuntimeError, "rc=-1") if k == 600 else contextlib.nullcontext():
+                        rt.moe_forward_dev_bf16_io(*args)
                 y_cg.zero_()
                 g.replay()
                 torch.cuda.synchronize(dev)

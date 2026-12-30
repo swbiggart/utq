@@ -269,43 +269,46 @@ template <uint RATE_X2> struct UtqLmPackGroup<RATE_X2, true> {
     }
 };
 
-// Overloaded TG-LUT + simd_broadcast tile FMA (zero s_tw/xstage TG SRAM, zero K-loop barriers)
-template <uint CB_ID, uint RATE_X2>
-inline void utq_lm_fma_state(
+// Keep the running vector by value through all 16 FMAs, including when the
+// compiler outlines the group. VecT selects the existing half4 or float4 path.
+template <uint CB_ID, uint RATE_X2, typename VecT>
+inline VecT utq_lm_fma_state(
     uint lo32, uint raw, uint pre, const threadgroup half* s_lut,
-    half4 vxh, ushort xb, thread half4& bacc) {
+    VecT x0, VecT x1, VecT acc) {
     constexpr uint SHIFT = (CB_ID == 0u) ? 25u : ((CB_ID == 1u) ? 23u : 22u);
-    const half4 w0 = half4(
+    const VecT w0 = VecT(
         s_lut[(UtqLmState<RATE_X2, 0u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT],
         s_lut[(UtqLmState<RATE_X2, 1u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT],
         s_lut[(UtqLmState<RATE_X2, 2u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT],
         s_lut[(UtqLmState<RATE_X2, 3u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]);
-    const half4 w1 = half4(
+    const VecT w1 = VecT(
         s_lut[(UtqLmState<RATE_X2, 4u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT],
         s_lut[(UtqLmState<RATE_X2, 5u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT],
         s_lut[(UtqLmState<RATE_X2, 6u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT],
         s_lut[(UtqLmState<RATE_X2, 7u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]);
-    bacc = fma(w0, simd_broadcast(vxh, xb), bacc);
-    bacc = fma(w1, simd_broadcast(vxh, ushort(xb + 1u)), bacc);
+    return fma(w1, x1, fma(w0, x0, acc));
 }
 
-template <uint CB_ID, uint RATE_X2>
-inline void utq_lm_fma_state(
-    uint lo32, uint raw, uint pre, const threadgroup half* s_lut,
-    float4 vx, ushort xb, thread float4& acc4) {
-    constexpr uint SHIFT = (CB_ID == 0u) ? 25u : ((CB_ID == 1u) ? 23u : 22u);
-    const float4 w0 = float4(
-        float(s_lut[(UtqLmState<RATE_X2, 0u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]),
-        float(s_lut[(UtqLmState<RATE_X2, 1u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]),
-        float(s_lut[(UtqLmState<RATE_X2, 2u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]),
-        float(s_lut[(UtqLmState<RATE_X2, 3u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]));
-    const float4 w1 = float4(
-        float(s_lut[(UtqLmState<RATE_X2, 4u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]),
-        float(s_lut[(UtqLmState<RATE_X2, 5u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]),
-        float(s_lut[(UtqLmState<RATE_X2, 6u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]),
-        float(s_lut[(UtqLmState<RATE_X2, 7u>::run(lo32, raw, pre) * UTQ_MUL_CONST) >> SHIFT]));
-    acc4 = fma(w0, simd_broadcast(vx, xb), acc4);
-    acc4 = fma(w1, simd_broadcast(vx, ushort(xb + 1u)), acc4);
+// At 4 bpw each tile is one complete 32-bit plane. Gate and up share
+// the same rotated input, so one pair of broadcasts feeds both dots.
+// Keep the unroll factor small to bound live LUT values and code size.
+template <uint CB_ID, typename VecT>
+inline void utq_lm_pair4(const device uint* g, const device uint* u,
+                         const threadgroup half* lut, VecT vx,
+                         thread VecT& gate, thread VecT& up) {
+    VecT a = gate, b = up;
+    #pragma clang loop unroll_count(4)
+    for (uint t = 0u; t < 16u; ++t) {
+        const uint wg = g[t * 32u], wu = u[t * 32u];
+        const uint lg = UtqLmPrevLow<8u>::run(wg) | (wg << 12u);
+        const uint lu = UtqLmPrevLow<8u>::run(wu) | (wu << 12u);
+        const VecT x0 = simd_broadcast(vx, ushort(t * 2u));
+        const VecT x1 = simd_broadcast(vx, ushort(t * 2u + 1u));
+        a = utq_lm_fma_state<CB_ID, 8u>(lg, wg, 0u, lut, x0, x1, a);
+        b = utq_lm_fma_state<CB_ID, 8u>(lu, wu, 0u, lut, x0, x1, b);
+    }
+    gate = a;
+    up = b;
 }
 
 template <uint CB_ID, uint RATE_X2, bool HIGH = (RATE_X2 >= 9u)> struct UtqLmStreamGrp;
@@ -315,28 +318,32 @@ struct UtqLmStreamGrp<CB_ID, RATE_X2, false> {
     template <uint T, typename VecT>
     static inline void tile(
         const device uint* gp, uint lane, const threadgroup half* s_lut,
-        thread uint& wa, thread uint& wb, thread uint& wc, VecT vx, uint gbase, thread VecT& acc) {
+        thread uint& wa, thread uint& wb, thread uint& wc, VecT vx, thread VecT& acc) {
         constexpr uint B = 4u * RATE_X2, P = 16u - (RATE_X2 >> 1);
         constexpr uint W0 = (T * B) >> 5, SH = (T * B) & 31u, W0_NEXT = ((T + 1u) * B) >> 5;
         constexpr bool ADV = (T < 7u) && (W0_NEXT > W0), LD = ADV && (W0_NEXT + 2u < RATE_X2);
         const uint own  = UtqLmWinExtract<B, SH>::run(wa, wb);
         const uint lo32 = UtqLmPrevLow<RATE_X2>::run(own) | (own << P);
         UtqLmWinStep<ADV, LD, W0_NEXT + 2u>::run(gp, lane, wa, wb, wc);
-        utq_lm_fma_state<CB_ID, RATE_X2>(lo32, own, 0u, s_lut, vx, ushort(gbase + T * 2u), acc);
+        acc = utq_lm_fma_state<CB_ID, RATE_X2>(
+            lo32, own, 0u, s_lut, simd_broadcast(vx, ushort(T * 2u)),
+            simd_broadcast(vx, ushort(T * 2u + 1u)), acc);
     }
     template <typename VecT>
-    static inline void run(
-        const device uint* gp, uint lane, const threadgroup half* s_lut, VecT vx, uint gbase, thread VecT& acc) {
+    static inline VecT run(
+        const device uint* gp, const threadgroup half* s_lut, VecT vx, VecT acc) {
+        constexpr uint lane = 0u;
         uint wa = gp[0u * 32u + lane], wb = gp[1u * 32u + lane];
         uint wc = (RATE_X2 > 2u) ? gp[2u * 32u + lane] : 0u;
-        tile<0u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<1u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<2u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<3u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<4u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<5u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<6u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
-        tile<7u>(gp, lane, s_lut, wa, wb, wc, vx, gbase, acc);
+        tile<0u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<1u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<2u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<3u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<4u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<5u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<6u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        tile<7u>(gp, lane, s_lut, wa, wb, wc, vx, acc);
+        return acc;
     }
 };
 
@@ -346,7 +353,7 @@ struct UtqLmStreamGrp<CB_ID, RATE_X2, true> {
     static inline void tile(
         const device uint* gp, uint lane, const threadgroup half* s_lut,
         thread uint& hi_cur, thread uint& hi_nxt, thread uint& pa, thread uint& pb,
-        VecT vx, uint gbase, thread VecT& acc) {
+        VecT vx, thread VecT& acc) {
         constexpr uint S = 4u * (RATE_X2 - 8u), P = 16u - (RATE_X2 >> 1), PS = P + S;
         constexpr uint PW0 = (T * S) >> 5, PSH = (T * S) & 31u, PW0_NEXT = ((T + 1u) * S) >> 5;
         constexpr bool PADV = (T < 7u) && (PW0_NEXT > PW0), PLD = PADV && (8u + PW0_NEXT + 1u < RATE_X2);
@@ -356,23 +363,40 @@ struct UtqLmStreamGrp<CB_ID, RATE_X2, true> {
         hi_cur = hi_nxt;
         if (T + 2u < 8u) hi_nxt = gp[(T + 2u) * 32u + lane];
         UtqLmPreStep<PADV, PLD, 8u + PW0_NEXT + 1u>::run(gp, lane, pa, pb);
-        utq_lm_fma_state<CB_ID, RATE_X2>(lo32, hi, pre, s_lut, vx, ushort(gbase + T * 2u), acc);
+        acc = utq_lm_fma_state<CB_ID, RATE_X2>(
+            lo32, hi, pre, s_lut, simd_broadcast(vx, ushort(T * 2u)),
+            simd_broadcast(vx, ushort(T * 2u + 1u)), acc);
     }
     template <typename VecT>
-    static inline void run(
-        const device uint* gp, uint lane, const threadgroup half* s_lut, VecT vx, uint gbase, thread VecT& acc) {
+    static inline VecT run(
+        const device uint* gp, const threadgroup half* s_lut, VecT vx, VecT acc) {
+        constexpr uint lane = 0u;
         uint hi_cur = gp[0u * 32u + lane], hi_nxt = gp[1u * 32u + lane];
         uint pa = gp[8u * 32u + lane], pb = (RATE_X2 > 9u) ? gp[9u * 32u + lane] : 0u;
-        tile<0u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<1u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<2u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<3u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<4u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<5u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<6u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
-        tile<7u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, gbase, acc);
+        tile<0u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<1u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<2u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<3u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<4u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<5u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<6u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        tile<7u>(gp, lane, s_lut, hi_cur, hi_nxt, pa, pb, vx, acc);
+        return acc;
     }
 };
+
+// Each group covers half a SIMD vector. Move the upper half once so the
+// unrolled tile broadcasts use the same constant indices in both groups.
+template <uint CB_ID, uint RATE_X2, typename VecT>
+inline VecT utq_lm_block(const device uint* wp, const threadgroup half* lut, VecT vx, VecT acc) {
+    constexpr uint stride = 32u * RATE_X2;
+    #pragma clang loop unroll(disable)
+    for (uint g = 0u; g < 2u; ++g) {
+        const VecT x = (g == 0u) ? vx : simd_shuffle_xor(vx, ushort(16));
+        acc = UtqLmStreamGrp<CB_ID, RATE_X2>::run(wp + g * stride, lut, x, acc);
+    }
+    return acc;
+}
 
 template <typename XPtrT>
 inline float4 utq_lm_load_x4(XPtrT x, uint k_base, uint orig_K, bool aligned4) {
@@ -421,10 +445,7 @@ struct UtqC1LmLoop<CB_ID, RATE_X2, SK_TG, NR, true> {
                 if (rt >= n_rt) continue;
                 const device uint* w_blk = words + ulong(rt) * rt_stride + ulong(blk * 2u) * ulong(grp_stride);
                 half4 bacc = half4(0.0h);
-                #pragma clang loop unroll(disable)
-                for (uint g = 0u; g < 2u; ++g) {
-                    UtqLmStreamGrp<CB_ID, RATE_X2>::run(w_blk + g * grp_stride, lane, s_lut, vxh, g * 16u, bacc);
-                }
+                bacc = utq_lm_block<CB_ID, RATE_X2>(w_blk + lane, s_lut, vxh, bacc);
                 out_acc[r] = fma((float(bacc.x) + float(bacc.y)) + (float(bacc.z) + float(bacc.w)), amax, out_acc[r]);
             }
         }
@@ -462,10 +483,7 @@ struct UtqC1LmLoop<CB_ID, RATE_X2, SK_TG, NR, false> {
                 const uint rt = rt_base + r;
                 if (rt >= n_rt) continue;
                 const device uint* w_blk = words + ulong(rt) * rt_stride + ulong(blk * 2u) * ulong(grp_stride);
-                #pragma clang loop unroll(disable)
-                for (uint g = 0u; g < 2u; ++g) {
-                    UtqLmStreamGrp<CB_ID, RATE_X2>::run(w_blk + g * grp_stride, lane, s_lut, vx, g * 16u, acc4[r]);
-                }
+                acc4[r] = utq_lm_block<CB_ID, RATE_X2>(w_blk + lane, s_lut, vx, acc4[r]);
             }
         }
         #pragma unroll
@@ -497,14 +515,18 @@ struct UtqMoeGuLmLoop<CB_ID, RATE_X2, SK_TG, true> {
             const float inv  = (amax > 1e-37f) ? (1.0f / amax) : 0.0f;
             const half4 vxh  = half4(vx * inv);
             const ulong blk_off = ulong(blk * 2u) * ulong(grp_stride);
+            if (RATE_X2 == 8u) {
+                half4 g = half4(0.0h), u = half4(0.0h);
+                utq_lm_pair4<CB_ID>(wg_rt + blk_off + lane, wu_rt + blk_off + lane, s_lut, vxh, g, u);
+                acc_g = fma((float(g.x) + float(g.y)) + (float(g.z) + float(g.w)), amax, acc_g);
+                acc_u = fma((float(u.x) + float(u.y)) + (float(u.z) + float(u.w)), amax, acc_u);
+                continue;
+            }
             #pragma clang loop unroll(disable)
             for (uint p = 0u; p < 2u; ++p) {
                 const device uint* wp = ((p == 0u) ? wg_rt : wu_rt) + blk_off;
                 half4 bacc = half4(0.0h);
-                #pragma clang loop unroll(disable)
-                for (uint g = 0u; g < 2u; ++g) {
-                    UtqLmStreamGrp<CB_ID, RATE_X2>::run(wp + g * grp_stride, lane, s_lut, vxh, g * 16u, bacc);
-                }
+                bacc = utq_lm_block<CB_ID, RATE_X2>(wp + lane, s_lut, vxh, bacc);
                 const float bsum = (float(bacc.x) + float(bacc.y)) + (float(bacc.z) + float(bacc.w));
                 if (p == 0u) acc_g = fma(bsum, amax, acc_g); else acc_u = fma(bsum, amax, acc_u);
             }
@@ -529,14 +551,15 @@ struct UtqMoeGuLmLoop<CB_ID, RATE_X2, SK_TG, false> {
             utq_apply_su4(vx, s_u, blk, lane);
             utq_fwht128(vx, lane);
             const ulong blk_off = ulong(blk * 2u) * ulong(grp_stride);
+            if (RATE_X2 == 8u) {
+                utq_lm_pair4<CB_ID>(wg_rt + blk_off + lane, wu_rt + blk_off + lane, s_lut, vx, ag4, au4);
+                continue;
+            }
             #pragma clang loop unroll(disable)
             for (uint p = 0u; p < 2u; ++p) {
                 const device uint* wp = ((p == 0u) ? wg_rt : wu_rt) + blk_off;
                 thread float4& acc_ref = (p == 0u) ? ag4 : au4;
-                #pragma clang loop unroll(disable)
-                for (uint g = 0u; g < 2u; ++g) {
-                    UtqLmStreamGrp<CB_ID, RATE_X2>::run(wp + g * grp_stride, lane, s_lut, vx, g * 16u, acc_ref);
-                }
+                acc_ref = utq_lm_block<CB_ID, RATE_X2>(wp + lane, s_lut, vx, acc_ref);
             }
         }
         acc_g = (ag4.x + ag4.y) + (ag4.z + ag4.w);

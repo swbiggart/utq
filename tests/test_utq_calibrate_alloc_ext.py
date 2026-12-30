@@ -320,6 +320,9 @@ class TestCalibrateAllocExtStdlib(unittest.TestCase):
             plan_p.write_text(json.dumps(plan_both), encoding="utf-8")
             mdir = root / "m"
             mdir.mkdir()
+            source = mock.patch("utq._core.target_coverage.source_headers", return_value=headers_bf16)
+            source.start()
+            self.addCleanup(source.stop)
             captured: dict[str, Any] = {}
 
             def _stop_after_validate(**kw: Any) -> Any:
@@ -444,7 +447,7 @@ class TestCalibrateAllocExtStdlib(unittest.TestCase):
                 fp.write_text('{"text":"x"}\n', encoding="utf-8")
             cfg_eq = CalibrationConfig(model_dir=root, dataset="mix", cal_docs=9)
             cfg_wt = CalibrationConfig(model_dir=root, dataset="mix", mix_weights=[0.5, 0.25, 0.25], cal_docs=9)
-            with mock.patch("utq.calibrate.data.materialize_mix_preset", return_value=(fake_paths, root / "m.json")):
+            with mock.patch("utq.calibrate.presets.materialize_mix_preset", return_value=(fake_paths, root / "m.json")):
                 r_paths, r_w = resolve_calibration_paths(cfg_wt)
             self.assertEqual(r_paths, fake_paths)
             self.assertIsNotNone(r_w)
@@ -537,7 +540,7 @@ class TestCalibrateAllocExtStdlib(unittest.TestCase):
         self.assertEqual(CalibrationConfig(model_dir=pathlib.Path("."), dataset="mix", cal_docs=9).chat_template, "auto")
         self.assertEqual(CalibrationConfig(model_dir=pathlib.Path("."), cal_path=pathlib.Path("c.jsonl")).chat_template, "off")
         cfg_off = CalibrationConfig(model_dir=pathlib.Path("."), dataset="mix", chat_template="off", cal_docs=9)
-        with mock.patch("utq.calibrate.data.materialize_mix_preset") as m_mat:
+        with mock.patch("utq.calibrate.presets.materialize_mix_preset") as m_mat:
             with self.assertRaisesRegex(ValueError, "chat_template='off'"):
                 resolve_calibration_paths(cfg_off)
             m_mat.assert_not_called()

@@ -39,6 +39,7 @@ class TestUtq020CliAuditFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             nested_out = root / "deep" / "nested" / "model-utq"
+            nested_out.mkdir(parents=True)
             other_cwd = root / "other_cwd"
             other_cwd.mkdir()
             pv_corp = root / "pv.jsonl"
@@ -47,7 +48,9 @@ class TestUtq020CliAuditFixes(unittest.TestCase):
 
             def _fake_pv(**kw: object) -> dict[str, object]:
                 seen.append(pathlib.Path(str(kw["checkpoint"])))
-                return {"out_dir": str(pathlib.Path(str(kw["checkpoint"])).with_name("model-utq-pv"))}
+                out_cand = pathlib.Path(str(kw["out_dir"]))
+                out_cand.mkdir(parents=True, exist_ok=True)
+                return {"out_dir": str(out_cand), "before_kl": 0.2, "after_kl": 0.1}
 
             fake_pipe = mock.MagicMock()
             fake_pipe.QuantizeConfig = lambda **kw: type("C", (), kw)()
@@ -60,6 +63,7 @@ class TestUtq020CliAuditFixes(unittest.TestCase):
                     mock.patch("importlib.util.find_spec", return_value=object()),
                     mock.patch.dict(sys.modules, {"utq.pipeline": fake_pipe}),
                     mock.patch("utq.cli.cmd_tune.run_pv_pipeline", side_effect=_fake_pv),
+                    mock.patch("utq.cli.convert_pv.verify_utq_dir", return_value={"ok": True}),
                 ):
                     rc, out, err = _run_cli([
                         "quantize", "./m", "-o", str(nested_out), "-b", "3.0", "--allow-rtn-fallback",

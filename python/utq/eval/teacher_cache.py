@@ -16,6 +16,8 @@ from .footprint import sha256_file
 from .kl import kl_metrics_fp64_torch
 from .ppl import bootstrap_arm_ci
 
+MAX_TEACHER_SELF_KL = 0.01
+
 
 def _normalize_teacher_spec(spec: str | None) -> str | None:
     if spec is None:
@@ -37,6 +39,8 @@ def _resolve_track_cache_dir(base_cache_root: pathlib.Path, track_name: str) -> 
     root_manifest_p = base_cache_root / "teacher_cache_manifest.json"
     if root_manifest_p.is_file():
         m_obj = json.loads(root_manifest_p.read_text(encoding="utf-8"))
+        if not isinstance(m_obj, dict):
+            raise ValueError(f"Teacher cache manifest at {root_manifest_p} must be a JSON object.")
         cached_track = str(m_obj.get("track") or "")
         if cached_track != track_name:
             raise ValueError(
@@ -45,6 +49,23 @@ def _resolve_track_cache_dir(base_cache_root: pathlib.Path, track_name: str) -> 
             )
         return base_cache_root
     return scoped
+
+
+def validated_logit_postproc(manifest: dict[str, Any]) -> dict | None:
+    head = manifest.get("lm_head", {})
+    if not isinstance(head, dict):
+        raise ValueError("Invalid teacher cache lm_head: expected object")
+    logit_postproc = head.get("logit_postproc")
+    if logit_postproc is not None:
+        if not isinstance(logit_postproc, dict):
+            raise ValueError("Invalid teacher cache logit_postproc: expected object")
+        for field in ("scale", "softcap"):
+            val = logit_postproc.get(field)
+            if val is not None and (
+                isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0
+            ):
+                raise ValueError(f"Invalid teacher cache logit_postproc[{field!r}]={val!r}: expected finite > 0")
+    return logit_postproc
 
 
 def validate_teacher_cache_manifest(
@@ -60,6 +81,7 @@ def validate_teacher_cache_manifest(
     enable_thinking: bool | None = None,
     add_bos: bool | None = None,
     fp32_lm_head: bool = True,
+    require_floor: bool = False,
 ) -> None:
     """Fail closed with ValueError if a reused teacher cache manifest disagrees with requested settings."""
     if manifest.get("schema") != SCHEMA_TEACHER_CACHE:
@@ -144,6 +166,26 @@ def validate_teacher_cache_manifest(
             f"cached {manifest.get('fp32_lm_head')!r} != requested {bool(fp32_lm_head)!r}."
         )
 
+    validated_logit_postproc(manifest)
+    if "zero_swap_self_kl_floor" not in manifest:
+        if require_floor:
+            raise ValueError("Teacher cache is missing zero_swap_self_kl_floor. Regenerate the teacher cache.")
+        return
+    floor_obj = manifest.get("zero_swap_self_kl_floor")
+    floor_kl = floor_obj.get("mean_kl") if isinstance(floor_obj, dict) else None
+    try:
+        floor_val = float(floor_kl)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Teacher cache has invalid zero_swap_self_kl_floor.mean_kl={floor_kl!r}; "
+            "regenerate the teacher cache."
+        ) from None
+    if not math.isfinite(floor_val) or floor_val < -1e-6 or floor_val > MAX_TEACHER_SELF_KL:
+        raise ValueError(
+            f"Teacher cache zero_swap_self_kl_floor.mean_kl={floor_val!r} is outside "
+            f"[-1e-6, {MAX_TEACHER_SELF_KL}]; regenerate the teacher cache."
+        )
+
 
 def _load_bf16_teacher_model(
     model_id_or_dir: str,
@@ -191,6 +233,47 @@ def _locate_lm_head(model: Any) -> tuple[str, Any]:
     raise RuntimeError("Could not locate `lm_head` module on model.")
 
 
+def extract_logit_postproc(config: Any) -> dict[str, float | None] | None:
+    """Describe the text decoder's output scaling and final soft cap, in forward order."""
+    def field(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    cfg = field(config, "text_config") or config
+    root_type = str(field(config, "model_type") or "").lower()
+    text_type = str(field(cfg, "model_type") or "").lower()
+
+    def finite_pos(key: str) -> float | None:
+        try:
+            value = float(field(cfg, key))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if (math.isfinite(value) and value > 0.0) else None
+
+    scale = finite_pos("output_multiplier")
+    if scale is None:
+        scale = finite_pos("lm_head_multiplier")
+    if scale is None and root_type != "cohere2_vision":
+        scale = finite_pos("logit_scale")
+    if scale is None and root_type != "minicpm3" and text_type != "minicpm3":
+        raw_scaling = finite_pos("logits_scaling")
+        if raw_scaling is not None:
+            if root_type.startswith("hyperclova") or text_type.startswith("hyperclova"):
+                scale = raw_scaling
+            else:
+                scale = 1.0 / raw_scaling
+    if scale == 1.0 or (scale is not None and (not math.isfinite(scale) or scale <= 0.0)):
+        scale = None
+    if root_type == "gemma3":
+        cap = None
+    else:
+        cap = finite_pos("final_logit_softcapping")
+        if cap is None:
+            cap = finite_pos("logits_soft_cap")
+    if scale is None and cap is None:
+        return None
+    return {"scale": scale, "softcap": cap}
+
+
 def _reconstruct_teacher_logits(
     hidden_fp32: Any,
     lm_head_weight: Any,
@@ -198,6 +281,7 @@ def _reconstruct_teacher_logits(
     *,
     device: str = "cuda:0",
     chunk_tokens: int = 256,
+    logit_postproc: dict[str, Any] | None = None,
 ) -> Any:
     import torch
     import torch.nn.functional as F
@@ -215,13 +299,25 @@ def _reconstruct_teacher_logits(
             if (lm_head_bias.device == dev and lm_head_bias.dtype == torch.float32)
             else lm_head_bias.to(device=dev, dtype=torch.float32)
         )
+
+    scale = (logit_postproc or {}).get("scale")
+    softcap = (logit_postproc or {}).get("softcap")
+
+    def project(hidden: Any) -> Any:
+        logits = F.linear(hidden.to(device=dev, dtype=torch.float32), w, b)
+        if scale is not None:
+            logits = logits * float(scale)
+        if softcap is not None:
+            cap = float(softcap)
+            logits = torch.tanh(logits / cap) * cap
+        return logits
+
     n_tok = int(hidden_fp32.shape[0])
     if dev.type == "cuda" and n_tok <= 4096:
-        return F.linear(hidden_fp32.to(device=dev, dtype=torch.float32), w, b)
+        return project(hidden_fp32)
     parts = []
     for i in range(0, n_tok, chunk_tokens):
-        h = hidden_fp32[i : i + chunk_tokens].to(device=dev, dtype=torch.float32)
-        parts.append(F.linear(h, w, b).cpu())
+        parts.append(project(hidden_fp32[i : i + chunk_tokens]).cpu())
     return torch.cat(parts, dim=0)
 
 
@@ -254,6 +350,7 @@ def _capture_teacher_track(
     shards_dir = cache_dir / "docs"
     shards_dir.mkdir(exist_ok=True)
 
+    logit_postproc = extract_logit_postproc(getattr(teacher_model, "config", None))
     lm_head_name, lm_head_mod = _locate_lm_head(teacher_model)
     lm_w_cpu = lm_head_mod.weight.detach().to(dtype=torch.float32, device="cpu").contiguous()
     lm_b_cpu = (
@@ -301,7 +398,9 @@ def _capture_teacher_track(
                 shard_name = f"doc_{idx:04d}_{safe_did}.safetensors"
                 save_file({"hidden_states": h_scored}, str(shards_dir / shard_name))
 
-                rec_logits = _reconstruct_teacher_logits(h_scored, lm_w_dev, lm_b_dev, device=device)
+                rec_logits = _reconstruct_teacher_logits(
+                    h_scored, lm_w_dev, lm_b_dev, device=device, logit_postproc=logit_postproc
+                )
                 self_res = kl_metrics_fp64_torch(
                     rec_logits,
                     out_logits.float(),
@@ -332,6 +431,13 @@ def _capture_teacher_track(
         hook_handle.remove()
 
     self_ci = bootstrap_arm_ci(self_kl_docs, metric_sum_key="sum_kl", n_bootstrap=n_bootstrap, seed=seed)
+    self_kl_mean = self_ci["point"]
+    if not math.isfinite(self_kl_mean) or self_kl_mean < -1e-6 or self_kl_mean > MAX_TEACHER_SELF_KL:
+        raise RuntimeError(
+            f"Teacher logit reconstruction mismatch (or extreme BF16 logit rounding): "
+            f"zero_swap_self_kl_floor={self_kl_mean!r} is outside [-1e-6, {MAX_TEACHER_SELF_KL}] "
+            f"(logit_postproc={logit_postproc!r})."
+        )
     manifest = {
         "schema": SCHEMA_TEACHER_CACHE,
         "created_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -347,6 +453,7 @@ def _capture_teacher_track(
         "fp32_lm_head": bool(fp32_lm_head),
         "dropped_empty_assistant_docs": int(dropped_empty_assistant_docs),
         "lm_head": {
+            **({"logit_postproc": logit_postproc} if logit_postproc is not None else {}),
             "module_name": lm_head_name,
             "shape": list(lm_w_cpu.shape),
             "weight_fp32_sha256": lm_w_sha,
@@ -369,11 +476,13 @@ def _capture_teacher_track(
 
 
 __all__ = [
+    "MAX_TEACHER_SELF_KL",
     "_capture_teacher_track",
     "_load_bf16_teacher_model",
     "_locate_lm_head",
     "_normalize_teacher_spec",
     "_reconstruct_teacher_logits",
     "_resolve_track_cache_dir",
+    "extract_logit_postproc",
     "validate_teacher_cache_manifest",
 ]

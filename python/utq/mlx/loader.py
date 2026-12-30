@@ -12,7 +12,7 @@ import json
 import pathlib
 from typing import Any
 
-from .._core.model_specs import config_has_ple_layers, is_visual_key
+from .._core.model_specs import config_has_ple_layers
 from .._core.overlay import POLICY_MLX, OverlayBase, open_overlay_base
 from .._core.paths import read_safetensors_header, require_safe_rel_path
 from ..pack import verify_utq_dir
@@ -31,9 +31,12 @@ from .deepseek_v41 import (
     parse_woa_group_prefix,
 )
 from .embedding import _get_utq_mlx_embedding_cls
-from .kernels import _configure_ultra_mlx_cmd_batch, _install_ultra_qwen4_decode_stride
+from .fused import bind_fused_part, fused_destination, validate_fusions
+from .kernels import _configure_ultra_mlx_cmd_batch, _install_ultra_decode_stride, _install_ultra_qwen4_decode_stride
 from .layout import _get_default_mlx_layout, transcode_to_lane_major
 from .linear import _get_utq_mlx_linear_cls
+from .mla_absorb import absorb_mla, mla_parent
+from .module_paths import has_visual_modules, is_visual_prefix
 from .moe import _get_utq_mlx_switch_glu_cls
 from .per_expert import _bind_completed_moe_triplet, _bind_per_expert_moe_triplet
 from .siblings import _wire_sibling_groups
@@ -105,13 +108,6 @@ def load_mlx_model(
             f"{mdir} has unsupported packaging_mode={pkg_mode!r}; expected 'complete' or 'overlay'."
         )
 
-    # Fail closed early on malformed or incomplete MoE triplets before loading any shards
-    moe_groups = _group_moe_triplets(tensors_cfg)
-    moe_pfx_to_group: dict[str, tuple[str, str]] = {}
-    for parent_pfx, roles in moe_groups.items():
-        for role, pfx in roles.items():
-            moe_pfx_to_group[pfx] = (parent_pfx, role)
-
     raw_cfg = read_mlx_raw_config(mdir, base_path, model_config)
     use_vlm = should_use_mlx_vlm(raw_cfg, backend=backend)
     vlm_model_class: Any = None
@@ -128,15 +124,22 @@ def load_mlx_model(
     object.__setattr__(model, "_utq_mlx_backend", "mlx_vlm" if use_vlm else "mlx_lm")
     out_dtype = dtype if dtype is not None else _infer_model_dtype(config, mx)
 
+    skel_has_visual = has_visual_modules(model)
+    active_tensors = {k: v for k, v in tensors_cfg.items() if skel_has_visual or not is_visual_prefix(k)}
+    # Fail closed early on malformed or incomplete MoE triplets before loading any shards
+    moe_groups = _group_moe_triplets(active_tensors)
+    moe_pfx_to_group: dict[str, tuple[str, str]] = {}
+    for parent_pfx, roles in moe_groups.items():
+        for role, pfx in roles.items():
+            moe_pfx_to_group[pfx] = (parent_pfx, role)
+
     lm_obj = getattr(model, "language_model", None)
     is_ds41 = str(config.get("model_type") or "") in ("deepseek_v41", "deepseek_v4")
     ds41_n_layers = len(getattr(lm_obj, "layers", ())) or int(config.get("num_hidden_layers") or 40)
     has_mtp = hasattr(lm_obj, "mtp") if lm_obj is not None else False
     moe_parent_to_modpath: dict[str, str] = {}
     for parent_pfx in sorted(moe_groups):
-        if is_visual_key(parent_pfx) or (
-            is_ds41 and not has_mtp and is_ds41_mtp_prefix(parent_pfx, n_layers=ds41_n_layers)
-        ):
+        if is_ds41 and not has_mtp and is_ds41_mtp_prefix(parent_pfx, n_layers=ds41_n_layers):
             continue
         mod_path = _resolve_mlx_moe_module_path(model, parent_pfx)
         if mod_path is None:
@@ -149,15 +152,32 @@ def load_mlx_model(
     utq_owned_modpaths: set[str] = set()
     for mp in moe_parent_to_modpath.values():
         utq_owned_modpaths.update((mp, f"{mp}.gate_proj", f"{mp}.up_proj", f"{mp}.down_proj"))
-    for pfx, tinfo in tensors_cfg.items():
-        if str(tinfo.get("kind")) == "moe" or is_visual_key(pfx):
+    fused_paths: dict[str, str] = {}
+    mla_paths: dict[str, str] = {}
+    direct_paths: dict[str, str] = {}
+    for pfx, tinfo in active_tensors.items():
+        if str(tinfo.get("kind")) == "moe":
             continue
         if is_ds41 and not has_mtp and is_ds41_mtp_prefix(pfx, n_layers=ds41_n_layers):
             continue
         woa_g = parse_woa_group_prefix(pfx, n_layers=ds41_n_layers) if is_ds41 else None
         mp = _resolve_mlx_module_path(model, woa_g[0] if woa_g is not None else pfx)
         if mp is not None:
+            if mp in utq_owned_modpaths and woa_g is None:
+                raise ValueError(f"Multiple UTQ tensors target {mp!r} (including {pfx!r})")
+            direct_paths[pfx] = mp
             utq_owned_modpaths.add(mp)
+        elif tinfo["kind"] == "dense" and (dest := fused_destination(model, pfx)) is not None:
+            fused_paths[pfx] = dest
+        elif tinfo["kind"] == "dense" and (parent := mla_parent(model, pfx)) is not None:
+            if any(parent + "." + key in utq_owned_modpaths for key in ("embed_q", "unembed_out")):
+                raise ValueError(f"Conflicting UTQ tensors for {parent!r} latent attention")
+            mla_paths[pfx] = parent
+            utq_owned_modpaths.update((parent + ".embed_q", parent + ".unembed_out"))
+        else:
+            raise KeyError(f"UTQ tensor {pfx!r} not found in MLX model skeleton ({config.get('model_type')})")
+    validate_fusions(fused_paths, utq_owned_modpaths)
+    utq_owned_modpaths.update(fused_paths.values())
 
     # 1. Load & sanitize all non-UTQ / passthrough tensors (binding FP8 / NF4 PLE & Engram before mx.load/sanitize)
     model, sanitized_passthrough, aux_param_keys = _load_sanitized_passthrough(
@@ -174,6 +194,7 @@ def load_mlx_model(
         config=config,
         raw_cfg=raw_cfg,
         use_vlm=use_vlm,
+        skel_has_visual=skel_has_visual,
         vlm_model_class=vlm_model_class,
         vlm_model_config=vlm_model_config,
         out_dtype=out_dtype,
@@ -183,7 +204,7 @@ def load_mlx_model(
 
     # 2. Group UTQ tensors by shard so each shard is opened once and freed promptly
     by_shard: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-    for pfx, tinfo in tensors_cfg.items():
+    for pfx, tinfo in active_tensors.items():
         by_shard.setdefault(str(tinfo["shard"]), []).append((pfx, tinfo))
 
     utq_linear_cls = _get_utq_mlx_linear_cls()
@@ -192,6 +213,7 @@ def load_mlx_model(
     loaded_param_keys: set[str] = set(aux_param_keys)
     tied_embed_state: dict[str, Any] | None = None
     pending_moe: dict[str, dict[str, dict[str, Any]]] = {}
+    pending_fused: dict[str, dict[str, Any]] = {}
     pending_woa: dict[str, dict[int, Any]] = {}
 
     for shard_name, entries in by_shard.items():
@@ -222,11 +244,6 @@ def load_mlx_model(
                 if is_ds41 and not has_mtp and is_ds41_mtp_prefix(pfx, n_layers=ds41_n_layers):
                     continue
                 woa_g = parse_woa_group_prefix(pfx, n_layers=ds41_n_layers) if (is_ds41 and kind == "dense") else None
-                mod_path = _resolve_mlx_module_path(model, woa_g[0] if woa_g is not None else pfx)
-                if mod_path is None:
-                    if is_visual_key(pfx):
-                        continue
-                    raise KeyError(f"UTQ tensor {pfx!r} not found in MLX model skeleton ({config.get('model_type')})")
 
             sr_key = f"{pfx}.scales"
             if sr_key not in shard_tensors:
@@ -295,6 +312,19 @@ def load_mlx_model(
                 raise KeyError(f"{pfx}: missing .trellis in {shard_name}")
             tw = shard_tensors.pop(tw_key)
 
+            if pfx in fused_paths:
+                lin = utq_linear_cls(tw, sr, su, codebook_id=cid, orig_shape=orig_sh, chunk_m=chunk_m)
+                bind_fused_part(
+                    mx, model, fused_paths[pfx], pfx, lin, pending_fused, sanitized_passthrough, loaded_param_keys
+                )
+                del tw
+                continue
+            if pfx in mla_paths:
+                weight = pkg.dequantize_utq_mlx(tw, sr, su, codebook_id=cid, orig_shape=orig_sh, out_dtype=out_dtype)
+                absorb_mla(mx, model, mla_paths[pfx], weight, loaded_param_keys)
+                del tw, weight
+                continue
+            mod_path = direct_paths[pfx]
             target_mod = _get_mlx_submodule(model, mod_path)
             if kind == "dense":
                 if woa_g is not None:
@@ -372,6 +402,8 @@ def load_mlx_model(
             mx.synchronize()
         mx.clear_cache()
 
+    if pending_fused:
+        raise ValueError(f"Incomplete UTQ fused projection(s): {sorted(pending_fused)}")
     if pending_moe:
         raise ValueError(f"Incomplete UTQ MoE triplet(s) after loading shards: {sorted(pending_moe.keys())}")
     bind_ds41_grouped_woa(mx, model, pending_woa, loaded_param_keys)
@@ -380,7 +412,9 @@ def load_mlx_model(
     )
 
     # 3. Strict completeness & shape validation for all remaining passthrough parameters
-    _validate_and_load_passthrough(model, mdir, sanitized_passthrough, loaded_param_keys)
+    _validate_and_load_passthrough(
+        model, mdir, sanitized_passthrough, loaded_param_keys, skel_has_visual=skel_has_visual
+    )
     sanitized_passthrough.clear()
     model.eval()
     if distributed_group is not None and int(distributed_group.size()) > 1:
@@ -393,10 +427,18 @@ def load_mlx_model(
         gc.collect()
     if use_vlm and ple_source_dir is not None:
         finalize_mlx_vlm_after_eval(model, ple_source_dir)
-        _install_ultra_qwen4_decode_stride(mx, model=model)
-        from .exact_verify import _preserve_qwen4_prefill
+        if config.get("model_type") in ("qwen4_moe", "qwen4_exp"):
+            _install_ultra_qwen4_decode_stride(mx, model=model)
+            from .exact_verify import _preserve_qwen4_prefill
 
-        _preserve_qwen4_prefill(model)
+            _preserve_qwen4_prefill(model)
+
+    if distributed_group is None and config.get("model_type") not in ("qwen4_moe", "qwen4_exp"):
+        _install_ultra_decode_stride(mx, model)
+        if not use_vlm:
+            from .shared_expert import install_shared_experts
+
+            install_shared_experts(model, utq_linear_cls, nn.Linear)
 
     tokenizer = _load_tokenizer_or_processor(
         model,

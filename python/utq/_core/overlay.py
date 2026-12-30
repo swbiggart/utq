@@ -18,6 +18,7 @@ from .paths import (
     require_safe_rel_path,
     validate_safe_rel_path,
 )
+from .target_coverage import select_unindexed_safetensors
 
 
 OVERLAY_BUNDLED_SUBDIR = "base_weights"
@@ -264,12 +265,13 @@ def list_overlay_base_shards(
         break
 
     if index_keys is None and not shard_paths:
-        for cand in sorted(bdir.glob("*.safetensors")):
+        for sname in select_unindexed_safetensors(bdir, allowed_snapshot_subdirs=_OVERLAY_SNAPSHOT_SUBDIRS):
+            cand = bdir / sname
             if cand.is_file():
                 errs = []
                 safe = validate_safe_rel_path(
                     bdir,
-                    cand.name,
+                    sname,
                     "overlay base dir",
                     errs,
                     allowed_snapshot_subdirs=_OVERLAY_SNAPSHOT_SUBDIRS,

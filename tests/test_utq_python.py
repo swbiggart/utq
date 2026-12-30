@@ -342,7 +342,7 @@ class TestUtqPython(unittest.TestCase):
         # 3. Multi-step demote edge case: 1 small unit + 1 large unit (4x step) where greedy promotes small 3x
         #    and blocks the large unit, while demoting small 3 steps unlocks the large unit!
         hdrs_2u: dict[str, tuple[str, list[int]]] = {
-            "model.layers.0.mlp.gate_proj.weight": ("BF16", [256, 256]),
+            "model.layers.0.mlp.down_proj.weight": ("BF16", [256, 256]),
             "model.layers.1.mlp.experts.gate_up_proj": ("BF16", [4, 512, 256]),
             "model.layers.1.mlp.experts.down_proj": ("BF16", [4, 256, 256]),
         }

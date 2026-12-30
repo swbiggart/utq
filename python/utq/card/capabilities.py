@@ -42,7 +42,7 @@ RUNTIME_CAPABILITIES: tuple[RuntimeCapability, ...] = (
         runtime=f"`vllm serve --quantization utq` (vLLM {VERIFIED_VLLM_VERSION})",
         hardware="NVIDIA CUDA (`sm_80`–`sm_120`)",
         packaging="Complete & verified overlay",
-        status="Dense & embedding (`TP=1`), aligned MoE (`TP>=1`)",
+        status="Aligned dense, embedding and `lm_head` slices, aligned MoE (`TP>=1`)",
     ),
     RuntimeCapability(
         key="mlx",

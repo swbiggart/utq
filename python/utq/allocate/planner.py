@@ -7,112 +7,21 @@ import math
 import pathlib
 from typing import Any
 
-from .._core.geometry import srow_bytes, su_bytes, trellis_bytes
-from ..pack import UTQ_ALIGN, UTQ_EMBED_LEAF_NAMES, default_codebook_for_bpw_x2, valid_bpw_codebook
+from ..pack import UTQ_ALIGN, default_codebook_for_bpw_x2, valid_bpw_codebook
+from .dense_pin import _compute_aux_quant_adjustment, _find_aux_header_key, resolve_dense_bpw_pin  # noqa: F401
 from .discovery import (
-    _logical_nk,
-    _scale_companions,
-    _unpack_hdr_entry,
     analyze_checkpoint_geometry,
     read_checkpoint_tensor_headers,
 )
 from .sensitivity import _match_proj_pin, load_sensitivity, parse_pins, resolve_distortion_curve
 from .solver import _solve_units
-from .types import GIB, AllocUnit, _tensor_nbytes, bpw_to_bpw_x2
+from .types import GIB, AllocUnit, bpw_to_bpw_x2
 from .vram_budget import (
     DEFAULT_GPU_MEMORY_UTILIZATION,
     DEFAULT_MAX_MODEL_LEN,
     compute_vram_budget,
     finalize_memory_budget,
 )
-
-_AUX_EMBED_CANDIDATES: tuple[str, ...] = (
-    "model.embed_tokens.weight",
-    "model.language_model.embed_tokens.weight",
-    "language_model.model.embed_tokens.weight",
-    "transformer.wte.weight",
-    "gpt_neox.embed_in.weight",
-    "model.tok_embeddings.weight",
-    "tok_embeddings.weight",
-    "embed_tokens.weight",
-    "embed.weight",
-)
-_AUX_LM_HEAD_CANDIDATES: tuple[str, ...] = (
-    "lm_head.weight",
-    "language_model.lm_head.weight",
-    "model.lm_head.weight",
-    "output.weight",
-    "embed_out.weight",
-    "head.weight",
-)
-_AUX_SKIP_TOKENS: tuple[str, ...] = ("visual.", ".visual.", "vision_", "mtp.", ".mtp.", "audio.", "speech.")
-
-
-def _find_aux_header_key(headers: dict[str, tuple[Any, ...]], role: str) -> str | None:
-    cands = _AUX_EMBED_CANDIDATES if role == "embed" else _AUX_LM_HEAD_CANDIDATES
-    for k in cands:
-        if k in headers:
-            return k
-    if role == "embed":
-        hits = [
-            k
-            for k in sorted(headers)
-            if k.endswith(".weight")
-            and not any(tok in k for tok in _AUX_SKIP_TOKENS)
-            and k[: -len(".weight")].rsplit(".", 1)[-1] in UTQ_EMBED_LEAF_NAMES
-        ]
-        if len(hits) == 1:
-            return hits[0]
-    return None
-
-
-def _compute_aux_quant_adjustment(
-    headers: dict[str, tuple[Any, ...]],
-    offloaded_names: list[str],
-    *,
-    embed_bpw: float | str | None,
-    lm_head_bpw: float | str | None,
-) -> tuple[int, dict[str, Any]]:
-    """Compute exact `utq.v1` resident byte delta when `embed_tokens` and/or `lm_head` are quantized."""
-    off_set = set(offloaded_names)
-    delta_bytes = 0
-    details: dict[str, Any] = {}
-    for role, raw_bpw, flag in (
-        ("embed", embed_bpw, "--embed-bpw"),
-        ("lm_head", lm_head_bpw, "--lm-head-bpw"),
-    ):
-        if raw_bpw is None:
-            continue
-        rx2 = bpw_to_bpw_x2(raw_bpw)
-        key = _find_aux_header_key(headers, role)
-        if key is None:
-            raise ValueError(
-                f"Cannot apply {flag}: no separate {role}.weight tensor found in checkpoint headers"
-            )
-        if key in off_set:
-            raise ValueError(f"Cannot combine {flag} with --offload-pattern matching {key!r}")
-        dt, sh, explicit_nb = _unpack_hdr_entry(headers[key])
-        if len(sh) != 2 or sh[0] <= 0 or sh[1] <= 0:
-            raise ValueError(f"Expected 2D [V, D] tensor for {key!r}, got shape {sh}")
-        comps = _scale_companions(key, headers)
-        n_rows, k_cols = _logical_nk(dt, sh, has_scale=bool(comps))
-        orig_nb = _tensor_nbytes(dt, sh, explicit_nb)
-        for ck in comps:
-            if ck not in off_set:
-                cdt, csh, cnb = _unpack_hdr_entry(headers[ck])
-                orig_nb += _tensor_nbytes(cdt, csh, cnb)
-        utq_nb = trellis_bytes(1, n_rows, k_cols, rx2) + srow_bytes(1, n_rows) + su_bytes(k_cols) + UTQ_ALIGN
-        delta_bytes += utq_nb - orig_nb
-        details[role] = {
-            "key": key,
-            "shape": [int(n_rows), int(k_cols)],
-            "bpw_x2": rx2,
-            "bpw": round(0.5 * rx2, 1),
-            "orig_bytes": orig_nb,
-            "utq_bytes": utq_nb,
-            "saved_bytes": orig_nb - utq_nb,
-        }
-    return delta_bytes, details
 
 
 def _format_rate_spec(layer_rates: dict[int, int]) -> str:
@@ -164,6 +73,7 @@ def plan_allocation_from_headers(
     cb_id_override: int | None = None,
     embed_bpw: float | str | None = None,
     lm_head_bpw: float | str | None = None,
+    dense_bpw: float | str | None = None,
     exclude_proj: Any = None,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -197,6 +107,10 @@ def plan_allocation_from_headers(
     geom = analyze_checkpoint_geometry(
         headers, model_dir_name, scope=scope, offload_patterns=offload_patterns,
         config=config, exclude_proj=exclude_proj,
+    )
+    granularity, dense_rx2, dense_aux = resolve_dense_bpw_pin(
+        scope=scope, granularity=granularity, dense_bpw=dense_bpw,
+        layer_ids=geom.layer_ids, layer_projections=geom.layer_projections,
     )
     src_name, sens_gamma, lsens, psens = load_sensitivity(sensitivity, combine=sensitivity_combine)
     is_uniform_sens = src_name == "uniform" and not lsens and not psens
@@ -276,6 +190,9 @@ def plan_allocation_from_headers(
                     ov += p.su_bytes()
                 if idx_p == 0:
                     ov += UTQ_ALIGN
+                explicit_pin = _match_proj_pin(p, layer_pins, proj_pins, matched_proj_pins)
+                if explicit_pin is None and dense_rx2 is not None and p.kind == "dense":
+                    explicit_pin = dense_rx2
                 units.append(
                     AllocUnit(
                         unit_id=p.prefix,
@@ -283,7 +200,7 @@ def plan_allocation_from_headers(
                         projections=[p],
                         base_overhead_bytes=ov,
                         sensitivity=max(float(s_val), 1e-12),
-                        pinned_rx2=_match_proj_pin(p, layer_pins, proj_pins, matched_proj_pins),
+                        pinned_rx2=explicit_pin,
                     )
                 )
 
@@ -317,6 +234,8 @@ def plan_allocation_from_headers(
     aux_delta_bytes, aux_details = _compute_aux_quant_adjustment(
         headers, geom.offloaded_names, embed_bpw=embed_bpw, lm_head_bpw=lm_head_bpw
     )
+    if dense_aux is not None:
+        aux_details["dense"] = dense_aux
     fixed_res_total = geom.fixed_resident_bytes + extra_fixed_bytes + aux_delta_bytes
     base_non_trellis_quant = sum(u.base_overhead_bytes for u in units)
     total_quant_params = sum(u.n_params for u in units)

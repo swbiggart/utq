@@ -34,6 +34,7 @@ def _build_synthetic_utq_checkpoint(
     with_embed: bool = True,
     tied_embed: bool = False,
     with_bias: bool = True,
+    dense_prefix: str = "model.layers.0.self_attn.q_proj",
 ) -> tuple[pathlib.Path, pathlib.Path]:
     from utq.pack import (
         UTQ_BIT_ORDER,
@@ -62,11 +63,11 @@ def _build_synthetic_utq_checkpoint(
     )
 
     base_specs = [
-        TensorWriteSpec("model.layers.0.self_attn.q_proj.weight", "BF16", [64, 128], b"\x00" * (64 * 128 * 2)),
+        TensorWriteSpec(f"{dense_prefix}.weight", "BF16", [64, 128], b"\x00" * (64 * 128 * 2)),
         TensorWriteSpec("model.norm.weight", "BF16", [128], b"\x3f" * (128 * 2)),
     ]
     if with_bias:
-        base_specs.append(TensorWriteSpec("model.layers.0.self_attn.q_proj.bias", "BF16", [64], b"\x00" * (64 * 2)))
+        base_specs.append(TensorWriteSpec(f"{dense_prefix}.bias", "BF16", [64], b"\x00" * (64 * 2)))
     write_aligned_safetensors_streaming(base_dir / "model.safetensors", base_specs)
 
     utq_dir = root / ("utq_overlay" if overlay else "utq_complete")
@@ -106,9 +107,9 @@ def _build_synthetic_utq_checkpoint(
         write_aligned_safetensors_streaming(
             utq_dir / "model-utq-L000.safetensors",
             [
-                TensorWriteSpec("model.layers.0.self_attn.q_proj.trellis", "U32", [2, 16, 36], tw),
-                TensorWriteSpec("model.layers.0.self_attn.q_proj.scales", "F32", [64], sr),
-                TensorWriteSpec("model.layers.0.self_attn.q_proj.signs", "U32", [4], su_128),
+                TensorWriteSpec(f"{dense_prefix}.trellis", "U32", [2, 16, 36], tw),
+                TensorWriteSpec(f"{dense_prefix}.scales", "F32", [64], sr),
+                TensorWriteSpec(f"{dense_prefix}.signs", "U32", [4], su_128),
             ],
             metadata={
                 "format": "utq.v1",
@@ -118,7 +119,7 @@ def _build_synthetic_utq_checkpoint(
                 "layer_idx": "0",
                 "codebook_id": "2",
                 "bpw_x2": "9",
-                "orig_shapes_json": json.dumps({"model.layers.0.self_attn.q_proj": [64, 128]}),
+                "orig_shapes_json": json.dumps({dense_prefix: [64, 128]}),
             },
         )
 
@@ -373,6 +374,11 @@ def _make_mock_torch_and_utq_hf(
     fake_nn.Module = _MockModule  # type: ignore[attr-defined]
     fake_nn.Parameter = _MockParam  # type: ignore[attr-defined]
     fake_nn.Linear = _MockLinear  # type: ignore[attr-defined]
+    fake_nn.MultiheadAttention = type("MultiheadAttention", (_MockModule,), {})  # type: ignore[attr-defined]
+    special = type("NonDynamicallyQuantizableLinear", (_MockLinear,), {})
+    fake_nn.modules = types.SimpleNamespace(  # type: ignore[attr-defined]
+        linear=types.SimpleNamespace(NonDynamicallyQuantizableLinear=special)
+    )
     fake_nn.Embedding = _MockEmbedding  # type: ignore[attr-defined]
     fake_torch.nn = fake_nn  # type: ignore[attr-defined]
     fake_torch.dtype = str  # type: ignore[attr-defined]

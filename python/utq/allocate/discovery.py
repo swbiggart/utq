@@ -2,7 +2,6 @@
 """Header-only checkpoint geometry discovery delegating to `utq._core.discovery`."""
 from __future__ import annotations
 
-import json
 import pathlib
 import re
 from collections.abc import Collection
@@ -13,7 +12,7 @@ from .._core.discovery import (
     logical_nk as _logical_nk,
     scale_companions as _scale_companions,
 )
-from .._core.paths import assert_contained_file, read_safetensors_header, require_safe_rel_path
+from .._core.target_coverage import source_headers
 from .types import CheckpointGeometry, ProjectionSpec, _tensor_nbytes
 
 
@@ -25,36 +24,7 @@ def _unpack_hdr_entry(val: tuple[Any, ...]) -> tuple[str, list[int], int | None]
 
 def read_checkpoint_tensor_headers(model_dir: str | pathlib.Path) -> dict[str, tuple[str, list[int], int]]:
     """Read `{tensor_name: (dtype, shape, exact_nbytes)}` across all shards in O(header)."""
-    mdir = pathlib.Path(model_dir)
-    idx_path = assert_contained_file(mdir, "model.safetensors.index.json", "read_checkpoint_tensor_headers")
-    shard_files: list[pathlib.Path]
-    if idx_path is not None:
-        idx = json.loads(idx_path.read_text(encoding="utf-8"))
-        wmap = idx.get("weight_map", {})
-        unique_shards = sorted(set(str(v) for v in wmap.values()))
-        shard_files = [require_safe_rel_path(mdir, s, "read_checkpoint_tensor_headers") for s in unique_shards]
-    else:
-        single = assert_contained_file(mdir, "model.safetensors", "read_checkpoint_tensor_headers")
-        if single is not None:
-            shard_files = [single]
-        else:
-            shard_files = [
-                require_safe_rel_path(mdir, sp.name, "read_checkpoint_tensor_headers")
-                for sp in sorted(mdir.glob("*.safetensors"))
-            ]
-    if not shard_files:
-        raise FileNotFoundError(f"No .safetensors files found under {mdir}")
-
-    headers: dict[str, tuple[str, list[int], int]] = {}
-    for sp in shard_files:
-        hdr, _, _ = read_safetensors_header(sp)
-        for name, info in hdr.items():
-            if name == "__metadata__":
-                continue
-            offs = info.get("data_offsets", [0, 0])
-            nb = int(offs[1]) - int(offs[0])
-            headers[name] = (str(info["dtype"]), [int(d) for d in info["shape"]], nb)
-    return headers
+    return source_headers(pathlib.Path(model_dir))
 
 
 def analyze_checkpoint_geometry(
@@ -151,3 +121,66 @@ __all__ = [
     "analyze_checkpoint_geometry",
     "read_checkpoint_tensor_headers",
 ]
+
+
+def validate_plan_targets(plan, targets, *, dense_bpw=None, codebook=None, subset=False):
+    """Recompute allocation geometry from selected sources, including uniform layer plans."""
+    from .._core.geometry import bpw_to_bpw_x2, srow_bytes, su_bytes, trellis_bytes
+    from .._core.target_coverage import require_exact
+    from ..pack import UTQ_ALIGN, default_codebook_for_bpw_x2, valid_bpw_codebook
+
+    if plan is None:
+        return
+    remedy = "Regenerate the plan from the source checkpoint with matching --scope, --mode, and --exclude-proj."
+    layers = plan["layers"]
+    wanted = {str(lid) for lid in targets}
+    if not subset or not wanted.issubset(layers):
+        require_exact(wanted, list(layers), "plan layers")
+    pin = (plan.get("aux_quant_adjustments") or {}).get("dense") or {}
+    saved = (plan.get("convert_params") or {}).get("dense_bpw")
+    dense = dense_bpw if dense_bpw is not None else saved
+    pinned = bpw_to_bpw_x2(dense) if dense is not None else pin.get("bpw_x2")
+    budget = plan.get("budget_breakdown_bytes") or {}
+    total = 0
+    dense_count = dense_bytes = 0
+    for lid, rows in targets.items():
+        rec = layers[str(lid)]
+        assignments = rec.get("projections")
+        if "projections" in rec:
+            if not isinstance(assignments, dict):
+                raise ValueError(f"Invalid projection map for layer {lid}. {remedy}")
+            require_exact([t.prefix for t in rows], list(assignments), f"plan layer {lid}")
+        elif plan.get("granularity") == "projection" or rec.get("mixed_projections"):
+            raise ValueError(f"Layer {lid} lacks projection assignments. {remedy}")
+        size = UTQ_ALIGN
+        signs = set()
+        for t in rows:
+            assignment = assignments[t.prefix] if assignments else rec
+            rate = assignment["bpw_x2"]
+            cid = assignment.get("codebook_id", default_codebook_for_bpw_x2(rate))
+            if (type(rate) is not int or type(cid) is not int or not valid_bpw_codebook(rate, cid)
+                    or (codebook is not None and cid != codebook)):
+                raise ValueError(f"Invalid or conflicting precision/codebook for {t.prefix}. {remedy}")
+            payload = trellis_bytes(t.E, t.N, t.K, rate) + srow_bytes(t.E, t.N)
+            if t.kind == "dense":
+                dense_count += 1
+                dense_bytes += payload
+                if pinned is not None and rate != pinned:
+                    raise ValueError(f"Dense precision mismatch for {t.prefix}. {remedy}")
+            size += payload
+            if t.su_group not in signs:
+                size += su_bytes(t.K)
+                signs.add(t.su_group)
+        # Synthesized per-projection plans may record physical file size, including header padding.
+        if (assignments is None or budget) and rec.get("bytes") != size:
+            raise ValueError(
+                f"Layer {lid} allocation cannot be verified ({size} bytes expected, "
+                f"plan has {rec.get('bytes')}; check --mode/--exclude-proj match). {remedy}"
+            )
+        total += size
+    if not subset and (budget.get("quantized_bytes", total) != total
+                       or pin.get("n_projections", dense_count) != dense_count
+                       or pin.get("bpw_x2", pinned) != pinned
+                       or pin.get("trellis_and_srow_bytes", dense_bytes) != dense_bytes
+                       or (pinned is not None and not dense_count)):
+        raise ValueError(f"Inconsistent plan allocation or dense precision pin. {remedy}")

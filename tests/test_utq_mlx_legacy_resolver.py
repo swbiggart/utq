@@ -47,7 +47,7 @@ class TestLegacyVlmResolverFallback(unittest.TestCase):
             _resolve_vlm_model_class(
                 legacy_utils, {"model_type": "qwen4_moe", "model_file": "evil.py"}, ple_dir, False
             )
-        with self.assertRaisesRegex(ValueError, "built-in Qwen4"):
+        with self.assertRaisesRegex(ValueError, "mlx_vlm.models.deepseek_v41"):
             _resolve_vlm_model_class(legacy_utils, {"model_type": "deepseek_v41"}, ple_dir, False)
 
         wrong_utils = types.SimpleNamespace(get_model_and_args=lambda config, model_path=None: (other_mod, None))

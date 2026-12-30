@@ -107,6 +107,7 @@ class HfGenericAdapter:
             self._keys,
             self.index.tensor_meta,
             scope="dense",
+            config=self.config or None,
             strict_moe=_STRICT_MOE_DISCOVERY,
             exclude_proj=self.exclude_proj,
         )

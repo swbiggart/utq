@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..vision.detect import vision_notice
 from .constants import DEFAULT_CONFIDENT_THRESHOLD, SCHEMA_REPORT, _METRIC_SPECS
-from .ppl import _extract_tracks
+from .ppl import _extract_tracks, _report_vision
 
 
 def _fmt_opt_float(val: Any, fmt: str = "{:.5f}", suffix: str = "") -> str:
@@ -25,6 +26,23 @@ def _fmt_pval(val: Any) -> str:
     return f"{f:.5f}"
 
 
+def _comparison_notice(comparison: dict, *, markdown: bool = False) -> list[str]:
+    vision = comparison.get("vision_quantization") or {}
+    lines = []
+    if vision.get("mismatch"):
+        warning = "Vision quantization differs. The footprints are not directly comparable."
+        lines.append(f"> **{warning}**" if markdown else warning)
+    for key in ("arm_a", "arm_b"):
+        if key == "arm_b" and not vision.get("mismatch"):
+            break
+        for line in vision_notice(vision.get(key, {}), markdown=markdown):
+            if line and vision.get("mismatch"):
+                label = comparison[key + "_name"]
+                line = f"> {label}: {line[2:]}" if markdown else f"{label}: {line}"
+            lines.append(line)
+    return lines
+
+
 def render_comparison_markdown(comparison: dict[str, Any]) -> str:
     """Render a `compare_reports()` result as clean GitHub-Flavored Markdown."""
     a_name = str(comparison["arm_a_name"])
@@ -36,6 +54,7 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
         f"(seed `{comparison['seed']}`)",
         "",
     ]
+    lines.extend(_comparison_notice(comparison, markdown=True))
     for tname, tres in comparison["tracks"].items():
         p = tres["paired"]
         arm_a = tres["arm_a"]
@@ -131,6 +150,7 @@ def render_eval_markdown(report: dict[str, Any]) -> str:
         f"`{_fmt_opt_float(fp.get('peak_vram_gib'), '{:.3f}')} GiB` peak VRAM",
         "",
     ]
+    lines.extend(vision_notice(_report_vision(report, check_identity=False), markdown=True))
     tracks = _extract_tracks(report)
     for tname, tdata in tracks.items():
         s = tdata["summary"]
@@ -180,6 +200,7 @@ def render_eval_summary(report: dict[str, Any], *, saved_paths: list[str] | None
     arm = str(report.get("arm_name") or "utq")
     fp = report.get("footprint") or {}
     lines: list[str] = [f"Model:      {arm}"]
+    lines.extend(vision_notice(_report_vision(report, check_identity=False)))
     fp_parts: list[str] = []
     if fp.get("disk_total_gib") is not None:
         fp_parts.append(f"{float(fp['disk_total_gib']):.2f} GiB disk")
@@ -220,6 +241,7 @@ def render_comparison_summary(comparison: dict[str, Any], *, saved_paths: list[s
     a_name = str(comparison["arm_a_name"])
     b_name = str(comparison["arm_b_name"])
     lines: list[str] = [f"Compare:    {a_name} vs {b_name}"]
+    lines.extend(_comparison_notice(comparison))
     for tname, tres in comparison["tracks"].items():
         p = tres["paired"]
         arm_a = tres["arm_a"]

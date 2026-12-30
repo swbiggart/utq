@@ -349,9 +349,11 @@ def _probe_parquet_size(url: str) -> int:
     return file_size
 
 
-def _http_range_get(url: str, start: int, end_inclusive: int) -> bytes:
+def _http_range_get(url: str | bytes, start: int, end_inclusive: int) -> bytes:
     if start < 0 or end_inclusive < start:
         raise ValueError(f"Invalid HTTP Range {start}-{end_inclusive}")
+    if isinstance(url, bytes):
+        return url[start : end_inclusive + 1]
     expected = end_inclusive - start + 1
     req = urllib.request.Request(
         url,
@@ -396,9 +398,14 @@ def _resolve_top_level_max_def(schema_elems: list[Any], col_b: bytes, column: st
     return 1
 
 
-def _iter_parquet_text_column(url: str, column: str = "text") -> Any:
+def _iter_parquet_text_column(
+    url: str | bytes, column: str = "text", *, file_size: int | None = None, reject_nulls: bool = False
+) -> Any:
     """Stream UTF-8 strings from a flat Parquet column via HTTP Range requests (stdlib-only)."""
-    file_size = _probe_parquet_size(url)
+    if isinstance(url, bytes):
+        file_size = len(url)
+    elif file_size is None:
+        file_size = _probe_parquet_size(url)
 
     tail = _http_range_get(url, file_size - 8, file_size - 1)
     footer_len, magic = struct.unpack("<I4s", tail)
@@ -510,6 +517,8 @@ def _iter_parquet_text_column(url: str, column: str = "text") -> Any:
             else:
                 raise RuntimeError(f"Unsupported Parquet page type={ptype}")
 
+            if reject_nulls and n_non_null != n_vals:
+                raise ValueError(f"Unexpected null in Parquet column {column!r}")
             if enc in (2, 8):
                 if n_non_null == 0:
                     strings: list[str] = []

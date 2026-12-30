@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned oMLX 0.8.7/0.8.8 loader for DeepSeek-V4.1 UTQ (K=1, K=2 DualRate, UTQ dense, DSpark MTP, SSD Engram)."""
+"""Contract-checked oMLX loader for DeepSeek-V4.1 UTQ (K=1, K=2 DualRate, UTQ dense, DSpark MTP, SSD Engram)."""
 from __future__ import annotations
 
 from contextlib import ExitStack
 import gc
-import hashlib
-import inspect
 import json
 import logging
 from pathlib import Path
@@ -26,6 +24,7 @@ from .embedding import _get_utq_mlx_embedding_cls
 from .layout import _get_default_mlx_layout, transcode_to_lane_major
 from .linear import _get_utq_mlx_linear_cls
 from .moe import _get_utq_mlx_switch_glu_cls
+from .omlx_contracts import ContractError, check_ds41
 from .omlx_ds41_hooks import (
     _UTQHeadWeightSentinel, _attach_omlx_engram, _install_ds41_hooks, _setup_ds41_dual_rate,
 )
@@ -34,22 +33,6 @@ from .siblings import _wire_sibling_groups
 from .skeleton import _get_mlx_submodule, _group_moe_triplets
 
 _LOG = logging.getLogger("omlx.utq.ds41")
-
-# Identical across oMLX 0.8.7 and 0.8.8. Core modules are required for native loading;
-# decode_fused is optional (drifting decode_fused degrades cleanly to fused=False).
-_DS41_CORE_PINS: tuple[tuple[str, str], ...] = (
-    ("model", "a59f3ffee0f790f52eca39d0444fe6da376b7d05be71bd6ecd862e11abacb7fe"),
-    ("language", "2ca8882bda187b2699b841ef191f981b7250038d4183d29726d2df13f32a599f"),
-    ("loading", "7adb1f2bb8c4f5829c7c5b5829b1772fba7ca7eb99a53285a709f075706a3735"),
-    ("convert", "c08f8b21e63ad5612f3392302545007462044096fca3f5a51bdb33435bb86e7c"),
-    ("dspark", "ac7e7efa39251e132cbb3f6fc6c1595dcc372a3186b82c9a1977ea102e8e761c"),
-    ("head", "16b7ecaef122021221b650126decb2a4f6525735df1d0e20846ba1de333a033a"),
-    ("engram", "60839fa9ebdf312fb227bb96fbac34effeff9c91a24e14b37c282667d3d0de97"),
-)
-_DS41_FUSED_PINS: tuple[tuple[str, str], ...] = (
-    ("decode_fused", "af1d5a41aa3592dc471e362a321bb1e88ef485fa060e6953fb54ab17d5c360b8"),
-)
-_DS41_PINS: tuple[tuple[str, str], ...] = _DS41_CORE_PINS + _DS41_FUSED_PINS
 
 _EXPERT_KEY_RX = re.compile(r"^((?:layers|mtp)\.\d+\.ffn\.experts)\.(\d+)\.(w[123])\.(weight|scale|scales|biases)$")
 _MOE_PARENT_RX = re.compile(r"^(?:language_model\.)?(?:layers\.(\d+)|mtp\.(\d+))\.ffn\.experts$")
@@ -69,45 +52,32 @@ def is_ds41_checkpoint(name: str | Path) -> bool:
     return False
 
 
-def _import_ds41_mods(verify_pins: bool) -> dict[str, Any]:
-    from .omlx import _PinError
-
+def _import_ds41_mods(fused: bool) -> dict[str, Any]:
     try:
+        from omlx.patches import mlx_lm_mtp
         from omlx.patches.deepseek_v41 import (
-            config, convert, decode_fused, decode_moe, decode_nax, dspark,
-            engram, head, language, loading, model, mtp, processing, quantization, storage,
+            config, convert, decode_fused, dspark, head, language, loading, model, mtp,
+            processing, quantization, storage, tool_parser,
         )
+        if not (callable(mlx_lm_mtp.get_mtp_depth) and callable(mlx_lm_mtp.is_mtp_active)
+                and callable(tool_parser.parse_tool_call)
+                and hasattr(tool_parser, "tool_call_start") and hasattr(tool_parser, "tool_call_end")):
+            raise ContractError("incompatible MTP or tool parser")
     except Exception as exc:
-        err = _PinError(f"missing oMLX deepseek_v41 core modules: {exc}")
-        err.core = True  # type: ignore[attr-defined]
-        raise err from exc
-    if not callable(getattr(decode_fused, "supported", None)):
-        err = _PinError("missing required omlx.patches.deepseek_v41.decode_fused.supported")
-        err.core = True  # type: ignore[attr-defined]
-        raise err
-
+        raise ContractError(f"missing oMLX deepseek_v41 core modules: {exc}", core=True) from exc
     mods = {
-        "config": config, "convert": convert, "decode_fused": decode_fused, "decode_moe": decode_moe,
-        "decode_nax": decode_nax, "dspark": dspark, "engram": engram, "head": head, "language": language,
-        "loading": loading, "model": model, "mtp": mtp, "processing": processing,
-        "quantization": quantization, "storage": storage,
+        "config": config, "convert": convert, "decode_fused": decode_fused, "dspark": dspark,
+        "head": head, "language": language, "loading": loading, "model": model, "mtp": mtp,
+        "processing": processing, "quantization": quantization, "storage": storage,
+        "mlx_lm_mtp": mlx_lm_mtp, "tool_parser": tool_parser,
     }
-    def _check_group(pins: tuple[tuple[str, str], ...], *, is_core: bool) -> None:
-        for key, digest in pins:
-            try:
-                got = hashlib.sha256(inspect.getsource(mods[key]).encode()).hexdigest()
-            except Exception as exc:
-                err = _PinError(f"cannot fingerprint omlx.patches.deepseek_v41.{key}: {exc}")
-                err.core = is_core  # type: ignore[attr-defined]
-                raise err from exc
-            if got != digest:
-                err = _PinError(f"unexpected omlx.patches.deepseek_v41.{key} source")
-                err.core = is_core  # type: ignore[attr-defined]
-                raise err
-
-    _check_group(_DS41_CORE_PINS, is_core=True)
-    if verify_pins:
-        _check_group(_DS41_FUSED_PINS, is_core=False)
+    if fused:
+        try:
+            from omlx.patches.deepseek_v41 import decode_moe, decode_nax
+        except Exception as exc:
+            raise ContractError(f"missing oMLX fused decode modules: {exc}") from exc
+        mods.update(decode_moe=decode_moe, decode_nax=decode_nax)
+    check_ds41(mods, fused=fused)
     return mods
 
 
@@ -278,14 +248,14 @@ def load_omlx_deepseek_v41(
     base_dir: str | Path | None = None, engram_dir: str | Path | None = None,
     allow_unverified_base: bool = False,
 ) -> tuple[Any, Any]:
-    """Load a DeepSeek-V4.1 `utq.v1` checkpoint natively into oMLX 0.8.7/0.8.8."""
+    """Load a DeepSeek-V4.1 `utq.v1` checkpoint natively into oMLX."""
     from .omlx import _set_install_stats
 
-    mods = _import_ds41_mods(verify_pins=fused)
+    mods = _import_ds41_mods(fused)
     mx, nn = _pkg()._require_mlx()
     from mlx.utils import tree_flatten
     from transformers import PreTrainedTokenizerFast
-    from omlx.patches.mlx_lm_mtp import get_mtp_depth, is_mtp_active
+    get_mtp_depth, is_mtp_active = mods["mlx_lm_mtp"].get_mtp_depth, mods["mlx_lm_mtp"].is_mtp_active
 
     mdir = Path(model_name)
     ver = verify_utq_dir(mdir, strict_utq=True, strict_align=False)
@@ -337,7 +307,9 @@ def load_omlx_deepseek_v41(
         engram_keys, eng_ids = _attach_omlx_engram(model, raw_cfg, engram_key_to_path, engram_meta, mods)
         exp_eng = {int(lid) for lid in (config.engram_layer_ids or ())}
         if exp_eng and eng_ids != exp_eng:
-            raise ValueError(f"Incomplete DS4.1 Engram attachment: attached {sorted(eng_ids)}, expected {sorted(exp_eng)}")
+            raise ValueError(
+                f"Incomplete DS4.1 Engram attachment: attached {sorted(eng_ids)}, expected {sorted(exp_eng)}"
+            )
         engram_attached = len(eng_ids)
 
         # 2. Compute UTQ ownership before streaming base weights.
@@ -546,9 +518,9 @@ def load_omlx_deepseek_v41(
         try:
             tok_dir = mdir if (mdir / "tokenizer.json").is_file() else (base_path or mdir)
             tokenizer = PreTrainedTokenizerFast.from_pretrained(tok_dir)
-            from omlx.patches.deepseek_v41.tool_parser import parse_tool_call, tool_call_end, tool_call_start
-            tokenizer.has_tool_calling, tokenizer.tool_parser = True, parse_tool_call
-            tokenizer.tool_call_start, tokenizer.tool_call_end = tool_call_start, tool_call_end
+            parser = mods["tool_parser"]
+            tokenizer.has_tool_calling, tokenizer.tool_parser = True, parser.parse_tool_call
+            tokenizer.tool_call_start, tokenizer.tool_call_end = parser.tool_call_start, parser.tool_call_end
             processor = mods["processing"].Processor(tokenizer, model.config)
             if model.config.engram_layer_ids:
                 model.language_model.set_tokenizer(tokenizer)

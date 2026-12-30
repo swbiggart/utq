@@ -22,6 +22,7 @@ from .._core.model_specs import (
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR, OverlayBase
 from .._core.paths import assert_contained_file, require_safe_rel_path
 from ._state import _pkg
+from .module_paths import module_candidates
 
 _OVERLAY_SUBDIRS = (OVERLAY_BUNDLED_SUBDIR,)
 
@@ -40,6 +41,22 @@ _SUPERSEDED_WEIGHT_SUFFIXES: tuple[str, ...] = (
     "_blocks",
     "_scales",
 )
+
+
+def _server_model_pin(model_ref: str, trust_remote_code: bool):
+    """Capture the approved local directory before either server accepts requests."""
+    approved = str(pathlib.Path(model_ref).expanduser().resolve(strict=True)) if trust_remote_code else None
+
+    def select(requested, adapter=None, draft=None):
+        if approved is None:
+            return requested
+        if adapter is not None or draft is not None:
+            raise ValueError("Remote code approval does not cover request adapters or draft models")
+        if requested is not None and str(requested) not in ("default_model", model_ref, approved):
+            raise ValueError("Remote code approval only covers the startup model")
+        return approved
+
+    return select
 
 
 def _resolve_model_dir(repo_or_dir: str | pathlib.Path, revision: str | None = None) -> pathlib.Path:
@@ -92,20 +109,7 @@ def _set_mlx_submodule(root: Any, dotted_path: str, new_module: Any) -> None:
 
 def _resolve_mlx_module_path(model: Any, hf_prefix: str) -> str | None:
     """Map an HF checkpoint prefix (e.g. `model.language_model.layers.0...` or `lm_head`) to MLX path."""
-    candidates = [hf_prefix]
-    if hf_prefix.startswith("model.language_model."):
-        tail = hf_prefix[len("model.language_model.") :]
-        candidates.append("language_model.model." + tail)
-        candidates.append("model." + tail)
-    elif hf_prefix.startswith("language_model.model."):
-        tail = hf_prefix[len("language_model.model.") :]
-        candidates.append("model." + tail)
-    elif not hf_prefix.startswith("language_model."):
-        candidates.append("language_model." + hf_prefix)
-    if hf_prefix in ("embed", "model.embed"):
-        candidates.extend(("language_model.embed_tokens", "model.embed_tokens", "embed_tokens"))
-    elif hf_prefix in ("head", "lm_head"):
-        candidates.extend(("language_model.head", "language_model.lm_head", "lm_head", "head"))
+    candidates = module_candidates(hf_prefix)
     if getattr(model, "model_type", None) == "deepseek_v41" or hf_prefix.startswith(("L", "dspark.")):
         from .deepseek_v41 import translate_ds41_dense_prefix
 
@@ -142,6 +146,17 @@ def _group_moe_triplets(
     tensors_cfg: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, str]]:
     """Validate and group all `kind='moe'` prefixes into `{parent_pfx: {role: pfx}}` triplets."""
+    leaves_by_parent: dict[str, set[str]] = {}
+    for pfx, info in tensors_cfg.items():
+        if info.get("kind") == "moe" and "." in pfx:
+            parent, leaf = pfx.rsplit(".", 1)
+            leaves_by_parent.setdefault(parent, set()).add(leaf)
+    for parent, leaves in leaves_by_parent.items():
+        if leaves in ({"w1", "w2"}, {"up_proj", "down_proj"}):
+            raise NotImplementedError(
+                f"Ungated 2-matrix MoE under {parent!r} ({sorted(leaves)}) is unsupported by the "
+                "3-matrix MLX SwitchGLU loader. Use --scope dense to leave experts unquantized."
+            )
     triplets = group_moe_triplets(tensors_cfg)
     moe_groups: dict[str, dict[str, str]] = {}
     for trip in triplets:
@@ -172,19 +187,7 @@ def _is_switch_glu_module(mod: Any) -> bool:
 
 def _resolve_mlx_moe_module_path(model: Any, hf_parent_pfx: str) -> str | None:
     """Resolve an HF MoE parent prefix (e.g. `*.mlp.experts` or `*.switch_mlp`) to an MLX `SwitchGLU` path."""
-    base_candidates = [hf_parent_pfx]
-    if hf_parent_pfx.startswith("model.language_model."):
-        tail = hf_parent_pfx[len("model.language_model.") :]
-        base_candidates.append("language_model.model." + tail)
-        base_candidates.append("model." + tail)
-    elif hf_parent_pfx.startswith("language_model.model."):
-        tail = hf_parent_pfx[len("language_model.model.") :]
-        base_candidates.append("model." + tail)
-    elif not hf_parent_pfx.startswith("language_model."):
-        if not hf_parent_pfx.startswith("model."):
-            base_candidates.append("model." + hf_parent_pfx)
-        base_candidates.append("language_model." + hf_parent_pfx)
-
+    base_candidates = module_candidates(hf_parent_pfx)
     seen: set[str] = set()
     candidates: list[str] = []
     for base in base_candidates:
@@ -208,6 +211,36 @@ def _resolve_mlx_moe_module_path(model: Any, hf_parent_pfx: str) -> str | None:
     return None
 
 
+def _probe_limited_swiglu(activation: Any) -> float | None:
+    """Check the live (up, gate) callable against Metal mode 1 once at binding."""
+    try:
+        limit = float(activation.limit)
+        if not math.isfinite(limit) or limit <= 0:
+            return None
+        mx, _ = _pkg()._require_mlx()
+        # Vary each operand independently. In particular, a negative gate below
+        # -L must retain its SiLU tail while an up value below -L must saturate.
+        edges = [limit * t for t in (-1.25, -1, -0.875, 0.875, 1, 1.25)]
+        anchor = min(limit / 2, 1.0)
+        ups = edges + [-anchor] * len(edges) + [anchor, -anchor]
+        # Keep negative SiLU values in the normal float32 range on Metal.
+        gates = [anchor] * len(edges) + [max(g, -80.0) for g in edges] + [-anchor, 0.0]
+        up = mx.array(ups, dtype=mx.float32)
+        gate = mx.array(gates, dtype=mx.float32)
+        result = activation(up, gate)
+        if result.shape != up.shape or result.dtype != mx.float32:
+            return None
+        for u, g, value in zip(ups, gates, result.tolist()):
+            g = min(g, limit)
+            expected = max(-limit, min(u, limit)) * g / (1.0 + math.exp(-g))
+            if not math.isclose(value, expected, rel_tol=2e-5):
+                return None
+        return limit
+    except Exception:
+        # Foreign modules can reject probe tensors or expose a different API.
+        return None
+
+
 def _infer_switch_glu_activation(target_mod: Any) -> tuple[int | None, float | None, float | None, Any | None]:
     """Infer `(act_mode, swiglu_limit, linear_beta, custom_activation)` from an `mlx-lm` `SwitchGLU` module."""
     act_obj = getattr(target_mod, "activation", None)
@@ -216,6 +249,10 @@ def _infer_switch_glu_activation(target_mod: Any) -> tuple[int | None, float | N
     cls_name = type(act_obj).__name__
     if cls_name == "SwiGLU":
         return 0, 0.0, 0.0, None
+    if cls_name == "LimitedSwiGLU":
+        limit = _probe_limited_swiglu(act_obj)
+        if limit is not None:
+            return 1, limit, 0.0, None
     if cls_name == "DeepseekV41SwiGLU":
         return 1, float(getattr(act_obj, "limit", 0.0) or 0.0), 0.0, None
     if cls_name == "SwigluOAI":
@@ -531,10 +568,16 @@ def _resolve_vlm_model_class(
         model_class, _ = resolve(config=cfg, model_path=ple_source_dir, trust_remote_code=bool(trust_remote_code))
         return model_class
     # Legacy mlx-vlm resolvers (e.g. 0.8.1) can import model_file when supplied a model_path.
-    # Restrict strictly to the in-process Qwen4 registry and never forward model_path.
-    if cfg.get("model_file") or cfg.get("model_type") not in ("qwen4_moe", "qwen4_exp"):
-        raise ValueError("Legacy mlx-vlm resolver requires built-in Qwen4 model without model_file")
+    # Only resolve built-in packages. Never pass a checkpoint path to this API.
+    if cfg.get("model_file"):
+        raise ValueError("Legacy mlx-vlm resolver requires a built-in model without model_file")
+    normalize = getattr(vlm_utils, "get_model_type", None)
+    name = normalize(cfg) if callable(normalize) else cfg.get("model_type")
+    if name == "qwen4_moe":
+        name = "qwen4_exp"
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError(f"Invalid built-in mlx-vlm model type {name!r}")
     model_class, _ = resolve(config=cfg, model_path=None)
-    if getattr(model_class, "__name__", None) != "mlx_vlm.models.qwen4_exp":
-        raise ValueError("Expected registered mlx_vlm.models.qwen4_exp model")
+    if getattr(model_class, "__name__", None) != f"mlx_vlm.models.{name}":
+        raise ValueError(f"Expected registered mlx_vlm.models.{name} model")
     return model_class

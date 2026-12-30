@@ -22,7 +22,7 @@ if str(UTQ_PY) not in sys.path:
 FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "NOTICE": "559cfbf276668e615a480790832a7784e4a3a760e5ed6a5d561c40ffe35b7173",
     "SPEC.md": "39ed0a759e66a0f19330cec161da9b7cb4800442aeb9d94c67d36c0a03536844",
-    "THIRD_PARTY_NOTICES.md": "c91a074cb413056d08c9e9fc1e228b1b48c183f0ed62cbdea07a3ada1f8c9385",
+    "THIRD_PARTY_NOTICES.md": "2b61400a089e89923f867fd17405389bc34f40a826dc1bf91fbab923c5f6a9f2",
     "conformance/vectors/v1/manifest.json": "37f50d237358c26734ce22dd7545c4e85139298da974f4291f9162afa6233df3",
     "conformance/vectors/v1/negative/neg_bpw_x2_1.safetensors": "c658a968c4c14f85b1cd11e4e39dda18b3d8fa1811e22a23e523a4c5e9c2600d",
     "conformance/vectors/v1/negative/neg_bpw_x2_13.safetensors": "4702097dea5859437ce8ad834f9cc5f8763e69f2bdb99ce88ce5ab2ce8721d6e",
@@ -93,11 +93,11 @@ FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "conformance/vectors/v1/positive/pair_cb2_r12.json": "08e1c48332432cdaedfc82b0b66be3dbc497e3b1d62dac9d6024e3fb51110e2b",
     "conformance/vectors/v1/positive/pair_cb2_r12.safetensors": "142cc7bbdebea79c916c222805cd675f587134a22d1d9308f4ac072ef3f50331",
     "include/utq_v1.h": "14655e483804e43dfafe46c1c99e36d4e8745b3ed6ffd0318afd70d46ab41ed3",
-    "kernels/cuda/kernels_utq.cuh": "72153f275adc7d72ffe75650c65420ad2cca0074fc376a9c20e128caf67e19ba",
-    "kernels/cuda/utq_cuda_runtime.cu": "8c69c16158056099388c759b384466c8820dacab7736bf4f94480d91dbf468f7",
-    "kernels/cuda/utq_cuda_runtime.h": "2394e518172a5cc0501c7553f85bfc3cc52c3fb189cd185a7e2bab82f8a4d90e",
-    "kernels/cuda/utq_cuda_verify.cu": "3635b5f163df3699500f3931b7e8585ee9dc01ba3eaff91fcff7c4553a2a59cb",
-    "kernels/cuda/utq_fp8_prefill.cuh": "911ce480851c0a8532c4cd13c8b64e3ced255668d3053a079ab37db09e493a0b",
+    "kernels/cuda/kernels_utq.cuh": "52d96ed93cb976c7676a522672d61b5b06029ea2fd7273e965502eca14ad38b8",
+    "kernels/cuda/utq_cuda_runtime.cu": "9d0ce0c1183cf5c4f273b29defaa68b8404c37c9377bcfe1e576af6913a71039",
+    "kernels/cuda/utq_cuda_runtime.h": "3f0fcc101eed622fff9cfa9273798fc8571c57f676e7f9b0ddfafcb5bd98b3e4",
+    "kernels/cuda/utq_cuda_verify.cu": "ec209d70250cad4c29688c5f61e67901f38ae475790edf7b1781251c352b8f5a",
+    "kernels/cuda/utq_fp8_prefill.cuh": "494bbc304ea574f8dce2d27e87079861641b923248be059955b8c9c63409646e",
     "kernels/metal/utq_kernels.metal": "a423974d14879ea33355e845ec087b9c0a7b37ebc36f8f316743870ef29949bf",
     "kernels/metal/utq_metal_runtime.h": "0fb4ca92ea6a95cef62abf38dc2389367bdaf6334a92bbd3097dacefc53f66b1",
     "kernels/metal/utq_metal_runtime.mm": "48ca3b755db3f95f1994fdf08bfc6171f0d18defa1ff110d4e6e2ece64369969",
@@ -107,7 +107,7 @@ FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "quantizer/utq_trellis_enc.metal": "5a34ee27e3d5e040542de676fec689e4773f67988992dd2b821975463baf38b2",
     "spec/VERSIONING.md": "82faa28f345f80a15e05365cc056fe01297acab499d674d41352a2bfc1a0b6ff",
     "spec/extensions.md": "9747f5a3cc25ee7aafda34192df67490722229b5d9a6f81f2df31fa6b5121f5c",
-    "spec/implementation-notes.md": "e2392fad85178ad08741d2fd51918dae67babbf7793e92012b86c198d0444f9b",
+    "spec/implementation-notes.md": "c2685707b4cd9bc39d3875d8e100d92db7413810a62e9a09b7204910e6e64a98",
     "spec/luts.bin": "b3250a49b3290b5904f3f77495dbe57601ca546e8bad47f712d7b704285efcbc",
     "spec/luts.sha256": "f27bfd4c58a3bb0b147c6fcdd589d8d56ff1b2ac4656da816b0a84ded8388313",
     "spec/utq_v1.md": "20558316db55d26c50f2d8ea53dd3a789d25f2ccecf5cae867ca821ef075cfe7",
@@ -427,12 +427,13 @@ def _ast_exported_names(path: pathlib.Path) -> set[str]:
 
 
 class TestUtqRefactorParity(unittest.TestCase):
-    def test_version_pinned_to_0_2_0(self) -> None:
+    def test_version_pinned_to_0_3_0(self) -> None:
         import utq
 
-        self.assertEqual(utq.__version__, "0.2.0")
+        self.assertEqual(utq.__version__, "0.3.0")
         pyproject_text = (UTQ_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.0"', pyproject_text)
+        self.assertIn('version = "0.3.0"', pyproject_text)
+        self.assertIn('version: "0.3.0"', (UTQ_ROOT / "CITATION.cff").read_text(encoding="utf-8").splitlines())
 
     def test_frozen_native_and_wire_files_sha256(self) -> None:
         # 1. Exact SHA-256 of every frozen native/wire/spec/notice file
@@ -454,6 +455,23 @@ class TestUtqRefactorParity(unittest.TestCase):
             }
             expected_files = {k for k in FROZEN_NATIVE_AND_WIRE_SHA256 if k.startswith(drel + "/")}
             self.assertEqual(actual_files, expected_files, f"Frozen dir file set drifted: {drel}")
+
+    def test_cuda_cb0_cb2_dispatch(self) -> None:
+        # The frozen header digest above protects the ABI. Check the runtime
+        # definitions and every dispatch, including the reversed FP8 parameters.
+        src = (UTQ_ROOT / "kernels/cuda/utq_cuda_runtime.cu").read_text(encoding="utf-8")
+        self.assertEqual(src.count('extern "C" '), 45)
+        mask = src.split("uint32_t utq_fused_cb_mask(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("m == 5u", mask)
+        switches = src.split("switch (utq_fused_cb_mask(")[1:]
+        self.assertEqual(len(switches), 7)
+        for switch in switches:
+            body = switch.split("default:", 1)[0]
+            self.assertIn("case 5u:", body)
+            mixed = body.split("case 5u:", 1)[1]
+            self.assertRegex(mixed, r"<(?:5, 0(?:, 1)?|0, 5)>")
+            self.assertRegex(mixed, r"nullptr, d_l\w+\[2\]")
+            self.assertNotIn("[1]", mixed)
 
     def test_mlx_inline_shader_strings_sha256(self) -> None:
         import utq.mlx as mp

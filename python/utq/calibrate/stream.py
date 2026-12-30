@@ -17,8 +17,7 @@ from .hooks import (
     finalize_moe_wave_hessians,
     register_wave_hessian_hooks,
 )
-
-_NORM_NAMES: tuple[str, ...] = ("norm", "final_layernorm", "ln_f", "norm_f", "hyper_connection_mixer")
+from .post_layer import _locate_post_layer_modules, apply_post_layer_modules
 
 
 def _extract_cpu_only_suffixes(model: Any) -> tuple[str, ...]:
@@ -143,32 +142,6 @@ def _rehydrate_arg(obj: Any, pool: dict[int, Any], device: Any, dev_cache: dict[
     if isinstance(obj, dict):
         return {k: _rehydrate_arg(v, pool, device, dev_cache) for k, v in obj.items()}
     return obj
-
-
-def _resolve_backbone_for_prefix(model: Any, layer_pfx: str) -> Any:
-    if layer_pfx == "layers":
-        return model
-    parent_chain = layer_pfx.rsplit(".", 1)[0]
-    cur = model
-    for part in parent_chain.split("."):
-        cur = getattr(cur, part, None)
-        if cur is None:
-            raise RuntimeError(f"--stream-layers: could not resolve backbone container for prefix {layer_pfx!r}")
-    return cur
-
-
-def _find_final_norm(model: Any, layer_pfx: str, *, required: bool) -> Any | None:
-    backbone = _resolve_backbone_for_prefix(model, layer_pfx)
-    for name in _NORM_NAMES:
-        cand = getattr(backbone, name, None)
-        if cand is not None:
-            return cand
-    if required:
-        raise RuntimeError(
-            f"--stream-layers: could not locate final normalization module on backbone ({layer_pfx}) "
-            "needed for exact hessian_lm_head.pt capture; omit --stream-layers or use --gpus."
-        )
-    return None
 
 
 def _infer_layer_returns_tuple(layer: Any) -> bool:
@@ -371,6 +344,7 @@ def stream_calibrate_layers(
     layers_mod: Any,
     layer_pfx: str,
     capture_layer_ids: list[int],
+    stage_moe_to_cpu: bool = True,
     layers_per_wave: int,
     use_moe_on_layer: dict[int, bool],
     moe_specs: dict[int, _MoeLayerSpec],
@@ -404,7 +378,7 @@ def stream_calibrate_layers(
     if not capture_set and lm_head_acc is None:
         return
     max_stream_lid = (n_total - 1) if lm_head_acc is not None else max(capture_set)
-    final_norm = _find_final_norm(model, layer_pfx, required=(lm_head_acc is not None))
+    post_mods = _locate_post_layer_modules(model, layer_pfx, required=True) if lm_head_acc is not None else []
     cpu_only_suffixes = _extract_cpu_only_suffixes(model)
 
     captured_docs = _capture_backbone_inputs(
@@ -468,7 +442,8 @@ def stream_calibrate_layers(
 
             if wave_capture:
                 H_cpu = finalize_dense_wave_hessians(H_gpu, H_cnt)
-                finalize_moe_wave_hessians(moe_H_gu, moe_H_dn, moe_hits)
+                if stage_moe_to_cpu:
+                    finalize_moe_wave_hessians(moe_H_gu, moe_H_dn, moe_hits)
                 _maybe_empty_cuda_cache(device)
                 dt_w = time.time() - t_w
                 wave_msg = (
@@ -493,14 +468,14 @@ def stream_calibrate_layers(
 
         if lm_head_acc is not None:
             want_fisher = bool(getattr(lm_head_acc, "capture_fisher", False)) and lm_head_mod is not None
-            _move_optional_module(final_norm, device)
-            if want_fisher:
-                _move_optional_module(lm_head_mod, device)
+            modules = [*post_mods, lm_head_mod] if want_fisher else post_mods
             try:
+                for module in modules:
+                    _move_optional_module(module, device)
                 with torch.no_grad():
                     for doc_cap in captured_docs:
                         h_dev = doc_cap.hidden_states_cpu.to(device)
-                        h_norm = final_norm(h_dev) if final_norm is not None else h_dev
+                        h_norm = apply_post_layer_modules(h_dev, post_mods)
                         lm_head_acc.update(h_norm)
                         if want_fisher and lm_head_mod is not None:
                             h_2d = h_norm.reshape(-1, int(h_norm.shape[-1]))
@@ -510,9 +485,8 @@ def stream_calibrate_layers(
                                 del lg_blk
                         del h_dev, h_norm
             finally:
-                if want_fisher:
-                    _move_optional_module(lm_head_mod, "cpu")
-                _move_optional_module(final_norm, "cpu")
+                for module in reversed(modules):
+                    _move_optional_module(module, "cpu")
                 _maybe_empty_cuda_cache(device)
     finally:
         captured_docs.clear()

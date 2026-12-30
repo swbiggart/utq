@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .._core.discovery import validate_stacked_moe_geometry
+from .coverage import validate_linears
 
 
 def _find_decoder_layers(model: Any) -> tuple[str, Any]:
@@ -16,13 +17,18 @@ def _find_decoder_layers(model: Any) -> tuple[str, Any]:
         ("model.layers", lambda m: m.model.layers),
         ("layers", lambda m: m.layers),
     ]
+    matches = []
     for pfx, getter in candidates:
         try:
             layers = getter(model)
             if layers is not None and len(layers) > 0:
-                return pfx, layers
+                matches.append((pfx, layers))
         except AttributeError:
             continue
+    if len(matches) > 1:
+        raise ValueError("Ambiguous live text backbones")
+    if matches:
+        return matches[0]
     raise RuntimeError("Could not locate decoder layers ModuleList on model")
 
 
@@ -47,6 +53,15 @@ _PROTECTED_HYBRID_LEAVES: frozenset[str] = frozenset({
     "a_log",
     "dt_bias",
     "shared_expert_gate",
+    "b_proj",
+    "f_a_proj",
+    "f_b_proj",
+    "g_a_proj",
+    "g_b_proj",
+    "q_conv1d",
+    "k_conv1d",
+    "v_conv1d",
+    "indexer",
     "router",
     "gate",
     "mhc",
@@ -141,6 +156,22 @@ def _assert_dense_decoder_layer(layer_mod: Any, layer_pfx: str) -> None:
         )
 
 
+def _canonical_linears(layer, prefix, *, include_shared=True):
+    from .._core.model_specs import DENSE_TARGET_SPECS
+    from ..sequential.config import resolve_sign_group_tag
+
+    groups = []
+    for rel, hkey, _ in DENSE_TARGET_SPECS:
+        if not include_shared and rel.startswith(("mlp.shared_expert.", "mlp.shared_experts.")):
+            continue
+        mod = layer
+        for part in rel.split("."):
+            mod = getattr(mod, part, None)
+        if _is_module_like_attr(mod) and not is_protected_hybrid_module(rel):
+            groups.append((f"{prefix}.{rel}", hkey, resolve_sign_group_tag(rel, "calibrate"), mod))
+    return groups
+
+
 def _iter_layer_linear_groups(
     layer_mod: Any,
     layer_pfx: str,
@@ -158,56 +189,19 @@ def _iter_layer_linear_groups(
     excl = set(normalize_exclude_proj(exclude_proj))
     if not allow_moe:
         _assert_dense_decoder_layer(layer_mod, layer_pfx)
-    out: list[tuple[str, str, str, Any]] = []
-    if hasattr(layer_mod, "self_attn"):
-        sa = layer_mod.self_attn
-        for pname in ("q_proj", "k_proj", "v_proj"):
-            if hasattr(sa, pname):
-                out.append((f"{layer_pfx}.self_attn.{pname}", "self_attn.qkv", "attn_in", getattr(sa, pname)))
-        if hasattr(sa, "o_proj"):
-            out.append((f"{layer_pfx}.self_attn.o_proj", "self_attn.o_proj", "attn_out", sa.o_proj))
-    if hasattr(layer_mod, "linear_attn"):
-        la = layer_mod.linear_attn
-        for pname in ("in_proj_qkv", "in_proj_z"):
-            if hasattr(la, pname):
-                out.append((f"{layer_pfx}.linear_attn.{pname}", "linear_attn.in_proj", "lin_in", getattr(la, pname)))
-        if hasattr(la, "out_proj"):
-            out.append((f"{layer_pfx}.linear_attn.out_proj", "linear_attn.out_proj", "lin_out", la.out_proj))
-    if hasattr(layer_mod, "mlp"):
-        mlp = layer_mod.mlp
-        for pname in ("gate_proj", "up_proj"):
-            if hasattr(mlp, pname):
-                out.append((f"{layer_pfx}.mlp.{pname}", "mlp.gate_up", "mlp_in", getattr(mlp, pname)))
-        if hasattr(mlp, "down_proj"):
-            out.append((f"{layer_pfx}.mlp.down_proj", "mlp.down", "mlp_dn", mlp.down_proj))
-        shared_exp = getattr(mlp, "shared_expert", None)
-        if shared_exp is not None:
-            for pname in ("gate_proj", "up_proj"):
-                if hasattr(shared_exp, pname):
-                    out.append((
-                        f"{layer_pfx}.mlp.shared_expert.{pname}",
-                        "mlp.shared_expert.gate_up",
-                        "sh_gu",
-                        getattr(shared_exp, pname),
-                    ))
-            if hasattr(shared_exp, "down_proj"):
-                out.append((
-                    f"{layer_pfx}.mlp.shared_expert.down_proj",
-                    "mlp.shared_expert.down",
-                    "sh_dn",
-                    shared_exp.down_proj,
-                ))
+    out = _canonical_linears(layer_mod, layer_pfx)
     if excl:
         pfx_dot = f"{layer_pfx}."
         out = [
             item for item in out
             if (item[0][len(pfx_dot):] if item[0].startswith(pfx_dot) else item[0]) not in excl
         ]
+    validate_linears(layer_mod, layer_pfx, out, excl)
     if not out and not allow_empty:
         raise ValueError(
             f"{layer_pfx} yielded 0 supported dense linear projections; "
             "the dense calibration path supports standard dense/hybrid decoder layers "
-            "(self_attn/linear_attn + mlp.{gate_proj,up_proj,down_proj} / mlp.shared_expert.*) and does not silently "
+            "(self_attn/linear_attn + mlp.{gate_proj,up_proj,down_proj} / mlp.shared_expert(s).*) and does not "
             "skip unrecognized or unsupported MoE layer layouts."
         )
     return out
@@ -228,7 +222,7 @@ def _iter_layer_non_moe_linear_groups(
     """
     if not allow_moe_layer:
         _assert_dense_decoder_layer(layer_mod, layer_pfx)
-    out: list[tuple[str, str, str, Any]] = []
+    out = _canonical_linears(layer_mod, layer_pfx, include_shared=False)
 
     def _add(container: Any, rel_container: str, pname: str, hkey: str, sug: str) -> None:
         mod = getattr(container, pname, None)
@@ -238,26 +232,6 @@ def _iter_layer_non_moe_linear_groups(
         if is_protected_hybrid_module(full_pfx):
             return
         out.append((full_pfx, hkey, sug, mod))
-
-    sa = getattr(layer_mod, "self_attn", None)
-    if sa is not None:
-        for pname in ("q_proj", "k_proj", "v_proj", "q_a_proj", "kv_a_proj_with_mqa"):
-            _add(sa, "self_attn", pname, "self_attn.qkv", "attn_in")
-        _add(sa, "self_attn", "q_b_proj", "self_attn.q_b_proj", "attn_qb")
-        _add(sa, "self_attn", "kv_b_proj", "self_attn.kv_b_proj", "attn_kvb")
-        _add(sa, "self_attn", "o_proj", "self_attn.o_proj", "attn_out")
-
-    la = getattr(layer_mod, "linear_attn", None)
-    if la is not None:
-        for pname in ("in_proj_qkv", "in_proj_z"):
-            _add(la, "linear_attn", pname, "linear_attn.in_proj", "lin_in")
-        _add(la, "linear_attn", "out_proj", "linear_attn.out_proj", "lin_out")
-
-    mlp = getattr(layer_mod, "mlp", None)
-    if mlp is not None:
-        for pname in ("gate_proj", "up_proj"):
-            _add(mlp, "mlp", pname, "mlp.gate_up", "mlp_in")
-        _add(mlp, "mlp", "down_proj", "mlp.down", "mlp_dn")
 
     if allow_moe_layer:
         for parent_attr in ("mlp", "ffn", "block_sparse_moe"):
@@ -274,6 +248,7 @@ def _iter_layer_non_moe_linear_groups(
                 for pname in ("down_proj", "w2"):
                     _add(sh_mod, rel, pname, f"{rel}.down", "shared_dn")
 
+    validate_linears(layer_mod, layer_pfx, out)
     if not out:
         kind = "non-MoE" if allow_moe_layer else "dense"
         raise ValueError(
@@ -389,8 +364,9 @@ def _validate_calibrate_layer_specs(
     layer_ids: list[int],
     hf_cfg: Any = None,
     model_name: str = "",
+    exclude_proj: tuple[str, ...] = (),
 ) -> None:
-    """Fail closed on unhandled MoE layouts, `scope='dense'` on MoE models, or empty layers."""
+    """Fail closed on unhandled MoE layouts or empty layers."""
     has_any_moe = bool(moe_specs)
     for lid in layer_ids:
         if lid in moe_specs:
@@ -406,30 +382,21 @@ def _validate_calibrate_layer_specs(
             f"Model {model_name or '<unknown>'!r} config declares routed MoE experts, but no supported "
             "MoE expert layout was discovered; refusing to calibrate without experts."
         )
-    if effective_scope == "dense" and has_any_moe:
-        raise ValueError(
-            f"scope='dense' is not allowed on MoE model {model_name or '<unknown>'!r} "
-            f"({len(moe_specs)} MoE layer(s) detected); use scope='auto', scope='experts', or scope='all'."
-        )
     if effective_scope == "experts" and not has_any_moe:
         raise ValueError(
             f"scope='experts' requested on {model_name or '<unknown>'!r}, "
             "but no MoE expert layers were discovered"
         )
+    if effective_scope == "experts":
+        return
     for lid in layer_ids:
-        if lid in moe_specs:
+        if lid in moe_specs and effective_scope == "auto":
             continue
-        l_specs = _iter_layer_linear_groups(layers_mod[lid], f"{layer_pfx}.{lid}")
-        if not l_specs:
-            raise ValueError(
-                f"Layer {lid} ({layer_pfx}.{lid}) yielded zero calibratable linear groups; "
-                "refusing to write an empty calibration shard."
-            )
-    if effective_scope == "all":
-        for lid in layer_ids:
-            if lid not in moe_specs:
-                continue
-            _iter_layer_linear_groups(layers_mod[lid], f"{layer_pfx}.{lid}", allow_moe=True, allow_empty=True)
+        _iter_layer_linear_groups(
+            layers_mod[lid], f"{layer_pfx}.{lid}", allow_moe=lid in moe_specs,
+            allow_empty=(lid in moe_specs and effective_scope == "all") or bool(exclude_proj),
+            exclude_proj=exclude_proj,
+        )
 
 
 def _apply_moe_activation_torch(

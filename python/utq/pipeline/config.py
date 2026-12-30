@@ -33,7 +33,7 @@ VALID_QUANTIZE_MODES: frozenset[str] = frozenset({"standard", "sequential"})
 
 
 def resolve_quantize_mode(mode: str | None, preset: str | None = "balanced") -> str:
-    """Resolve effective quantization mode (`--mode` overrides; `None` -> `'sequential'` on `'quality'`, else `'standard'`)."""
+    """Resolve effective quantization mode (`--mode` overrides; `None` always defaults to `'standard'`)."""
     if mode is not None:
         cleaned = str(mode).strip().lower()
         if cleaned not in VALID_QUANTIZE_MODES:
@@ -41,7 +41,8 @@ def resolve_quantize_mode(mode: str | None, preset: str | None = "balanced") -> 
                 f"Unsupported mode={mode!r} (expected one of {sorted(VALID_QUANTIZE_MODES)})"
             )
         return cleaned
-    return "sequential" if str(preset or "balanced").strip().lower() == "quality" else "standard"
+    _ = preset
+    return "standard"
 
 
 @dataclass
@@ -58,10 +59,10 @@ class QuantizeConfig:
     layers: list[int] | None = None
     hessian_dir: pathlib.Path | None = None
     damp: float = 1e-3
-    shrink_alpha: float = 200.0
+    shrink_alpha: float = 50.0
     block_ldl: int = 8
     chunk_experts: int = 32
-    warm_steps: int = 64
+    warm_steps: int = 128
     seed: int = 0x55545131
     resume: bool = True
     allow_no_hessian: bool = False
@@ -219,11 +220,11 @@ def _load_layer_hessians(
     shrink_alpha: float,
     num_experts_hint: int | None = None,
     dense_hessian_dir: pathlib.Path | None = None,
+    *, shapes_only: bool = False,
 ) -> dict[str, Any]:
     """Load per-layer Hessians from `.pt` dicts OR binary `L{li:02d}_{gu,dn}_f64.bin` + `hits_u64.bin` caches."""
     if hessian_dir is None and dense_hessian_dir is None:
         return {}
-    import numpy as np
     import torch
 
     def _load_pt_dict(hdir: pathlib.Path) -> dict[str, Any] | None:
@@ -236,14 +237,14 @@ def _load_layer_hessians(
             hdir / f"L{layer_idx}_hessians.pt",
         ):
             if cand.is_file():
-                obj = torch.load(cand, map_location="cpu", weights_only=True)
+                obj = torch.load(cand, map_location="meta" if shapes_only else "cpu", weights_only=True)
                 if isinstance(obj, dict):
                     hits = obj.get("hits")
                     loaded: dict[str, Any] = {}
                     for k, v in obj.items():
-                        if k == "hits":
+                        if k == "hits" and shapes_only:
                             continue
-                        if isinstance(v, torch.Tensor) and v.ndim == 3 and hits is not None:
+                        if isinstance(v, torch.Tensor) and v.ndim == 3 and hits is not None and not shapes_only:
                             loaded[k] = compute_heff_shrinkage(v, hits, shrink_alpha=shrink_alpha)
                         else:
                             loaded[k] = v
@@ -260,18 +261,27 @@ def _load_layer_hessians(
             gu_p = hessian_dir / f"L{layer_idx:02d}_gu_f64.bin"
             dn_p = hessian_dir / f"L{layer_idx:02d}_dn_f64.bin"
             if hits_p.is_file() and (gu_p.is_file() or dn_p.is_file()):
+                import numpy as np
+
                 hits_np = np.fromfile(hits_p, dtype=np.uint64)
                 E = int(hits_np.shape[0])
+                if not E or hits_p.stat().st_size != E * 8:
+                    raise ValueError(f"Invalid expert hit counts in {hits_p}")
                 if num_experts_hint is not None and E != num_experts_hint:
                     raise ValueError(f"Hessian hits E={E} != model E={num_experts_hint} for L{layer_idx}")
                 hits_t = torch.from_numpy(hits_np.astype(np.float64))
+                if not shapes_only:
+                    out["hits"] = hits_t
                 for hkey, bp in (("gate_up", gu_p), ("down", dn_p)):
                     if bp.is_file():
+                        size = bp.stat().st_size
+                        K = int(round((size // (8 * E)) ** 0.5))
+                        if E * K * K * 8 != size:
+                            raise ValueError(f"Unexpected binary Hessian size {size} in {bp} for E={E}")
+                        if shapes_only:
+                            out[hkey] = torch.empty(E, K, K, device="meta")
+                            continue
                         raw = np.fromfile(bp, dtype=np.float64)
-                        k2 = raw.size // E
-                        K = int(round(k2 ** 0.5))
-                        if E * K * K != raw.size:
-                            raise ValueError(f"Unexpected binary Hessian size {raw.size} in {bp} for E={E}")
                         h_raw = torch.from_numpy(raw.reshape(E, K, K))
                         out[hkey] = compute_heff_shrinkage(h_raw, hits_t, shrink_alpha=shrink_alpha)
                         del h_raw, raw
@@ -308,14 +318,19 @@ def _build_pipeline_layer_proj_maps(
     dense_cid: int | None,
     proj_overrides: dict[tuple[int, str], tuple[int, int]],
     cb_id: int | None,
+    shapes: dict | None = None,
 ) -> tuple[dict[str, int] | None, dict[str, int] | None]:
     """Build exact per-projection `(rate_map, cb_map)` for planned or hybrid layers."""
-    pr = {pfx: int(r) for (ol, pfx), (r, _) in proj_overrides.items() if ol == lid}
-    pc = {pfx: (int(c) if cb_id is None else int(cb_id)) for (ol, pfx), (_, c) in proj_overrides.items() if ol == lid}
-    if pr:
-        return pr, pc
-    if effective_scope != "all" and dense_rx2 is None:
-        return None, None
+    from .._core.target_coverage import apply_projection_overrides
+
+    pr, pc = {}, {}
+    if getattr(adapter, "name", "") == "nemochonk":
+        for prefix, shape in adapter.target_shapes(lid).items():
+            if shapes is not None:
+                shapes[prefix] = shape
+            use_pin = len(shape) == 2 and dense_rx2 is not None and dense_cid is not None
+            pr[prefix], pc[prefix] = (dense_rx2, dense_cid) if use_pin else (layer_rx2, layer_cid)
+        return apply_projection_overrides(lid, pr, pc, proj_overrides, cb_id)
     lp, keys, idx = getattr(adapter, "layer_prefix", None), getattr(adapter, "_keys", None), getattr(adapter, "index", None)
     tmeta = getattr(idx, "tensor_meta", None)
     if not (isinstance(lp, str) and isinstance(keys, set) and callable(tmeta)):
@@ -329,11 +344,13 @@ def _build_pipeline_layer_proj_maps(
         config=getattr(adapter, "config", None) or None,
         exclude_proj=getattr(adapter, "exclude_proj", None),
     ):
+        if shapes is not None:
+            shapes[dt.prefix] = (dt.E, dt.N, dt.K) if dt.kind == "moe" else (dt.N, dt.K)
         if dt.kind == "dense" and dense_rx2 is not None and dense_cid is not None:
             pr[dt.prefix], pc[dt.prefix] = int(dense_rx2), int(dense_cid)
         else:
             pr[dt.prefix], pc[dt.prefix] = int(layer_rx2), int(layer_cid)
-    return (pr or None), (pc or None)
+    return apply_projection_overrides(lid, pr, pc, proj_overrides, cb_id)
 
 
 def _combine_layer_hessian_fp(
@@ -436,8 +453,8 @@ def _apply_antithetic_dense_targets(
 
 
 def _prepare_plan_and_scope(
-    cfg: QuantizeConfig,
-) -> tuple[dict[str, Any] | None, str]:
+    cfg: QuantizeConfig, *, pv: bool = False,
+) -> tuple[dict[str, Any] | None, str, list[int] | None]:
     plan_obj: dict[str, Any] | None = None
     effective_scope = cfg.scope
     if cfg.plan_path is not None:
@@ -457,7 +474,26 @@ def _prepare_plan_and_scope(
                     f"Plan {cfg.plan_path} was generated for scope={plan_scope!r}, "
                     f"conflicting with --scope {cfg.scope!r}"
                 )
-    return plan_obj, effective_scope
+    from ..adapters import is_nemochonk_model_dir
+    from .._core.target_coverage import has_source, selected_targets
+
+    nemo = cfg.adapter == "nemochonk" or (cfg.adapter == "auto" and is_nemochonk_model_dir(cfg.model_dir))
+    selected = None
+    if nemo:
+        from ..adapters import NemoChonkAdapter
+        selected = NemoChonkAdapter(cfg.model_dir, effective_scope, cfg.exclude_proj).validate_coverage(cfg.layers)
+        if not selected:
+            raise ValueError(f"No quantizable NemoChonk projections for scope={effective_scope!r}")
+    elif has_source(cfg.model_dir) or plan_obj is not None:
+        from ..allocate.discovery import validate_plan_targets
+        rows = selected_targets(cfg.model_dir, effective_scope, cfg.layers, cfg.exclude_proj,
+                                mode=cfg.mode, antithetic_mlp=cfg.antithetic_mlp, pv=pv)
+        validate_plan_targets(plan_obj, rows, codebook=cfg.codebook_id,
+                              subset=cfg.layers is not None and not cfg.finalize)
+        if not pv:
+            validate_captures(cfg, rows)
+        selected = list(rows)
+    return plan_obj, effective_scope, selected
 
 
 def _resolve_plan_rates(
@@ -490,3 +526,24 @@ def _resolve_plan_rates(
                 f"--codebook-id {cfg.codebook_id} conflicts with per-projection codebook assignments in plan {cfg.plan_path}"
             )
     return layer_ids, rate_map, plan_cb_map, proj_overrides, str(plan_obj.get("rate_spec", "plan"))
+
+
+def validate_captures(cfg, targets):
+    """Validate every required group before a cache lookup or any encoder work."""
+    if cfg.hessian_dir is None and cfg.dense_hessian_dir is None:
+        return
+    for lid, rows in targets.items():
+        groups = _load_layer_hessians(cfg.hessian_dir, lid, cfg.shrink_alpha,
+                                      dense_hessian_dir=cfg.dense_hessian_dir, shapes_only=True)
+        if not groups and not cfg.allow_no_hessian:
+            raise FileNotFoundError(f"Missing required Hessian file for layer {lid}. Recapture calibration.")
+        for t in rows:
+            gram = groups.get(t.hessian_key)
+            if gram is None and cfg.allow_no_hessian:
+                continue
+            valid = [(t.K, t.K)]
+            if t.kind == "moe":
+                valid.append((t.E, t.K, t.K))
+            if tuple(getattr(gram, "shape", ())) not in valid:
+                raise ValueError(f"Missing or invalid Hessian {t.hessian_key} for {t.prefix}. Recapture calibration.")
+        del groups

@@ -68,15 +68,19 @@ _ALLOWED_STDOUT_MODULES: frozenset[str] = frozenset({
     "cli/__init__.py",
     "cli/cmd_bench.py",
     "cli/cmd_completion.py",
+    "cli/cmd_discover.py",
     "cli/cmd_convert.py",
     "cli/cmd_doctor.py",
     "cli/cmd_index.py",
     "cli/cmd_index_ops.py",
     "cli/cmd_inspect.py",
+    "cli/cmd_publish.py",
     "cli/cmd_quant.py",
+    "cli/cmd_repackage.py",
     "cli/cmd_serve.py",
     "cli/cmd_tune.py",
     "cli/common.py",
+    "cli/convert_tiers.py",
     "eval/cli.py",
     "mlx/cli.py",
 })
@@ -245,6 +249,11 @@ def _write_synthetic_safetensors(path: pathlib.Path, tensors: dict[str, tuple[st
 
 
 class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
+    def test_projection_exclusion_examples(self):
+        for path in (CLI_MD, AGENT_GUIDE_MD):
+            self.assertIn("--exclude-proj mlp.shared_experts.gate_proj", path.read_text(encoding="utf-8"))
+            self.assertIn("--exclude-proj self_attn.qkv_proj,mlp.gate_up_proj", path.read_text(encoding="utf-8"))
+
     def test_g1_all_documented_utq_commands_parse(self) -> None:
         parser = cli.build_parser()
         sources = (
@@ -361,6 +370,12 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
             txt = path.read_text(encoding="utf-8")
             for m in _UTQ_ENV_EXACT_RX.finditer(txt):
                 var = m.group(0)
+                if path == INTEGRATING_MD and var == "UTQ_ENCODER_SM80_PTX":
+                    # GitHub Actions reads this repository variable. Source distributions omit workflows.
+                    workflow = UTQ_ROOT / ".github/workflows/build-wheels.yml"
+                    if workflow.is_file():
+                        self.assertIn(f"vars.{var}", workflow.read_text(encoding="utf-8"))
+                    continue
                 if var in c_constants and var not in code_vars:
                     continue
                 doc_vars.add(var)
@@ -520,6 +535,7 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
             if any("--json" in act.option_strings for act in sp._actions)
         )
         bad_argvs: dict[str, list[str]] = {
+            "discover": ["discover", "--json"],
             "bench": ["bench", "--url", "ftp://bad", "--json"],
             "build-encoder": ["build-encoder", "--device", "baddev", "--json"],
             "calibrate": ["calibrate", "./m", "--corpus", "./c.jsonl", "--json"],
@@ -532,12 +548,15 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
             "index build": ["index", "build", "--json"],
             "index plan": ["index", "plan", "--json"],
             "index stats": ["index", "stats", "--json"],
+            "index tune": ["index", "tune", "--json"],
             "index verify": ["index", "verify", "--json"],
             "inspect": ["inspect", "--json"],
             "codebooks": ["codebooks", "--unknown-flag", "--json"],
             "mix": ["mix", "--json"],
             "mlx generate": ["mlx", "generate", "./m", "-p", "hi", "-n", "-1", "--json"],
             "plan": ["plan", "--json"],
+            "publish": ["publish", "--json"],
+            "reproduce": ["reproduce", "--json"],
             "quantize": ["quantize", "./m", "-o", "./o", "-b", "bad", "--json"],
             "search": ["search", "--unknown-flag", "--json"],
             "serve": ["serve", "./m", "--port", "0", "--json"],
@@ -641,7 +660,7 @@ class TestUtqAgentDocsAndDriftGuards(unittest.TestCase):
                 mdir / "model.safetensors",
                 {
                     "embed.weight": ("BF16", [64, 128]),
-                    "model.layers.0.self_attn.q_proj.weight": ("BF16", [128, 128]),
+                    "model.layers.0.self_attn.o_proj.weight": ("BF16", [128, 128]),
                     "model.layers.0.mlp.down_proj.weight": ("BF16", [128, 128]),
                     "head.weight": ("BF16", [64, 128]),
                 },

@@ -87,7 +87,7 @@ class TestSequentialCliTuiAndDeterminism(unittest.TestCase):
     def test_mode_resolution_and_quantize_config_validation(self) -> None:
         self.assertEqual(resolve_quantize_mode(None, "fast"), "standard")
         self.assertEqual(resolve_quantize_mode(None, "balanced"), "standard")
-        self.assertEqual(resolve_quantize_mode(None, "quality"), "sequential")
+        self.assertEqual(resolve_quantize_mode(None, "quality"), "standard")
         self.assertEqual(resolve_quantize_mode("standard", "quality"), "standard")
         self.assertEqual(resolve_quantize_mode("sequential", "fast"), "sequential")
         with self.assertRaises(ValueError):
@@ -142,11 +142,11 @@ class TestSequentialCliTuiAndDeterminism(unittest.TestCase):
             for ns in (q_bal, q_qual, q_ovr, q_seq_json):
                 self.assertEqual(ns.func(ns), 0)
 
-        self.assertEqual([c.mode for c in captured_q], ["standard", "sequential", "standard", "sequential"])
+        self.assertEqual([c.mode for c in captured_q], ["standard", "standard", "standard", "sequential"])
         self.assertEqual([c.deterministic for c in captured_q], [False, True, False, False])
         self.assertEqual([c.no_tui for c in captured_q], [False, False, False, True])
 
-        # 2. calibrate: quality -> sequential dispatch; fast -> standard run_calibration; explicit --mode sequential + --hessians-only rejected
+        # 2. calibrate: quality defaults to standard; explicit --mode sequential dispatches sequential; --mode sequential + --hessians-only rejected
         c_bad = parser.parse_args([
             "calibrate", "./m", "--corpus", "./c.jsonl", "--hessians-only", "--save-hessians-dir", "./h", "--mode", "sequential",
         ])
@@ -177,10 +177,10 @@ class TestSequentialCliTuiAndDeterminism(unittest.TestCase):
             self.assertEqual(len(cal_std_calls), 1)
             self.assertEqual(len(cal_seq_calls), 0)
 
-            # --preset quality with --target routes to sequential calibration with deterministic=True & json_mode=True
+            # explicit --mode sequential with --target routes to sequential calibration with deterministic=True & json_mode=True
             c_seq = parser.parse_args([
                 "calibrate", "./m", "--corpus", "./c.jsonl", "--target", "3.0=./out",
-                "--preset", "quality", "--deterministic", "--json",
+                "--preset", "quality", "--mode", "sequential", "--deterministic", "--json",
             ])
             self.assertEqual(c_seq.func(c_seq), 0)
             self.assertEqual(len(cal_seq_calls), 1)
@@ -188,10 +188,10 @@ class TestSequentialCliTuiAndDeterminism(unittest.TestCase):
             self.assertTrue(cal_seq_calls[0][1]["json_mode"])
             self.assertTrue(cal_seq_calls[0][0].no_tui)
 
-            # Explicit --mode standard overrides --preset quality
+            # --preset quality without --mode defaults to standard
             c_ovr = parser.parse_args([
                 "calibrate", "./m", "--corpus", "./c.jsonl", "--target", "3.0=./out",
-                "--preset", "quality", "--mode", "standard",
+                "--preset", "quality",
             ])
             self.assertEqual(c_ovr.func(c_ovr), 0)
             self.assertEqual(len(cal_std_calls), 2)
@@ -335,14 +335,21 @@ class TestSequentialCliTuiAndDeterminism(unittest.TestCase):
         self.assertTrue(torch.equal(qp.trellis_i32, q1.trellis_i32))
         self.assertIn(":seq=", build_layer_provenance_hfp("raw:fp", cfg_seq, is_moe=False))
         cfg_seq_d1 = QuantizeConfig(
-            model_dir=pathlib.Path("m"), out_dir=pathlib.Path("o"), mode="sequential", damp=1e-3, deterministic=True
+            model_dir=pathlib.Path("m"), out_dir=pathlib.Path("o"), mode="sequential", damp=1e-3, shrink_alpha=200.0, deterministic=True
         )
         cfg_seq_d2 = QuantizeConfig(
-            model_dir=pathlib.Path("m"), out_dir=pathlib.Path("o"), mode="sequential", damp=5e-2, deterministic=True
+            model_dir=pathlib.Path("m"), out_dir=pathlib.Path("o"), mode="sequential", damp=5e-2, shrink_alpha=200.0, deterministic=True
+        )
+        cfg_seq_s2 = QuantizeConfig(
+            model_dir=pathlib.Path("m"), out_dir=pathlib.Path("o"), mode="sequential", damp=1e-3, shrink_alpha=50.0, deterministic=True
+        )
+        self.assertEqual(
+            build_layer_provenance_hfp("raw:fp", cfg_seq_d1, is_moe=False),
+            build_layer_provenance_hfp("raw:fp", cfg_seq_d2, is_moe=False),
         )
         self.assertNotEqual(
             build_layer_provenance_hfp("raw:fp", cfg_seq_d1, is_moe=False),
-            build_layer_provenance_hfp("raw:fp", cfg_seq_d2, is_moe=False),
+            build_layer_provenance_hfp("raw:fp", cfg_seq_s2, is_moe=False),
         )
         with self.assertRaisesRegex(ValueError, "Sequential mode requires Hessians"):
             encode_pipeline_target(
@@ -617,7 +624,7 @@ class TestSequentialCliTuiAndDeterminism(unittest.TestCase):
                     CalibrationConfig(
                         model_dir=mdir, cal_path=cal_p, out_dirs={"2.0": root / "out_bad1"},
                         device="cpu", hessians_only=False, cal_docs=1, cal_len=4,
-                        scope="all", lm_head_rate="5.0", finalize=False, require_license=False, no_tui=True,
+                        scope="all", dense_hessian_dir=root / "dh", finalize=False, require_license=False, no_tui=True,
                     ),
                     _TinyCausal().eval(),
                 ),

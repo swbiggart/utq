@@ -130,8 +130,7 @@ def is_pinned_commit_sha(rev: Any) -> bool:
 
 def canonical_json_sha256(obj: Any) -> str:
     """Return deterministic SHA-256 hex digest of a canonical JSON encoding."""
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
 
 
 def encode_f16_b64(values: Sequence[float]) -> str:
@@ -142,10 +141,7 @@ def encode_f16_b64(values: Sequence[float]) -> str:
         if not math.isfinite(fv):
             raise ValueError(f"Non-finite float16 value at index {i}: {v!r}")
         # Clamp overflow to float16 max finite magnitude so huge energies never become inf
-        if fv > 65504.0:
-            fv = 65504.0
-        elif fv < -65504.0:
-            fv = -65504.0
+        fv = max(-65504.0, min(65504.0, fv))
         struct.pack_into("<e", buf, i * 2, fv)
     return base64.b64encode(bytes(buf)).decode("ascii")
 
@@ -251,6 +247,8 @@ def validate_stats_doc(doc: dict[str, Any]) -> dict[str, Any]:
                 tbe = pinfo["trellis_bytes_per_expert"]
                 if isinstance(tbe, bool) or not isinstance(tbe, int) or tbe <= 0:
                     raise ValueError(f"utq_stats {pkey!r}: trellis_bytes_per_expert must be positive int")
+            if "expert_hits_u32_b64" in pinfo:
+                decode_u32_b64(pinfo["expert_hits_u32_b64"], expected_len=num_experts)
             for arr_key in ("h_err_f16_b64", "snr_db_f16_b64", "norm2_f16_b64"):
                 if arr_key in pinfo and pinfo[arr_key] is not None:
                     decode_f16_b64(pinfo[arr_key], expected_len=num_experts)
@@ -502,10 +500,12 @@ def _validate_index_source_stats(source_stats: Any, sources: list[dict[str, Any]
                     raise ValueError(
                         f"utq_index.source_stats[{sk!r}][{lkey!r}][{pkey!r}]: invalid trellis_bytes_per_expert={tbe!r}"
                     )
-                if "h_err_f16_b64" not in pinfo or pinfo["h_err_f16_b64"] is None:
+                if pinfo.get("h_err_f16_b64") is None:
                     raise ValueError(
                         f"utq_index.source_stats[{sk!r}][{lkey!r}][{pkey!r}]: missing required h_err_f16_b64"
                     )
+                if "expert_hits_u32_b64" in pinfo:
+                    decode_u32_b64(pinfo["expert_hits_u32_b64"], expected_len=ne)
                 herr = decode_f16_b64(pinfo["h_err_f16_b64"], expected_len=ne)
                 if any(not math.isfinite(v) or v < 0.0 for v in herr):
                     raise ValueError(
@@ -579,7 +579,7 @@ def check_source_stats_coverage(
                 tbe = pinfo.get("trellis_bytes_per_expert")
                 if isinstance(ne, bool) or ne != ref_e or isinstance(tbe, bool) or not isinstance(tbe, int) or tbe <= 0:
                     return False, f"source {sk!r} layer {lkey!r} {role!r} invalid expert/byte metadata"
-                if "h_err_f16_b64" not in pinfo or pinfo["h_err_f16_b64"] is None:
+                if pinfo.get("h_err_f16_b64") is None:
                     return False, f"source {sk!r} layer {lkey!r} {role!r} missing h_err_f16_b64"
                 try:
                     decode_f16_b64(pinfo["h_err_f16_b64"], expected_len=ref_e)

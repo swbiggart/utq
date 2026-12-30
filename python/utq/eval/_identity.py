@@ -80,6 +80,12 @@ def _inspect_single_report(
         _check_identity_digest(arm, raw_eid)
         eid = raw_eid
 
+        transforms = eid.get("teacher_logit_postproc", {})
+        if not isinstance(transforms, dict) or any(not isinstance(v, dict) for v in transforms.values()):
+            raise ValueError(f"Report {arm!r} has malformed teacher_logit_postproc.")
+        if meta.get("teacher_logit_postproc", transforms) != transforms:
+            raise ValueError(f"Report {arm!r} has contradictory teacher_logit_postproc.")
+
         p_by_track = eid.get("panel_sha256_by_track")
         if not isinstance(p_by_track, dict):
             raise ValueError(
@@ -172,6 +178,11 @@ def validate_eval_identity_compat(
                 "(pass --allow-teacher-mismatch to override)."
             )
         for tk in selected_tracks:
+            if ea.get("teacher_logit_postproc", {}).get(tk) != eb.get("teacher_logit_postproc", {}).get(tk):
+                raise ValueError(
+                    f"Refusing to compare track {tk!r} with mismatched teacher_logit_postproc "
+                    "(pass --allow-teacher-mismatch to override)."
+                )
             va = str(ha.get(tk) or "").strip()
             vb = str(hb.get(tk) or "").strip()
             if not va or not vb:

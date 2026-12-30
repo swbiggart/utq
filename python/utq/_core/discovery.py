@@ -124,6 +124,7 @@ def discover_layer_prefix(
     max_layers: int | None = None,
 ) -> tuple[str, list[int]]:
     """Discover anchored backbone layer prefix and sorted layer indices."""
+    roots = []
     for pfx, pat in LAYER_PREFIX_PATTERNS:
         found: set[int] = set()
         for k in all_keys:
@@ -133,8 +134,10 @@ def discover_layer_prefix(
                 if max_layers is None or lid < max_layers:
                     found.add(lid)
         if found:
-            return pfx, sorted(found)
-    return "model.layers", []
+            roots.append((pfx, sorted(found)))
+    if len(roots) > 1:
+        raise ValueError(f"Ambiguous text backbones: {[r[0] for r in roots]}")
+    return roots[0] if roots else ("model.layers", [])
 
 
 def has_moe_layer(layer_prefix: str, layer_idx: int, all_keys: Collection[str]) -> bool:
@@ -159,6 +162,18 @@ def normalize_exclude_proj(raw: str | Collection[str] | None) -> tuple[str, ...]
     return tuple(cleaned)
 
 
+def _mlp_input_flags(layer_prefix: str, lids: Collection[int], all_keys: set[str]) -> tuple[bool, bool]:
+    has_up = any(
+        f"{layer_prefix}.{i}.mlp.up_proj{s}" in all_keys
+        for i in lids for s in (".weight", ".weight_packed")
+    )
+    has_gate = any(
+        f"{layer_prefix}.{i}.mlp.{n}{s}" in all_keys
+        for i in lids for n in ("gate_proj", "gate_up_proj") for s in (".weight", ".weight_packed")
+    )
+    return has_up and not has_gate, has_up or has_gate
+
+
 def discover_layer_targets(
     layer_idx: int,
     layer_prefix: str,
@@ -169,6 +184,8 @@ def discover_layer_targets(
     strict_moe: bool = True,
     config: Mapping[str, Any] | None = None,
     exclude_proj: Collection[str] | None = None,
+    ungated_mlp: bool | None = None,
+    require_mlp_input: bool | None = None,
 ) -> list[DiscoveredTarget]:
     """Discover logical quantizable targets for a single transformer layer."""
     is_moe = has_moe_layer(layer_prefix, layer_idx, all_keys)
@@ -320,6 +337,8 @@ def discover_layer_targets(
                     if strict_moe and k0 not in all_keys:
                         raise ValueError(f"Layer {layer_idx}: missing expert projection tensor {k0!r}")
                     dt, sh = get_dtype_shape(k0)
+                    if len(sh) != 2:
+                        raise ValueError(f"Expected a 2D expert matrix for {k0}, got {sh}")
                     p_cons: list[str] = []
                     src_keys: list[str] = []
                     has_sc = False
@@ -339,7 +358,9 @@ def discover_layer_targets(
                         p_cons.extend(scs)
                         if strict_moe and e != eids[0]:
                             dt_e, sh_e = get_dtype_shape(ke)
-                            if logical_nk(dt_e, sh_e, bool(scs)) != logical_nk(dt, sh, has_sc):
+                            if len(sh_e) != 2 or dt_e != dt or logical_nk(dt_e, sh_e, bool(scs)) != logical_nk(
+                                dt, sh, has_sc
+                            ):
                                 raise ValueError(
                                     f"Layer {layer_idx}: expert {e} shape mismatch for {ke!r}: {sh_e} vs {sh}"
                                 )
@@ -402,12 +423,26 @@ def discover_layer_targets(
                     dim1_slice=None,
                 )
             )
+    from .target_coverage import reconcile_layer
+    if use_dense and (ungated_mlp is None or require_mlp_input is None):
+        _, all_lids = discover_layer_prefix(all_keys, max_layers=config_num_hidden_layers(config))
+        derived_ungated, derived_req = _mlp_input_flags(layer_prefix, all_lids, all_keys)
+        if ungated_mlp is None:
+            ungated_mlp = derived_ungated
+        if require_mlp_input is None:
+            require_mlp_input = derived_req
+    reconcile_layer(
+        f"{layer_prefix}.{layer_idx}", all_keys, get_dtype_shape, projs,
+        dense=use_dense, moe=use_moe, excluded=excl if use_dense else (),
+        ungated_mlp=bool(ungated_mlp), require_mlp_input=bool(require_mlp_input),
+    )
     return projs
 
 
 def discover_targets(
     headers: Mapping[str, tuple[Any, ...]],
     *,
+    layers: Collection[int] | None = None,
     scope: str = "auto",
     config: Mapping[str, Any] | None = None,
     strict_moe: bool = True,
@@ -420,6 +455,7 @@ def discover_targets(
     layer_prefix, discovered_layers = discover_layer_prefix(all_keys, max_layers=max_layers)
     if not discovered_layers:
         raise RuntimeError("No transformer layers discovered in checkpoint headers")
+    ungated_mlp, require_mlp_input = _mlp_input_flags(layer_prefix, discovered_layers, all_keys)
 
     def _get_dt_sh(key: str) -> tuple[str, list[int]]:
         val = headers[key]
@@ -427,11 +463,23 @@ def discover_targets(
 
     layer_targets: dict[int, list[DiscoveredTarget]] = {}
     consumed: set[str] = set()
+    if layers is not None:
+        if not layers or len(set(layers)) != len(layers) or set(layers) - set(discovered_layers):
+            raise ValueError(f"Invalid or missing selected layers {layers}, available {discovered_layers}")
+        discovered_layers = sorted(layers)
+    elif max_layers is not None and scope != "experts" and len(discovered_layers) != max_layers:
+        raise ValueError(f"Missing decoder layers: expected {max_layers}, found {discovered_layers}")
     for lid in discovered_layers:
         tgts = discover_layer_targets(
             lid, layer_prefix, all_keys, _get_dt_sh,
             scope=scope, strict_moe=strict_moe, config=config, exclude_proj=excl,
+            ungated_mlp=ungated_mlp, require_mlp_input=require_mlp_input,
         )
+        if not tgts and (layers is not None or scope != "experts"):
+            # Reconciliation has already rejected any unaccounted in-scope matrices.
+            if scope != "experts" and any(f"{layer_prefix}.{lid}.{name}.weight" in all_keys for name in excl):
+                continue
+            raise RuntimeError(f"No selected projections in {layer_prefix}.{lid} for scope={scope!r}")
         if tgts:
             layer_targets[lid] = tgts
             for t in tgts:

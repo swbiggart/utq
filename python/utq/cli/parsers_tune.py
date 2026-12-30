@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from .._cli_util import add_debug_flag, add_tui_flags
+from .._cli_util import add_discovery_approval_args, add_debug_flag, add_tui_flags
 from .cmd_tune import _cmd_tune_build_corpus, _cmd_tune_gate, _cmd_tune_run
 
 
@@ -46,6 +46,7 @@ def _add_tune_run_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--target-vram-ceiling-gib", type=float, default=60.0, help="Advisory VRAM ceiling <= 60 GiB.")
     p.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
+    add_discovery_approval_args(p)
     p.add_argument("--trust-remote-code", action="store_true", help="Pass trust_remote_code=True to HF loader.")
     p.add_argument("--overwrite", action="store_true", help="Allow atomic overwrite of non-empty output directory.")
     p.add_argument(
@@ -235,6 +236,8 @@ def register_tune_parser(sub: argparse._SubParsersAction[Any]) -> None:
         description="Run Hybrid Stage-1 + Stage-2 PV-Tuning.",
         epilog=(
             "Examples:\n"
+            "  utq tune run ./model-utq --base-model ./model -o ./out --corpus pv.jsonl "
+            "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
             "  utq tune run ./model-utq --base-model ./model-bf16 -o ./out --corpus pv.jsonl --pv-preset balanced\n"
             "  utq tune run ./model-utq --base-model ./model-bf16 -o ./out --corpus pv.jsonl --dry-run --json"
         ),
@@ -280,7 +283,39 @@ def add_pv_tune_flags(parser: argparse.ArgumentParser) -> None:
         "--pv-preset",
         choices=("fast", "balanced", "thorough"),
         default=None,
-        help="PV-Tuning preset for --pv-tune: fast (1/8), balanced (2/16), or thorough (3/32) (default: balanced when --pv-tune is set).",
+        help="PV-Tuning preset for --pv-tune: fast (1/8), balanced (2/16), or thorough (3/32) (default: thorough for max, else balanced).",
+    )
+    grp.add_argument(
+        "--pv-docs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Documents for PV-Tuning (default: 256, independent of --max-docs).",
+    )
+    grp.add_argument(
+        "--pv-discrete-scope",
+        choices=("dense_shared", "top_experts", "all"),
+        default=None,
+        help="Discrete refinement scope for PV-Tuning (default: dense_shared).",
+    )
+    grp.add_argument(
+        "--pv-top-experts",
+        type=int,
+        default=None,
+        metavar="K",
+        help="Top-K experts per layer when --pv-discrete-scope top_experts is set.",
+    )
+    grp.add_argument(
+        "--keep-pre-pv",
+        action="store_true",
+        default=False,
+        help="Require sibling .pre-pv destination to be unused before encoding (pre-PV baseline is preserved by default when PV wins).",
+    )
+    grp.add_argument(
+        "--pv-skip-gate",
+        action="store_true",
+        default=False,
+        help="Skip inline PV promotion gate and promote PV output unconditionally.",
     )
 
 

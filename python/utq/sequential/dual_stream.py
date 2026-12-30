@@ -341,6 +341,7 @@ def run_dual_stream_layers(
     before_layer: Callable[[int, Any], None] | None = None,
     tui: Any | None = None, progress_cb: Callable[[dict[str, Any]], None] | None = None,
     stage_key: str | None = None, worker_label: str = "",
+    on_final_docs: Callable[[list[Any]], None] | None = None,
 ) -> list[Any]:
     """Stream 1 decoder layer at a time with paired clean/student hidden states and CPU-only PLE safety."""
     cfg = config if config is not None else SequentialConfig()
@@ -387,6 +388,8 @@ def run_dual_stream_layers(
                     res = on_layer(ctx)
                     if not ctx._committed:
                         ctx.advance_streams_inplace()
+                    if isinstance(res, dict):
+                        res.setdefault("apply_int8_aux_in_student", bool(cfg.apply_int8_aux_in_student))
                     results.append(res)
                     if reporter is not None:
                         reporter.layer_done(
@@ -401,6 +404,8 @@ def run_dual_stream_layers(
                     _move_optional_module(layer_mod, "cpu")
                     _maybe_empty_cuda_cache(device)
                 gc.collect()
+            if on_final_docs is not None and last_lid == n_total - 1:
+                on_final_docs(docs)
         finally:
             docs.clear()
             gc.collect()
@@ -469,6 +474,7 @@ def replay_dual_stream_with_weights(
             "stream_bytes_cpu": ctx.stream_bytes_cpu(),
             "peak_rss_gib": get_peak_rss_gib(),
             "swapped_params": swapped_names,
+            "apply_int8_aux_in_student": bool(eff_aux),
         }
 
     eff_cfg = config if config is not None else SequentialConfig(apply_int8_aux_in_student=eff_aux)
@@ -564,6 +570,7 @@ def run_ordered_layer_subblocks(
         "staged_keys": sorted(ctx.active_student_weights().keys()),
         "stream_bytes_cpu": ctx.stream_bytes_cpu(),
         "timings": {"capture": cap_s},
+        "apply_int8_aux_in_student": bool(eff_aux),
     }
 
 

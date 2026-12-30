@@ -450,7 +450,7 @@ class TestNativeLocatorAndCudaCompat(unittest.TestCase):
                     _native.resolve_cuda_runtime(auto_build=False)
 
     def test_bundled_cuda_sms_skip_uncovered_and_reject_below_sm80(self) -> None:
-        self.assertEqual(_native._BUNDLED_CUDA_SMS, frozenset({80, 86, 89, 90, 100, 103, 120}))
+        self.assertEqual(_native._BUNDLED_CUDA_SMS, frozenset({80, 86, 89, 90, 100, 103, 120, 121}))
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             wheel_dir = root / "wheel_libs"
@@ -478,32 +478,32 @@ class TestNativeLocatorAndCudaCompat(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, r">= 8\.0"):
                     _native.resolve_cuda_runtime(auto_build=False)
 
-            # 3. Uncovered arch (sm_121a) with auto_build=False skips bundled wheel and gives actionable error
-            sm121_env = {"UTQ_CUDA_RUNTIME_LIB": "", "UTQ_CUDA_ARCH": "sm_121a", "UTQ_CACHE_DIR": str(cache_dir)}
+            # 3. Uncovered arch (sm_130) with auto_build=False skips bundled wheel and gives actionable error
+            sm130_env = {"UTQ_CUDA_RUNTIME_LIB": "", "UTQ_CUDA_ARCH": "sm_130", "UTQ_CACHE_DIR": str(cache_dir)}
             with (
                 mock.patch.object(_native, "_libs_dir", return_value=wheel_dir),
-                mock.patch.dict(os.environ, sm121_env, clear=False),
+                mock.patch.dict(os.environ, sm130_env, clear=False),
             ):
                 with self.assertRaisesRegex(FileNotFoundError, r"UTQ_CUDA_RUNTIME_LIB"):
                     _native.resolve_cuda_runtime(auto_build=False)
 
-            # 4. Uncovered arch (sm_121a) with auto_build=True skips bundled wheel and builds from source with timeout
+            # 4. Uncovered arch (sm_130) with auto_build=True skips bundled wheel and builds from source with timeout
             seen: list[tuple[list[str], Any]] = []
 
             def _fake_nvcc(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                 seen.append((list(cmd), kw.get("timeout")))
-                pathlib.Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x7fELF121")
+                pathlib.Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x7fELF130")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
             with (
                 mock.patch.object(_native, "_libs_dir", return_value=wheel_dir),
                 mock.patch.object(_native, "find_nvcc", return_value=("/fake/nvcc", [], [])),
                 mock.patch.object(_native.subprocess, "run", side_effect=_fake_nvcc),
-                mock.patch.dict(os.environ, sm121_env, clear=False),
+                mock.patch.dict(os.environ, sm130_env, clear=False),
             ):
                 art = _native.resolve_cuda_runtime(auto_build=True)
                 self.assertEqual(art.source, "built")
-                self.assertIn("-arch=sm_121a", seen[0][0])
+                self.assertIn("-arch=sm_130", seen[0][0])
                 self.assertEqual(seen[0][1], 600)
 
     def test_detect_cuda_arch_torch_and_cuda_visible_devices(self) -> None:

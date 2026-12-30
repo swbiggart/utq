@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""3-way balanced `mix` calibration preset (`FineWeb-Edu + C4 + OASST1`) and weighted quota helpers."""
+"""Calibration preset selection, mix materialization and weighted quota helpers."""
 from __future__ import annotations
 
 import gzip
@@ -18,7 +18,7 @@ from .._core.env import env_cache_dir
 from .._core.paths import write_json_atomic
 from ._parquet import _iter_parquet_text_column
 
-CALIBRATION_DATASETS: tuple[str, ...] = ("mix",)
+CALIBRATION_DATASETS: tuple[str, ...] = ("mix", "diverse")
 MIX_DEFAULT_WEIGHTS: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
 
 MIX_EXCLUDED_EVAL_FAMILIES: tuple[str, ...] = (
@@ -28,6 +28,74 @@ MIX_EXCLUDED_EVAL_FAMILIES: tuple[str, ...] = (
     "NousResearch/hermes-function-calling-v1",
     "HuggingFaceH4/ultrachat_200k",
     "TIGER-Lab/MMLU-Pro",
+    # QuantMark
+    "kindlingai/quantmark",
+    "kindlingai/quantmark-teacher-packs",
+    # Perplexity and long-context suites
+    "EleutherAI/wikitext_document_level",
+    "mindchain/wikitext2",
+    "ptb-text-only/ptb_text_only",
+    "EleutherAI/lambada_openai",
+    "cimec/lambada",
+    "deepmind/pg19",
+    "emozilla/pg19",
+    "emozilla/pg19-test",
+    "NVIDIA/RULER",
+    "simonjegou/ruler",
+    "rbiswasfc/ruler",
+    "tonychenxyz/ruler-full",
+    # Math and science reasoning
+    "openai/gsm8k",
+    "hendrycks/competition_math",
+    "EleutherAI/hendrycks_math",
+    "HuggingFaceH4/MATH-500",
+    "lighteval/MATH-Hard",
+    "project-numina/aimo-validation-aime",
+    "AI-MO/aimo-validation-aime",
+    "HuggingFaceH4/aime_2024",
+    "Maxwell-Jia/AIME_2024",
+    "opencompass/AIME2025",
+    "yentinglin/aime_2025",
+    "MathArena/aime_2025",
+    "gneubig/aime-1983-2024",
+    "di-zhang-fdu/AIME_1983_2024",
+    "Idavidrein/gpqa",
+    "fingertap/GPQA-Diamond",
+    # Code generation and repair
+    "openai/openai_humaneval",
+    "evalplus/humanevalplus",
+    "bigcode/humanevalpack",
+    "google-research-datasets/mbpp",
+    "evalplus/mbppplus",
+    "livecodebench/code_generation",
+    "livecodebench/code_generation_lite",
+    "livecodebench/execution-v2",
+    "livecodebench/test_generation",
+    "princeton-nlp/SWE-bench",
+    "princeton-nlp/SWE-bench_Lite",
+    "princeton-nlp/SWE-bench_Verified",
+    "princeton-nlp/SWE-bench_Multimodal",
+    "SWE-bench/SWE-bench",
+    "SWE-bench/SWE-bench_Lite",
+    "SWE-bench/SWE-bench_Verified",
+    "SWE-bench/SWE-bench_Multimodal",
+    # Tool use, instruction following and chat arenas
+    "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+    "google/IFEval",
+    "wis-k/instruction-following-eval",
+    "lmarena-ai/arena-hard-auto",
+    "lmarena-ai/arena-hard-auto-v0.1",
+    "livebench/reasoning",
+    "livebench/math",
+    "livebench/coding",
+    "livebench/language",
+    "livebench/data_analysis",
+    "livebench/instruction_following",
+    # Factual recall and expert knowledge
+    "basicv8vc/SimpleQA",
+    "OpenEvals/SimpleQA",
+    "google/simpleqa-verified",
+    "cais/hle",
 )
 
 MIX_SOURCES: tuple[dict[str, str], ...] = (
@@ -449,6 +517,50 @@ def find_ngram_overlaps(
         per_file[cp.name] = hits
         total_hits += hits
     return {"ngram": n, "eval_ngram_count": len(eval_grams), "overlapping_cal_docs": total_hits, "per_file": per_file}
+
+
+def calibration_limits(
+    dataset: str | None, docs: int | None, tokens: int | None, *, default_docs: int = 64
+) -> tuple[int, int]:
+    if dataset == "diverse":
+        if docs is not None and docs > 2048:
+            raise ValueError("--dataset diverse accepts at most 2048 documents")
+        if tokens is not None and tokens > 2048:
+            raise ValueError("--dataset diverse accepts at most 2048 tokens per document")
+        default_docs = 2048
+    if tokens is None:
+        tokens = 2048 if dataset == "diverse" else 1024
+    return default_docs if docs is None else docs, tokens
+
+
+def validate_preset(cfg: Any) -> None:
+    if cfg.chat_template not in ("off", "auto", "on"):
+        raise ValueError(f"Unsupported chat_template={cfg.chat_template!r} (expected 'off', 'auto' or 'on')")
+    if cfg.dataset is None:
+        return
+    if cfg.dataset not in CALIBRATION_DATASETS:
+        raise ValueError(f"Unsupported calibration dataset={cfg.dataset!r} (expected one of {CALIBRATION_DATASETS})")
+    if cfg.cal_path is not None or cfg.mix_cal_paths:
+        raise ValueError("dataset preset cannot be combined with cal_path or mix_cal_paths")
+    if cfg.chat_template == "off":
+        raise ValueError(f"dataset={cfg.dataset!r} includes chat 'messages' rows and cannot use chat_template='off'")
+    if cfg.dataset == "diverse" and not 1 <= cfg.cal_docs <= 2048:
+        raise ValueError("--dataset diverse requires --max-docs between 1 and 2048")
+    if cfg.dataset == "diverse" and cfg.mix_weights is not None:
+        raise ValueError("--dataset diverse has fixed quotas and cannot be combined with --mix-weights")
+
+
+def resolve_preset(cfg: Any) -> tuple[list[pathlib.Path], list[float] | None]:
+    validate_preset(cfg)
+    if cfg.dataset == "diverse":
+        from .diverse import materialize_diverse_preset
+
+        paths, _ = materialize_diverse_preset(max_docs=cfg.cal_docs)
+        return paths, None
+    norm_w = parse_mix_weights(cfg.mix_weights, n_corpora=len(MIX_SOURCES))
+    quotas = allocate_corpus_quotas(cfg.cal_docs, len(MIX_SOURCES), weights=norm_w)
+    paths, _ = materialize_mix_preset(docs_per_corpus=max(256, max(quotas) + 64))
+    return paths, norm_w
 
 
 __all__ = [

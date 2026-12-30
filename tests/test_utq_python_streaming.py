@@ -181,7 +181,7 @@ class TestUtqStreaming(unittest.TestCase):
 
         # 2. Presets resolve deterministically and allow explicit overrides
         self.assertEqual(_resolve_preset("fast", None, None), (1, 32))
-        self.assertEqual(_resolve_preset("balanced", None, None), (8, 64))
+        self.assertEqual(_resolve_preset("balanced", None, None), (8, 128))
         self.assertEqual(_resolve_preset("quality", None, None), (8, 128))
         self.assertEqual(_resolve_preset("fast", 8, 96), (8, 96))
 

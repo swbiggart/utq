@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   publish:
+    if: github.repository == 'swbiggart/utq'
     name: Verify GitHub Release artifacts & publish to PyPI
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -89,13 +90,14 @@ jobs:
               sys.exit(f"ERROR: Downloaded files {actual} != SHA256SUMS.txt {sorted(expected)}")
 
           expected_sdist = f"utq-{ver}.tar.gz"
-          expected_prefix = f"utq-{ver}-"
+          platforms = {"manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_15_0_arm64"}
+          expected_wheels = {f"utq-{ver}-py3-none-{p}.whl" for p in platforms}
           wheels = [f for f in actual if f.endswith(".whl")]
           sdists = [f for f in actual if f.endswith(".tar.gz")]
           if sdists != [expected_sdist]:
               sys.exit(f"ERROR: Expected sdist {[expected_sdist]}, got {sdists}")
-          if len(wheels) != 2 or not all(w.startswith(expected_prefix) for w in wheels):
-              sys.exit(f"ERROR: Expected 2 version-matched wheels ({expected_prefix}*), got {wheels}")
+          if set(wheels) != expected_wheels:
+              sys.exit(f"ERROR: Expected {sorted(expected_wheels)}, got {wheels}")
           if len(wheels) + len(sdists) != len(actual):
               sys.exit(f"ERROR: Unexpected extra files in release payload: {actual}")
 

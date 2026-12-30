@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import gc
 import hashlib
+import json
 import os
 import pathlib
 import shutil
@@ -14,7 +15,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .._core.encode_tui import EncodeProgressTUI, StageSpec
-from .._core.paths import read_safetensors_header, write_json_atomic
+from .._core.paths import assert_contained_file, read_safetensors_header, write_json_atomic
+from .._core.target_coverage import check_routes
 from ..calibrate.discovery import _find_decoder_layers
 from ..calibrate.stream import _extract_cpu_only_suffixes, _path_matches_suffix
 from ..decode import load_utq_shard_dequant
@@ -106,6 +108,37 @@ def make_pv_horizon_tui(
     )
 
 
+def _pack_uniform_cal_docs(
+    docs: list[Any], *, target_docs: int, seq_len: int, sep_id: int | None
+) -> list[Any]:
+    """Pack mixed-length `[1, L]` docs into uniform `[1, seq_len]` sequences for full batching."""
+    import torch
+
+    if len(docs) < 2 or int(seq_len) <= 0:
+        return docs[:target_docs]
+    tgt, slen = int(target_docs), int(seq_len)
+    if len({int(d.shape[1]) for d in docs if getattr(d, "ndim", 0) == 2}) <= 1:
+        return docs[:tgt]
+    packed: list[Any] = []
+    buf: list[int] = []
+    for d in docs:
+        if getattr(d, "ndim", 0) != 2 or int(d.shape[0]) != 1:
+            continue
+        cur_len = int(d.shape[1])
+        if cur_len == slen:
+            packed.append(d)
+        elif cur_len < slen:
+            if buf and sep_id is not None:
+                buf.append(int(sep_id))
+            buf.extend(d[0].tolist())
+            while len(buf) >= slen and len(packed) < tgt:
+                packed.append(torch.tensor([buf[:slen]], dtype=torch.long))
+                buf = buf[slen:]
+        if len(packed) >= tgt:
+            break
+    return packed[:tgt] if len(packed) >= 2 else docs[:tgt]
+
+
 def default_teacher_runtime_loader(
     base_model: str,
     corpus_path: str,
@@ -148,6 +181,16 @@ def default_teacher_runtime_loader(
         )
         if not docs:
             raise RuntimeError(f"No calibration documents could be loaded from {corpus_path}")
+        if len(docs) >= 2 and len({int(d.shape[1]) for d in docs if getattr(d, "ndim", 0) == 2}) > 1:
+            pool_n = min(max(int(cal_docs) * 4, int(cal_docs)), 16384)
+            pool_docs = load_calibration_tokens(
+                corp_p, tokenizer, n_docs=pool_n, seq_len=int(cal_len),
+                shuffle_seed=int(cal_shuffle_seed), strict_count=False,
+            )
+            docs = _pack_uniform_cal_docs(
+                list(pool_docs), target_docs=int(cal_docs), seq_len=int(cal_len),
+                sep_id=getattr(tokenizer, "eos_token_id", None),
+            )
         return LoadedPVRuntime(
             model=model, layers_mod=layers_mod, layer_pfx=layer_pfx,
             cal_docs=list(docs), corp_sha=corp_sha, ple_mod=ple_mod, lazy_loader=lazy_loader,
@@ -177,6 +220,9 @@ def build_pv_plan(
     """Validate path guards and build a deterministic PV-Tuning execution plan."""
     out_p = output_guard(out_dir, "--out-dir") if output_guard is not None else pathlib.Path(out_dir).expanduser()
     ckpt_p = pathlib.Path(checkpoint).expanduser()
+    manifest = assert_contained_file(ckpt_p, "utq_config.json", "PV-Tuning")
+    if manifest:
+        check_routes(json.loads(manifest.read_text(encoding="utf-8")).get("tensors", {}), pv=True)
     base_p = pathlib.Path(base_model).expanduser()
     corp_p = pathlib.Path(corpus).expanduser()
 
@@ -291,15 +337,12 @@ def run_pv_pipeline(
     tui: EncodeProgressTUI | None = None,
 ) -> dict[str, Any]:
     """Execute `stage1`, `stage2`, or `run` (Stage 1 + Stage 2) with atomic staging, rollback, and strict verify."""
-    import torch
-
     if mode not in ("stage1", "stage2", "run"):
         raise ValueError(f"Unsupported PV pipeline mode={mode!r}")
     if mode == "stage1" and bool(config.skip_stage1):
         raise ValueError("Cannot combine mode='stage1' with skip_stage1=True")
     eff_mode = "stage2" if (mode == "run" and bool(config.skip_stage1)) else mode
 
-    apply_deterministic_mode(config.seed, deterministic=config.deterministic)
     plan = build_pv_plan(
         subcommand=eff_mode, checkpoint=checkpoint, base_model=base_model, corpus=corpus, out_dir=out_dir,
         config=config, cal_docs=cal_docs, cal_len=cal_len, overwrite=overwrite, dry_run=False,
@@ -310,6 +353,9 @@ def run_pv_pipeline(
     if not src_ckpt.is_dir():
         raise FileNotFoundError(f"Source UTQ checkpoint directory not found: {src_ckpt}")
 
+    import torch
+
+    apply_deterministic_mode(config.seed, deterministic=config.deterministic)
     t0 = time.time()
     loader = runtime_loader if runtime_loader is not None else default_teacher_runtime_loader
     rt = loader(
@@ -337,6 +383,58 @@ def run_pv_pipeline(
     run_ok = False
 
     try:
+        # Validate once before any layer work. Stage 2 consumes the same split and CPU tensors.
+        if eff_mode in ("stage2", "run"):
+            if len(rt.cal_docs) < 2:
+                raise ValueError(f"Stage-2 requires at least 2 calibration docs, got {len(rt.cal_docs)}")
+            n_val = max(1, min(len(rt.cal_docs) - 1, int(round(len(rt.cal_docs) * 0.2))))
+            tr_b, va_b = list(rt.cal_docs[: len(rt.cal_docs) - n_val]), list(rt.cal_docs[len(rt.cal_docs) - n_val :])
+            if config.stage2.top_k_logits is not None:
+                cache_k = int(config.stage2.top_k_logits)
+            else:
+                model_vocab = getattr(getattr(rt.model, "config", None), "vocab_size", None)
+                if not isinstance(model_vocab, int) or model_vocab < 1:
+                    raise ValueError("top_k_logits=None requires integer model.config.vocab_size")
+                cache_k = int(model_vocab)
+            all_batches = [*tr_b, *va_b]
+            est_bytes = _estimate_logits_cache_bytes(all_batches, cache_k)
+            if est_bytes > _MAX_TEACHER_LOGITS_CACHE_BYTES:
+                raise ValueError(
+                    f"Estimated Stage-2 teacher logits cache size ({est_bytes / (1 << 30):.2f} GiB) exceeds "
+                    f"{_MAX_TEACHER_LOGITS_CACHE_BYTES / (1 << 30):.1f} GiB cap for top_k={cache_k}; "
+                    "use --s2-top-k-logits 64 or 128."
+                )
+            cache_p = pathlib.Path(teacher_logits_cache).expanduser() if teacher_logits_cache is not None else None
+            cache_key = (
+                _teacher_logits_cache_key(
+                    base_model, rt.corp_sha, len(rt.cal_docs), int(cal_len), int(config.seed), cache_k, n_use,
+                    batches=all_batches, teacher_model=rt.model,
+                )
+                if cache_p is not None else None
+            )
+            if cache_p is not None and cache_p.exists():
+                if not cache_p.is_file():
+                    raise PVGuardError(f"Teacher logits cache must be a file: {cache_p}")
+                if cache_key is None:
+                    raise PVGuardError(
+                        "Cannot validate existing teacher logits cache without pinned teacher weights; "
+                        "remove --teacher-logits-cache or use a pinned local copy."
+                    )
+            raw_vsz = getattr(getattr(rt.model, "config", None), "vocab_size", None)
+            exp_vsz = (
+                int(raw_vsz)
+                if isinstance(raw_vsz, int) and not isinstance(raw_vsz, bool) and raw_vsz > 0
+                else None
+            )
+            all_topk = (
+                _load_cached_teacher_topk(
+                    cache_p, cache_key, len(all_batches), overwrite=overwrite,
+                    max_bytes=_MAX_TEACHER_LOGITS_CACHE_BYTES, expected_batches=all_batches,
+                    expected_top_k=cache_k, expected_vocab_size=exp_vsz,
+                )
+                if (cache_p is not None and cache_key is not None) else None
+            )
+
         copy_non_layer_checkpoint_files(src_ckpt, stage_dir)
 
         if eff_mode in ("stage1", "run"):
@@ -372,53 +470,14 @@ def run_pv_pipeline(
                 proj_meta_by_layer=proj_meta_by_layer, tui=active_tui,
             )
             stage1_summary = s1_res.to_summary_dict()
-            active_tui.finish_stage("stage1", ok=True, detail=f"disc {stage1_summary['total_discrete_accepted']}/{stage1_summary['total_discrete_attempted']}")
+            accepted = stage1_summary["total_discrete_accepted"]
+            attempted = stage1_summary["total_discrete_attempted"]
+            active_tui.finish_stage("stage1", ok=True, detail=f"disc {accepted}/{attempted}")
 
         if eff_mode in ("stage2", "run"):
             active_tui.start_stage("stage2", total=int(config.stage2.steps), detail="caching teacher top-K")
             s2_src_dir = stage_dir if eff_mode == "run" else src_ckpt
             copy_untouched_layer_shards(src_ckpt, stage_dir, {int(k) for k in emitted_layer_shas})
-            if len(rt.cal_docs) < 2:
-                raise ValueError(f"Stage-2 requires at least 2 calibration docs, got {len(rt.cal_docs)}")
-            n_val = max(1, min(len(rt.cal_docs) - 1, int(round(len(rt.cal_docs) * 0.2))))
-            tr_b, va_b = list(rt.cal_docs[: len(rt.cal_docs) - n_val]), list(rt.cal_docs[len(rt.cal_docs) - n_val :])
-            if config.stage2.top_k_logits is not None:
-                cache_k = int(config.stage2.top_k_logits)
-            else:
-                model_vocab = getattr(getattr(rt.model, "config", None), "vocab_size", None)
-                if not isinstance(model_vocab, int) or model_vocab < 1:
-                    raise ValueError("top_k_logits=None requires integer model.config.vocab_size")
-                cache_k = int(model_vocab)
-            all_batches = [*tr_b, *va_b]
-            est_bytes = _estimate_logits_cache_bytes(all_batches, cache_k)
-            if est_bytes > _MAX_TEACHER_LOGITS_CACHE_BYTES:
-                raise ValueError(
-                    f"Estimated Stage-2 teacher logits cache size ({est_bytes / (1 << 30):.2f} GiB) exceeds "
-                    f"{_MAX_TEACHER_LOGITS_CACHE_BYTES / (1 << 30):.1f} GiB cap for top_k={cache_k}; "
-                    "use --s2-top-k-logits 64 or 128."
-                )
-            cache_p = pathlib.Path(teacher_logits_cache).expanduser() if teacher_logits_cache is not None else None
-            cache_key = (
-                _teacher_logits_cache_key(
-                    base_model, rt.corp_sha, len(rt.cal_docs), int(cal_len), int(config.seed), cache_k, n_use,
-                    batches=all_batches, teacher_model=rt.model,
-                )
-                if cache_p is not None else None
-            )
-            raw_vsz = getattr(getattr(rt.model, "config", None), "vocab_size", None)
-            exp_vsz = (
-                int(raw_vsz)
-                if isinstance(raw_vsz, int) and not isinstance(raw_vsz, bool) and raw_vsz > 0
-                else None
-            )
-            all_topk = (
-                _load_cached_teacher_topk(
-                    cache_p, cache_key, len(all_batches), overwrite=overwrite,
-                    max_bytes=_MAX_TEACHER_LOGITS_CACHE_BYTES, expected_batches=all_batches,
-                    expected_top_k=cache_k, expected_vocab_size=exp_vsz,
-                )
-                if (cache_p is not None and cache_key is not None) else None
-            )
             if all_topk is None:
                 all_topk = cache_teacher_topk_logits(
                     rt.model, all_batches, top_k=cache_k, device=config.device,

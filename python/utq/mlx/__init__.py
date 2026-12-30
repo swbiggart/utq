@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .._core.model_specs import is_visual_key as _is_visual_prefix
+from .module_paths import is_visual_prefix as _is_visual_prefix
 from .._native_mlx import MLX_SHADER_NAMES, load_mlx_shader
 from .aux_quant import (
     _get_offloaded_nf4_ngram_embedding_cls,
@@ -47,6 +47,7 @@ from .embedding import (
     _get_utq_mlx_embedding_cls,
     utq_mlx_embedding,
 )
+from .fused import _get_utq_mlx_fused_linear_cls
 from .kernels import (
     _choose_batch_sk_tg as _choose_batch_sk_tg,
     _choose_c1_geometry as _choose_c1_geometry,
@@ -140,6 +141,7 @@ OffloadedFP8NGramEmbedding: Any
 OffloadedNF4NGramEmbedding: Any
 ResidentNF4NGramEmbedding: Any
 UTQMLXInt8Linear: Any
+UTQMLXFusedLinear: Any
 UTQMLXLinear: Any
 UTQMLXEmbedding: Any
 UTQMLXSwitchGLU: Any
@@ -155,6 +157,8 @@ def __getattr__(name: str) -> Any:
         return _get_resident_nf4_ngram_embedding_cls()
     if name == "UTQMLXInt8Linear":
         return _get_utq_mlx_int8_linear_cls()
+    if name == "UTQMLXFusedLinear":
+        return _get_utq_mlx_fused_linear_cls()
     if name == "UTQMLXLinear":
         return _get_utq_mlx_linear_cls()
     if name == "UTQMLXEmbedding":
@@ -180,6 +184,7 @@ __all__ = [
     "OffloadedNF4NGramEmbedding",
     "ResidentNF4NGramEmbedding",
     "UTQMLXEmbedding",
+    "UTQMLXFusedLinear",
     "UTQMLXInt8Linear",
     "UTQMLXLinear",
     "UTQMLXPerExpertSwitchGLU",

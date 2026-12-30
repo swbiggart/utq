@@ -23,6 +23,7 @@ from .._core.shard import (
     copy_model_metadata_files,
     extract_auto_map_module_files as _extract_auto_map_module_files,  # noqa: F401
 )
+from .._core.target_coverage import select_unindexed_safetensors
 from .constants import (
     UTQ_ALIGN,
     UTQ_COMPLETE_META_FILES,
@@ -146,8 +147,8 @@ def _collect_passthrough_source_groups(
         for k, sname in sorted(wmap.items()):
             shard_to_keys.setdefault(str(sname), []).append(str(k))
     else:
-        for sp in sorted(base_dir.glob("*.safetensors")):
-            safe_sp = require_safe_rel_path(base_dir, sp.name, "complete_from")
+        for sname in select_unindexed_safetensors(base_dir):
+            safe_sp = require_safe_rel_path(base_dir, sname, "complete_from")
             hdr, _, _ = read_safetensors_header(safe_sp)
             shard_to_keys[safe_sp.name] = sorted(k for k in hdr if k != "__metadata__")
 

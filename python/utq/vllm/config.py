@@ -8,8 +8,8 @@ import pathlib
 import sys
 from typing import Any, Callable, Iterable
 
+from .._core.cuda_fp8 import is_deterministic_batch_active, resolve_dense_prefill_mode, resolve_moe_prefill_mode
 from .._core.cuda_ops import (
-    default_moe_prefill_mode,
     default_moe_prefill_threshold,
     default_prefill_threshold,
 )
@@ -29,8 +29,6 @@ from .compat import (
     _BASE_QUANT_FORWARD_ATTRS,
     _UTQLoadState,
     _enforce_ep1,
-    _enforce_tp1,
-    _has_non_moe_utq_tensors,
     _import_vllm_fused_moe_types,
     _load_overlay_base_config_meta,
     _make_unquantized_moe_method,
@@ -131,10 +129,13 @@ def _make_vllm_config_class(
                 default_moe_prefill_threshold() if moe_prefill_threshold is None else int(moe_prefill_threshold)
             )
             self.moe_prefill_threshold = max(1, eff_moe_thr)
-            eff_moe_mode = default_moe_prefill_mode() if moe_prefill_mode is None else int(moe_prefill_mode)
-            if eff_moe_mode not in (1, 2):
-                raise ValueError(f"Unsupported moe_prefill_mode={eff_moe_mode} (expected 1 or 2)")
+            eff_moe_mode = resolve_moe_prefill_mode(vllm_serving=True) if moe_prefill_mode is None else int(moe_prefill_mode)
+            if eff_moe_mode not in (1, 2, 4):
+                raise ValueError(f"Unsupported moe_prefill_mode={eff_moe_mode} (expected 1, 2, or 4)")
+            if eff_moe_mode == 4 and is_deterministic_batch_active():
+                eff_moe_mode = 2
             self.moe_prefill_mode = eff_moe_mode
+            self.dense_prefill_mode = resolve_dense_prefill_mode(vllm_serving=True)
             self.tie_word_embeddings: bool = False
             self._cfg_tie_word_embeddings: bool | None = None
             self._has_hf_config: bool = False
@@ -289,18 +290,11 @@ def _make_vllm_config_class(
                 utq_cfg, ctx=f"{mdir}/utq_config.json", forbidden=("base_model_dir", "base_dir")
             )
             tensors_cfg = utq_cfg.get("tensors") or {}
-            _validate_moe_triplets(tensors_cfg)
-
             _, tp_world = _pkg()._get_tp_rank_and_size()
-            if _has_non_moe_utq_tensors(tensors_cfg):
-                if tp_world > 1:
-                    raise NotImplementedError(
-                        "UTQ dense/embedding layers support TP=1 only "
-                        f"(got tensor_parallel_size={tp_world}); TP > 1 is supported for MoE-only UTQ checkpoints."
-                    )
-                _enforce_tp1(context="UTQConfig.maybe_update_config")
-            elif tp_world > 1:
+            if tp_world > 1:
                 _validate_moe_tp_alignment(tensors_cfg, tp_world)
+            else:
+                _validate_moe_triplets(tensors_cfg)
 
             base_dir: pathlib.Path | None = None
             base_qcfg_dict: dict[str, Any] | None = None
@@ -362,6 +356,9 @@ def _make_vllm_config_class(
                 VocabParallelEmbedding,
             )
 
+            is_lm_head = isinstance(layer, ParallelLMHead)
+            if is_lm_head:
+                prefix = prefix or "lm_head"
             base_qcfg = self._get_base_quant_config(prefix=prefix)
             fmoe_classes, _, unquant_moe_cls = _import_vllm_fused_moe_types()
             if fmoe_classes and isinstance(layer, fmoe_classes):
@@ -380,7 +377,6 @@ def _make_vllm_config_class(
                 return base_qcfg.get_quant_method(layer, prefix) if base_qcfg is not None else None
 
             state = self._state()
-            is_lm_head = isinstance(layer, ParallelLMHead)
             if is_mtp_key(prefix):
                 if base_qcfg is not None:
                     qm = base_qcfg.get_quant_method(layer, prefix)
@@ -393,7 +389,6 @@ def _make_vllm_config_class(
                     self, prefix, getattr(layer, "org_vocab_size", None), getattr(layer, "embedding_dim", None)
                 )
                 if hit is not None and _should_use_native_utq_embedding(self, hit[1]):
-                    _enforce_tp1(layer, context=f"UTQConfig.get_quant_method({prefix})")
                     ckpt_pfx, tinfo = hit
                     if _claim_utq_prefixes(state, prefix or ckpt_pfx, [ckpt_pfx], allow_shared=True):
                         state.expected_utq_layers += 1
@@ -416,7 +411,6 @@ def _make_vllm_config_class(
                 state.unquantized_linear_prefixes.add(prefix)
                 return UnquantizedEmbeddingMethod() if is_lm_head else UnquantizedLinearMethod()
 
-            _enforce_tp1(layer, context=f"UTQConfig.get_quant_method({prefix})")
             if _claim_utq_prefixes(
                 state, prefix, [ckpt_pfx for ckpt_pfx, _ in specs], allow_shared=is_lm_head
             ):

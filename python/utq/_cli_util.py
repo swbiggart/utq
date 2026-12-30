@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import pathlib
 import stat
@@ -12,19 +13,41 @@ from ._core.term import (
     VALID_COLOR_MODES as VALID_COLOR_MODES,
     _RESET as _RESET,
     _SGR_CODES as _SGR_CODES,
+    cli_display_prefs,
+    get_color_mode,
     sgr as sgr,
     terminal_width as terminal_width,
     use_color as use_color,
 )
 from ._core.env import env_str, parse_quantize_device_spec
 from ._core.geometry import GIB
+from ._core.overlay import POLICY_HF
+from .discover import verify_remote_code_approval
+from .discover.signing import CliUsageError as CliUsageError, approval_secondary_specs
 
 MIB = 1024 ** 2
 KIB = 1024
 
 
-class CliUsageError(Exception):
-    """CLI argument or usage error (exits with status code 2)."""
+def add_discovery_approval_args(parser_or_group):
+    parser_or_group.add_argument("--discovery-report", metavar="FILE",
+                                 help="Signed local discovery report required with --trust-remote-code")
+    parser_or_group.add_argument("--discovery-key-file", metavar="FILE",
+                                 help="Private operator key for --discovery-report verification")
+
+
+def check_discovery_approval(args, primary, *secondary, overlay_policy=POLICY_HF):
+    if getattr(args, "trust_remote_code", False):
+        try:
+            specs, base = approval_secondary_specs(
+                primary, secondary, base_dir=getattr(args, "base_dir", None), policy=overlay_policy,
+            )
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            raise CliUsageError(f"--trust-remote-code: {exc}") from exc
+        verify_remote_code_approval(
+            primary_model_spec=primary, secondary_model_specs=specs, overlay_base=base,
+            report_path=getattr(args, "discovery_report", None), key_file=getattr(args, "discovery_key_file", None),
+        )
 
 
 def style_pass(text: str, stream: Any = None) -> str:
@@ -54,6 +77,8 @@ def fmt_size(nbytes: int) -> str:
 def add_global_flags(parser: argparse.ArgumentParser) -> None:
     """Allow global `--debug`, `-q/--quiet`, and `--color` after any subcommand or group parser."""
     existing = {opt for act in parser._actions for opt in act.option_strings}
+    if "--config" not in existing:
+        parser.add_argument("--config", metavar="FILE", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     if "--debug" not in existing:
         parser.add_argument(
             "--debug",
@@ -107,6 +132,13 @@ def add_tui_flags(
         )
 
 
+def json_progress(args: argparse.Namespace) -> contextlib.AbstractContextManager:
+    """Silence nested progress renderers for JSON commands without changing encoder configs."""
+    if getattr(args, "json", False):
+        return cli_display_prefs(color_mode=get_color_mode(), quiet=True)
+    return contextlib.nullcontext()
+
+
 def resolve_progress_jsonl(args: argparse.Namespace, ctx: str) -> pathlib.Path | None:
     """Validate and resolve optional `--progress-jsonl PATH` via `assert_safe_output_file`."""
     raw = getattr(args, "progress_jsonl", None)
@@ -118,12 +150,17 @@ def resolve_progress_jsonl(args: argparse.Namespace, ctx: str) -> pathlib.Path |
     from ._core.paths import assert_safe_output_file
 
     p = pathlib.Path(s).expanduser()
-    assert_safe_output_file(p, ctx)
+    try:
+        assert_safe_output_file(p, ctx)
+    except ValueError as exc:
+        raise CliUsageError(str(exc)) from exc
     try:
         st = os.stat(p)
     except FileNotFoundError:
         return p
-    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+    if not stat.S_ISREG(st.st_mode):
+        raise CliUsageError(f"--progress-jsonl must be a regular file: {p}")
+    if st.st_nlink > 1:
         raise CliUsageError(f"--progress-jsonl refuses multiply linked file (st_nlink={st.st_nlink}): {p}")
     return p
 

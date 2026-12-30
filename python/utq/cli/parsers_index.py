@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
 
-from .._cli_util import add_debug_flag, add_tui_flags, add_vram_budget_flags
+from .._cli_util import add_discovery_approval_args, add_debug_flag, add_tui_flags, add_vram_budget_flags
+from ..index import _defaults
 from .cmd_index import (
     _cmd_index_build,
     _cmd_index_plan,
     _cmd_index_stats,
+    _cmd_index_tune,
     _cmd_index_verify,
     _cmd_mix,
     _cmd_search,
@@ -18,6 +21,11 @@ from .cmd_index import (
 
 
 def _add_joint_mix_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--role-weights", type=_defaults.parse_weights, metavar="GATE,UP,DOWN",
+                        help="Relative projection weights (default: 0.28,0.32,0.40)")
+    parser.add_argument("--protect-early-layers", metavar="N|auto",
+                        help="Prioritize the first N layers (auto: 15%%, at least one)")
+    parser.add_argument("--traffic-power", type=float, help="Exponent for captured expert hits (default: 0.7)")
     parser.add_argument(
         "--joint-dense",
         action="store_true",
@@ -90,12 +98,12 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     add_debug_flag(s_srch)
     s_srch.set_defaults(func=_cmd_search)
 
-    # 2. utq index {build,verify,stats,plan}
+    # 2. utq index {build,verify,stats,plan,tune}
     s_idx = sub.add_parser(
         "index",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Build, verify, score, or plan exact mixes for UTQ Indexes (`utq.index.v1`) and `utq.stats.v1`.",
+        description="Build, verify, score, plan or tune mixes for UTQ Indexes (`utq.index.v1`) and `utq.stats.v1`.",
         epilog=(
             "Examples:\n"
             "  utq index stats ./model-utq-3.5bpw --ref-dir ./model-utq-5.0bpw\n"
@@ -108,7 +116,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         dest="index_cmd",
         required=True,
         metavar="ACTION",
-        help="UTQ Index subcommand (build, verify, stats, plan)",
+        help="UTQ Index subcommand (build, verify, stats, plan, tune)",
     )
 
     si_build = isub.add_parser(
@@ -120,6 +128,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
             "Examples:\n"
             "  utq index build --source ./model-utq-3.5bpw --source ./model-utq-4.5bpw -o ./utq_index.json\n"
             "  utq index build --source ./src-a --source ./src-b --base-dir ./model-bf16 -o ./utq_index.json"
+            " --expert-hashes-out ./utq_expert_hashes.bin"
         ),
     )
     si_build.add_argument(
@@ -129,6 +138,10 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         help="Local source checkpoint dir or HF owner/repo[@rev] (repeatable)",
     )
     si_build.add_argument("-o", "--output", dest="output", required=True, help="Output utq_index.json path")
+    si_build.add_argument(
+        "--expert-hashes-out", metavar="FILE",
+        help="Write per-expert hashes for local sources and pin the file's SHA-256 in the index",
+    )
     si_build.add_argument("--base-model", default=None, help="Explicit base model ID")
     si_build.add_argument("--base-dir", default=None, help="Optional unquantized base checkpoint dir to compute base_manifest_sha256")
     si_build.add_argument("--author", default=None, help="Override publisher/author label")
@@ -189,10 +202,10 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         "plan",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Plan an exact K=2/K=3 fused-gate_up, role-normalized per-expert DP mix (`utq.recipe.v1`).",
+        description="Plan a per-expert mix with exact byte accounting. Large plans use a Lagrangian solver.",
         epilog=(
             "Examples:\n"
-            "  utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --max-k 2 -o ./recipe.json\n"
+            "  utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --traffic-power 0.7 -o ./recipe.json\n"
             "  utq index plan --index ./utq_index.json --target-gib 12 --joint-dense --dense-donor ./d35 -o ./r12.json"
         ),
     )
@@ -202,10 +215,12 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     si_pl.add_argument("--target-gib", type=float, default=None, help="Target total resident memory in GiB")
     si_pl.add_argument("--fixed-non-routed-bytes", type=int, default=0, help="Exact integer fixed non-routed text/dense bytes (default: 0)")
     si_pl.add_argument("--tie-mode", choices=["gu", "gud"], default="gu", help="Projection tying mode: gu (gate==up) or gud (gate==up==down) (default: gu)")
-    si_pl.add_argument("--max-k", type=int, choices=[1, 2, 3], default=2, help="Max distinct (bpw, codebook) tiers per layer (default: 2)")
+    si_pl.add_argument("--max-k", type=int, choices=[1, 2, 3], default=_defaults.MAX_K, help="Maximum tiers per layer (default: 3)")
+    si_pl.set_defaults(role_weights=dict(zip(_defaults.ROLES, _defaults.ROLE_WEIGHTS)),
+                       protect_early_layers="auto", traffic_power=_defaults.TRAFFIC_POWER)
     si_pl.add_argument("--min-bpw", type=float, default=None, help="Minimum source bpw floor")
     si_pl.add_argument("--max-bpw", type=float, default=None, help="Maximum source bpw cap")
-    si_pl.add_argument("--rare-prior", type=float, default=0.0, help="Uniform traffic shrinkage in [0.0, 1.0] protecting rare experts (default: 0.0)")
+    si_pl.add_argument("--rare-prior", type=float, default=_defaults.RARE_PRIOR, help="Uniform traffic shrinkage (default: 0.10)")
     si_pl.add_argument("--domain", default="general", help="Domain profile or weighted blend (default: general)")
     si_pl.add_argument("--router-profile", default=None, help="Optional custom utq.router_profile.v1 JSON path")
     si_pl.add_argument("--budget-component", dest="budget_component", action="append", default=None, help="Base component variant override NAME=VARIANT (repeatable)")
@@ -230,6 +245,50 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     add_debug_flag(si_pl)
     si_pl.set_defaults(func=_cmd_index_plan)
 
+    tune = isub.add_parser(
+        "tune", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Compare local mixes by held-out full-vocabulary KL under a strict text-weight budget.",
+        epilog=(
+            "Examples:\n"
+            "  utq index tune --index index.json --base-dir base --xval valid.jsonl "
+            "--target-gib 16 --hard-vram-cap-gib 16 --dry-run --json\n"
+            "  utq index tune --source low --source high --base-dir base --xval valid.jsonl "
+            "--target-gib 12 --hard-vram-cap-gib 12 --gpus 0,1 --gpus-per-worker 2 -o winner --verify-winner"
+        ),
+    )
+    inputs = tune.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--index", type=Path, help="Local MoE index with per-expert statistics")
+    inputs.add_argument("--source", type=Path, action="append", help="Uniform dense source directory (repeatable)")
+    tune.add_argument("--base-dir", type=Path, required=True, help="Local unquantized teacher checkpoint")
+    tune.add_argument("--xval", "--corpus", type=Path, required=True, help="Held-out JSONL or JSONL.gz file")
+    tune.add_argument("--target-gib", type=float, required=True, help="Text-weight target in GiB")
+    tune.add_argument("--hard-vram-cap-gib", type=float, required=True, help="Hard resident text-weight limit in GiB")
+    tune.add_argument("--dense-carrier", type=Path, action="append", help="Dense carrier directory (repeatable)")
+    tune.add_argument("--branches-dir", type=Path, help="Parent directory of named carriers")
+    tune.add_argument("--carriers", help="Comma-separated directory names under --branches-dir")
+    tune.add_argument("--include-bf16-dense", action="store_true", help="Also evaluate without a dense carrier")
+    tune.add_argument("--include-bf16-embed-lm-head", action="store_true", help="Also try base embeddings and head")
+    tune.add_argument("--min-bpw", type=float, help="Minimum expert precision")
+    tune.add_argument("--packaging-mode", choices=("complete", "overlay"), default="complete", help="Default: complete")
+    tune.add_argument("--ple-dir", type=Path, help="Optional FP8 PLE donor for complete packaging")
+    tune.add_argument("--passthrough-quant", choices=("none", "int8_gs64"), default="none", help="Default: none")
+    tune.add_argument("--tokens-per-doc", type=int, default=2048, help="Token limit per document (default: 2048)")
+    tune.add_argument("--gpus", default="0", help="Comma-separated CUDA device IDs (default: 0)")
+    tune.add_argument("--gpus-per-worker", type=int, default=1, help="CUDA devices per candidate (default: 1)")
+    tune.add_argument("--workers", type=int, help="Limit concurrent candidates (one per GPU group, RAM permitting)")
+    tune.add_argument("--per-worker-gib", type=float, default=54, help="Host RAM allowance per worker (default: 54)")
+    tune.add_argument("--teacher-cache", type=Path, help="Reuse FP16 teacher log probabilities across runs")
+    tune.add_argument("--template-dir", type=Path, help="Reuse staged carrier templates across budgets")
+    tune.add_argument("--min-delta-nats", type=float, default=1e-5, help="Minimum paired KL improvement (default: 1e-5)")
+    tune.add_argument("--se-mult", type=float, default=1, help="Paired standard error multiplier (default: 1)")
+    tune.add_argument("-o", "--output", type=Path, help="New winner directory (required unless --dry-run)")
+    tune.add_argument("--report", type=Path, help="Write a JSON search report")
+    tune.add_argument("--verify-winner", action="store_true", help="Check winner hashes and scan metadata and headers")
+    tune.add_argument("--dry-run", action="store_true", help="List candidates without loading models or writing files")
+    tune.add_argument("--json", action="store_true", help="Print the JSON report")
+    add_debug_flag(tune)
+    tune.set_defaults(func=_cmd_index_tune)
+
     # 3. utq trace-router
     s_tr = sub.add_parser(
         "trace-router",
@@ -238,6 +297,8 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
         description="Run a 1-pass forward pass over prompts to record per-expert router traffic (`utq.router_profile.v1`).",
         epilog=(
             "Examples:\n"
+            "  utq trace-router ./model --prompts data.jsonl -o profile.json "
+            "--trust-remote-code --discovery-report signed.json --discovery-key-file ./operator.key\n"
             "  utq trace-router ./model-bf16 --prompts prompts.jsonl -o ./router_profile.json --name code"
         ),
     )
@@ -248,6 +309,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     s_tr.add_argument("--max-docs", type=int, default=None, help="Optional max prompt documents (default: all)")
     s_tr.add_argument("--max-tokens-per-doc", dest="max_tokens_per_doc", type=int, default=1024, help="Max tokens per document (default: 1024)")
     s_tr.add_argument("--device", default="auto", help="Torch device (default: auto)")
+    add_discovery_approval_args(s_tr)
     s_tr.add_argument("--trust-remote-code", action="store_true", help="Pass trust_remote_code=True to transformers")
     add_tui_flags(s_tr)
     s_tr.add_argument("--json", action="store_true", help="Output JSON")
@@ -289,11 +351,17 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     )
     s_mix.add_argument("--min-bpw", type=float, default=None, help="Optional minimum source checkpoint bits per weight (bpw) floor")
     s_mix.add_argument("--max-bpw", type=float, default=None, help="Optional maximum source checkpoint bits per weight (bpw) cap")
-    s_mix.add_argument("--target-bytes", type=int, default=None, help="Exact integer total byte budget cap (invokes exact K-subset DP when --granularity expert)")
-    s_mix.add_argument("--fixed-non-routed-bytes", type=int, default=None, help="Exact integer fixed non-routed text/dense bytes for exact DP planning")
-    s_mix.add_argument("--tie-mode", choices=["gu", "gud"], default=None, help="Exact DP projection tying mode: gu (gate==up) or gud (gate==up==down)")
-    s_mix.add_argument("--max-k", type=int, choices=[1, 2, 3], default=None, help="Exact DP max distinct (bpw, codebook) tiers per layer")
-    s_mix.add_argument("--rare-prior", type=float, default=None, help="Exact DP uniform traffic shrinkage in [0.0, 1.0]")
+    s_mix.add_argument("--target-bytes", type=int, default=None, help="Integer byte cap for the selected granularity")
+    s_mix.add_argument("--fixed-non-routed-bytes", type=int, default=None, help="Fixed bytes for non-routed tensors")
+    s_mix.add_argument(
+        "--tie-mode", choices=["gu", "gud"], default=None,
+        help="Tie gate and up (gu) or all projections (gud)",
+    )
+    s_mix.add_argument("--max-k", type=int, choices=[1, 2, 3], default=None, help="Maximum tiers per layer")
+    s_mix.add_argument(
+        "--rare-prior", type=float, default=None,
+        help="Shrink traffic toward uniform by a fraction in [0, 1]",
+    )
     s_mix.add_argument("--dense-carrier", default=None, metavar="DIR", help="Optional hybrid dense carrier UTQ dir whose 3D dense/lm_head/embed projections are preserved")
     _add_joint_mix_args(s_mix)
     s_mix.add_argument(

@@ -5,7 +5,10 @@ from __future__ import annotations
 import array
 import json
 import pathlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from torch import Tensor, nn
 
 from .._core.cuda_ops import UtqCudaRuntime
 from ..decode import dequantize_utq_tensor, unpack_signs_u32
@@ -36,6 +39,8 @@ class UTQEmbedding(_torch_nn_module_base()):  # type: ignore[misc]
         proj_handle: int = -1,
         padded_shape: tuple[int, int] | None = None,
         rate_x2: int = 0,
+        embed_norm: nn.Module | None = None,
+        embed_scale: float | Tensor | None = None,
     ) -> None:
         import torch
 
@@ -44,6 +49,11 @@ class UTQEmbedding(_torch_nn_module_base()):  # type: ignore[misc]
         self._runtime: UtqCudaRuntime | None = runtime
         self._proj_handle: int = int(proj_handle)
         self._cuda_device = torch.device(f"cuda:{self._runtime.device_id}") if self._runtime is not None else None
+        self.embed_norm = embed_norm
+        if isinstance(embed_scale, torch.Tensor):
+            self.register_buffer("embed_scale", embed_scale, persistent=False)
+        else:
+            self.embed_scale = embed_scale
         self.padding_idx = padding_idx
         self.out_dtype = out_dt
         self.capture_safe = bool(capture_safe)
@@ -303,6 +313,19 @@ class UTQEmbedding(_torch_nn_module_base()):  # type: ignore[misc]
         return w_orig.to(dtype=self.out_dtype)
 
     def forward(self, input_ids: Any) -> Any:
+        return self._apply_post_transform(self._raw_forward(input_ids))
+
+    def _apply_post_transform(self, out: Any) -> Any:
+        if self.embed_norm is not None:
+            out = self.embed_norm(out)
+        scale = self.embed_scale
+        if scale is not None:
+            # Round the scale to the activation dtype before multiplying, including during graph capture.
+            scale = out.new_full((), scale) if isinstance(scale, (float, int)) else scale.to(out)
+            out = out * scale
+        return out
+
+    def _raw_forward(self, input_ids: Any) -> Any:
         import torch
         import torch.nn.functional as F
 
@@ -415,3 +438,37 @@ class UTQEmbedding(_torch_nn_module_base()):  # type: ignore[misc]
 
 
 UTQEmbedding.__module__ = "utq.hf"
+
+
+def attach_embedding_post_transform(emb_mod: UTQEmbedding, target_mod: Any) -> None:
+    """Keep lookup-only transforms off the raw matrix used by a tied output head."""
+    import torch
+    import torch.nn as nn
+
+    if not isinstance(target_mod, nn.Embedding) or type(target_mod).forward is nn.Embedding.forward:
+        return
+    children = target_mod._modules
+    buffers = set(target_mod._buffers)
+    if not set(target_mod._parameters) - {"weight"}:
+        if set(children) == {"embed_norm"} and callable(children["embed_norm"]) and not buffers:
+            emb_mod.embed_norm = target_mod.embed_norm
+            return
+        if not children and buffers <= {"embed_scale"}:
+            scalar = getattr(target_mod, "scalar_embed_scale", None)
+            if scalar is not None:
+                emb_mod.embed_scale = float(scalar)
+                return
+            scale = getattr(target_mod, "embed_scale", None)
+            if isinstance(scale, (int, float)):
+                emb_mod.embed_scale = float(scale)
+                return
+            persistent = "embed_scale" in buffers and "embed_scale" not in target_mod._non_persistent_buffers_set
+            if isinstance(scale, torch.Tensor) and scale.numel() == 1 and (persistent or not scale.is_meta):
+                # A persistent meta buffer gets its value from the checkpoint after module replacement.
+                del emb_mod.embed_scale
+                emb_mod.register_buffer("embed_scale", scale, persistent=persistent)
+                return
+    raise NotImplementedError(
+        f"Quantizing custom nn.Embedding subclass {type(target_mod).__name__} is unsupported because "
+        "its custom forward() transform is unrecognized. Omit --embed-bpw to keep the original embedding."
+    )

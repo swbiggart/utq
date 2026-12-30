@@ -9,13 +9,13 @@ from .._core.env import env_bool
 from .._native_mlx import _parse_metal_sections, load_mlx_shader, locate_mlx_shader_dir
 from ._state import (
     DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT,
-    DEFAULT_PREFILL_THRESHOLD,
     _ParamsCache,
     _exact_fp32_enabled,
     _float_to_u32,
     _pkg,
 )
 from .kernels import _choose_moe_dec_sk_tg, _get_dummy_f32, _get_kernels, _get_lut_f16_packed
+from .moe_ops import _use_grouped_prefill
 from .multi_rate_storage import (
     MAX_MULTI_RATE_BUCKETS,
     banks_from_dual_banks,
@@ -168,9 +168,7 @@ class MultiRate:
             and self.custom_activation is None
             and self.act_mode in (0, 1, 2, 3)
         )
-        self.prefill_threshold = (
-            int(sub0.prefill_threshold) if sub0.prefill_threshold is not None else DEFAULT_PREFILL_THRESHOLD
-        )
+        self.prefill_threshold = sub0.prefill_threshold
         self.min_slots_per_expert = float(
             sub0.min_slots_per_expert
             if sub0.min_slots_per_expert is not None
@@ -283,8 +281,7 @@ class MultiRate:
         use_prefill = (
             (not exact_rows)
             and (not eff_fp32)
-            and (rows >= self.prefill_threshold)
-            and (float(slots) >= self.min_slots_per_expert * float(self.num_e))
+            and _use_grouped_prefill(rows, slots, self.num_e, self.prefill_threshold, self.min_slots_per_expert)
         )
         x2d = x.reshape(rows, orig_h)
         if use_prefill:

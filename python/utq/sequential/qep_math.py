@@ -82,7 +82,7 @@ def _select_gram_chunk(mat: Any, e0: int, e1: int, *, solve_dev: Any, is_shared:
     return _to_solve_f64(mat[e0:e1], solve_dev)
 
 
-def solve_cholesky_per_expert_fp64(h_sym: Any, *, lambda_rel: float = 1e-3) -> tuple[Any, Any]:
+def solve_cholesky_per_expert_fp64(h_sym: Any, *, lambda_rel: float = 0.05) -> tuple[Any, Any]:
     """Factor batched FP64 `[B, K, K]` matrices with per-expert damping retry (escalating failed slices only)."""
     import torch
 
@@ -271,13 +271,17 @@ def normalize_and_shrink_gram_and_cross(
 
 
 def compute_qep_target(
-    W: Any, H_tilde: Any, C: Any, *, alpha: float, lambda_rel: float = 1e-3, hits: Any | None = None,
+    W: Any, H_tilde: Any, C: Any, *, alpha: float, lambda_rel: float = 0.05, hits: Any | None = None,
     n0: float = 0.0, out_dtype: Any = None, chunk_experts: int = 32, return_damping_stats: bool = False,
-    solve_device: Any | None = None,
+    solve_device: Any | None = None, max_step_rel: float | None = None, scale_n0_with_k: bool = False,
 ) -> Any:
     """Compute exact FP64 QEP target `W_qep = W + gate * alpha * W @ C @ (H_tilde + lam * I)^-1`."""
     import torch
 
+    if max_step_rel is not None and (
+        isinstance(max_step_rel, bool) or not math.isfinite(float(max_step_rel)) or float(max_step_rel) <= 0.0
+    ):
+        raise ValueError(f"max_step_rel must be finite and > 0 (or None), got {max_step_rel!r}")
     with torch.no_grad():
         w_in, h_in, c_in = W.detach(), H_tilde.detach(), C.detach()
         if w_in.ndim not in (2, 3):
@@ -285,6 +289,7 @@ def compute_qep_target(
         is_2d = w_in.ndim == 2
         w3 = w_in.unsqueeze(0) if is_2d else w_in
         e_dim, n_rows, k_dim, h_shared, c_shared = _check_gram_broadcast(w3, h_in, c_in)
+        eff_n0 = max(float(n0), 8.0 * float(k_dim)) if (scale_n0_with_k and float(n0) > 0.0) else float(n0)
 
         out_dev = w_in.device
         raw_solve_dev = (
@@ -308,7 +313,7 @@ def compute_qep_target(
             _assert_finite(hits_all, "hits")
 
         step = e_dim if chunk_experts <= 0 else max(1, int(chunk_experts))
-        h_nsq, c_nsq, s_nsq, w_nsq = 0.0, 0.0, 0.0, 0.0
+        h_nsq, c_nsq, s_nsq, w_nsq, step_rel_max = 0.0, 0.0, 0.0, 0.0, 0.0
         damping_max, damping_sum = 1.0, 0.0
         w_out3 = torch.empty((e_dim, n_rows, k_dim), dtype=tgt_dtype, device=out_dev)
 
@@ -341,17 +346,24 @@ def compute_qep_target(
             if hits_all is not None:
                 h_slice = hits_all[e0:e1]
                 active_mask = (h_slice > 0.0).view(ec, 1, 1)
-                gate = _hit_shrink_weight(h_slice, n0, batch_size=ec, device=solve_dev)
+                gate = _hit_shrink_weight(h_slice, eff_n0, batch_size=ec, device=solve_dev)
                 assert gate is not None
-                safe_delta = torch.where(active_mask, delta_w, torch.zeros_like(delta_w))
-                step_c = (gate.view(ec, 1, 1) * alpha_f) * safe_delta
-                w_new = torch.where(active_mask, w_c + step_c, w_c)
+                step_c = (gate.view(ec, 1, 1) * alpha_f) * torch.where(active_mask, delta_w, torch.zeros_like(delta_w))
             else:
+                active_mask = None
                 step_c = alpha_f * delta_w
-                w_new = w_c + step_c
+            w_norm = torch.linalg.vector_norm(w_c.reshape(ec, -1), dim=-1)
+            s_norm = torch.linalg.vector_norm(step_c.reshape(ec, -1), dim=-1)
+            if max_step_rel is not None:
+                cap = ((float(max_step_rel) * w_norm) / s_norm.clamp_min(1e-12)).clamp(max=1.0)
+                step_c = step_c * cap.view(ec, 1, 1)
+                s_norm = torch.linalg.vector_norm(step_c.reshape(ec, -1), dim=-1)
+            w_new = torch.where(active_mask, w_c + step_c, w_c) if active_mask is not None else (w_c + step_c)
+            per_e = torch.where(w_norm > 1e-12, s_norm / w_norm.clamp_min(1e-12), torch.zeros_like(w_norm))
+            step_rel_max = max(step_rel_max, float(per_e.max().item()))
             s_nsq += float((step_c * step_c).sum().item())
             w_out3[e0:e1] = w_new.to(device=out_dev, dtype=tgt_dtype)
-            del w_c, delta_w, step_c, w_new
+            del w_c, delta_w, step_c, w_new, w_norm, s_norm, per_e
 
         c_over_h = math.sqrt(c_nsq) / max(math.sqrt(h_nsq), 1e-12)
         step_rel = 0.0 if alpha_f == 0.0 else (math.sqrt(s_nsq) / max(math.sqrt(w_nsq), 1e-12))
@@ -360,6 +372,7 @@ def compute_qep_target(
             return w_out, step_rel, c_over_h, {
                 "max_damping_scale": damping_max,
                 "mean_damping_scale": damping_sum / max(e_dim, 1),
+                "qep_step_rel_max": step_rel_max,
             }
         return w_out, step_rel, c_over_h
 

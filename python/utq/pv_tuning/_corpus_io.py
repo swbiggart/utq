@@ -255,32 +255,34 @@ def _extract_texts_from_json_obj(
                     raise ValueError(f"Malformed eval split {sk!r}: unsupported type {type(sv).__name__}")
                 for ref_s in split_refs:
                     rp = pathlib.Path(ref_s).expanduser()
-                    rp = (base_dir / rp).resolve(strict=False) if not rp.is_absolute() else rp.resolve(strict=False)
-                    if rp in visited:
+                    raw_rp = (base_dir / rp) if not rp.is_absolute() else rp
+                    resolved_rp = raw_rp.resolve(strict=False)
+                    if resolved_rp in visited:
                         if strict_records:
-                            raise ValueError(f"Cyclic or duplicate eval file reference: {rp}")
+                            raise ValueError(f"Cyclic or duplicate eval file reference: {resolved_rp}")
                         continue
-                    if not rp.is_file():
+                    if not resolved_rp.is_file():
                         if strict_records:
-                            raise FileNotFoundError(f"Referenced eval file not found: {rp}")
+                            raise FileNotFoundError(f"Referenced eval file not found: {resolved_rp}")
                         continue
-                    texts.extend(load_texts_from_path(rp, visited_paths=visited, strict_records=strict_records))
+                    texts.extend(load_texts_from_path(raw_rp, visited_paths=visited, strict_records=strict_records))
                 if strict_records and len(texts) == split_before:
                     raise ValueError(f"Eval split {sk!r} yielded 0 documents under strict ingestion")
         elif strict_records:
             raise ValueError(f"Malformed eval 'splits': expected mapping, got {type(splits_obj).__name__}")
     for ref_s in refs:
         rp = pathlib.Path(ref_s).expanduser()
-        rp = (base_dir / rp).resolve(strict=False) if not rp.is_absolute() else rp.resolve(strict=False)
-        if rp in visited:
+        raw_rp = (base_dir / rp) if not rp.is_absolute() else rp
+        resolved_rp = raw_rp.resolve(strict=False)
+        if resolved_rp in visited:
             if strict_records:
-                raise ValueError(f"Cyclic or duplicate eval file reference: {rp}")
+                raise ValueError(f"Cyclic or duplicate eval file reference: {resolved_rp}")
             continue
-        if not rp.is_file():
+        if not resolved_rp.is_file():
             if strict_records:
-                raise FileNotFoundError(f"Referenced eval file not found: {rp}")
+                raise FileNotFoundError(f"Referenced eval file not found: {resolved_rp}")
             continue
-        texts.extend(load_texts_from_path(rp, visited_paths=visited, strict_records=strict_records))
+        texts.extend(load_texts_from_path(raw_rp, visited_paths=visited, strict_records=strict_records))
     if strict_records and not recognized and not texts:
         raise ValueError(f"Unparseable eval JSON object: unsupported schema {sorted(obj.keys())}")
     return texts
@@ -293,7 +295,9 @@ def load_texts_from_path(
     strict_records: bool = False,
 ) -> list[str]:
     """Load document texts from a local `.jsonl`, `.json`, or `.txt` file (or manifest)."""
-    p = pathlib.Path(path).expanduser().resolve(strict=False)
+    source = pathlib.Path(path).expanduser()
+    p = source.resolve(strict=False)
+    sfx = (source.suffix or p.suffix).lower()
     if not p.is_file():
         raise FileNotFoundError(f"Input corpus/eval file not found: {p}")
     visited = visited_paths if visited_paths is not None else set()
@@ -301,7 +305,6 @@ def load_texts_from_path(
         return []
     visited.add(p)
     raw = p.read_text(encoding="utf-8")
-    sfx = p.suffix.lower()
     if sfx == ".jsonl":
         out: list[str] = []
         for lineno, line in enumerate(raw.splitlines(), start=1):

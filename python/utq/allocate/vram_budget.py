@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Clean-room OOM-safe hardware-budget planner (`utq.allocate.vram_budget`, pure stdlib).
+"""OOM-safe hardware-budget planner (`utq.allocate.vram_budget`, pure stdlib).
 
 Computes exact KV-cache memory (MHA/GQA, sliding-window, DeepSeek MLA, and hybrid
 recurrent/linear + full-attention architectures like Qwen3.5/Qwen4/Jamba/Nemotron-H)

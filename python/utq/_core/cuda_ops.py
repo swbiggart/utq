@@ -15,21 +15,16 @@ from typing import Any, Callable, Mapping
 
 from .._native import locate_cuda_runtime
 from .cuda_binders import (
-    _pad_bf16_2d,
-    assert_cuda_device_match,
-    bind_tied_lm_head,
-    build_fused_dense_plan,
-    code_to_dtype,
-    default_moe_prefill_mode,
-    default_moe_prefill_threshold,
-    default_prefill_threshold,
-    dtype_to_code,
-    materialize_embedding_requested,
-    resolve_cuda_device_id,
-    swap_hf_moe_modules,
+    _pad_bf16_2d, assert_cuda_device_match, bind_tied_lm_head, build_fused_dense_plan,
+    code_to_dtype, default_moe_prefill_mode, default_moe_prefill_threshold, default_prefill_threshold,
+    dtype_to_code, materialize_embedding_requested, resolve_cuda_device_id, swap_hf_moe_modules,
     verify_shard_metadata,
 )
 from .cuda_dequant import utq_dequant_trellis_to_bf16
+from .cuda_fp8 import (
+    dense_linear_dev_call, dispatch_dense_fused_prefill, effective_moe_prefill_mode,
+    is_cuda_stream_capturing, load_dense_proj_fp8_via_slices, warm_decode_scratch_call,
+)
 from .env import env_int
 
 
@@ -70,6 +65,9 @@ def _load_runtime_cdll(so_path: pathlib.Path) -> ctypes.CDLL:
         (False, "utq_cuda_embed_lookup_bf16", [vp, vp, ci, vp, u32, u32, u32, u32, vp], ci),
         (False, "utq_cuda_load_moe_shard_tp", [vp, u32, cp, u32, u32, u32, u32, cp, sz], ci),
         (False, "utq_cuda_moe_forward_dev_bf16_io", [vp, vp, u32, vp, vp, vp, u32, u32, u32, u32, f32, f32, u32, vp], ci),
+        (False, "utq_cuda_warm_decode_scratch", [vp, u32, u32, u32, u32], ci),
+        (False, "utq_cuda_load_dense_bundle_slices", [vp, cp, vp, u32, cip, cp, sz], ci),
+        (False, "utq_cuda_dense_linear_dev", [vp, vp, ci, vp, u32, vp, u32, u32, u32, u32, u32, u32, u32], ci),
     )
     for required, name, argtypes, restype in specs:
         if required or hasattr(lib, name):
@@ -82,13 +80,11 @@ class UtqCudaRuntime:
     """Thin `ctypes` handle over `libutq_cuda_runtime.so` for zero-copy PyTorch CUDA execution.
 
     Owns a single-device native runtime context, manages the bounded BF16 strip-dequantization
-    workspace (`UTQ_CUDA_DEQUANT_WORKSPACE_MIB`, default `64 MiB`, clamped `[16, 256]`) under a re-entrant
+    workspace (`UTQ_CUDA_DEQUANT_WORKSPACE_MIB`, default `64 MiB`, clamped `[8, 256]`) under a re-entrant
     lock, and assumes single-stream host-enqueue semantics per runtime instance.
     """
 
-    def __init__(
-        self, device_id: int = 0, so_path: str | pathlib.Path | None = None, auto_build: bool = True
-    ) -> None:
+    def __init__(self, device_id: int = 0, so_path: str | pathlib.Path | None = None, auto_build: bool = True) -> None:
         self.device_id = int(device_id)
         self.so_path = locate_cuda_runtime_compat(
             device_id=self.device_id, runtime_lib=so_path, auto_build=auto_build
@@ -99,16 +95,16 @@ class UtqCudaRuntime:
         if not self._ctx:
             msg = err.value.decode("utf-8", "replace")
             raise RuntimeError(f"utq_cuda_init(device={self.device_id}) failed: {msg}")
-        roofline_syms = (
-            "utq_cuda_dense_same_su",
-            "utq_cuda_prep_dense_bf16",
-            "utq_cuda_dequant_dense_bf16",
-            "utq_cuda_dense_multi_decode_dev_bf16",
-        )
+        roofline_syms = ("utq_cuda_dense_same_su", "utq_cuda_prep_dense_bf16", "utq_cuda_dequant_dense_bf16", "utq_cuda_dense_multi_decode_dev_bf16")
         self._has_roofline_dense = all(hasattr(self._lib, s) for s in roofline_syms)
         self._has_embed_lookup = hasattr(self._lib, "utq_cuda_embed_lookup_bf16")
         self._has_moe_tp = hasattr(self._lib, "utq_cuda_load_moe_shard_tp")
         self._has_moe_bf16_io = hasattr(self._lib, "utq_cuda_moe_forward_dev_bf16_io")
+        self._has_dense_linear_fp8 = all(hasattr(self._lib, s) for s in ("utq_cuda_load_dense_bundle_slices", "utq_cuda_dense_linear_dev"))
+        self._has_warm_decode_scratch = hasattr(self._lib, "utq_cuda_warm_decode_scratch")
+        self._fp8_dense_handles: set[int] = set()
+        self._dense_fp8_blocked_streams: set[int] = set()
+        self._fp8_moe_warmed = False
         self._dequant_ws_lock = threading.RLock()
         self._dequant_ws_bf16: Any = None
         self._c_int_arr_types: dict[int, Any] = {n: ctypes.c_int * n for n in (1, 2, 3, 4)}
@@ -129,6 +125,10 @@ class UtqCudaRuntime:
     @property
     def has_roofline_dense_api(self) -> bool: return bool(getattr(self, "_has_roofline_dense", False))
     @property
+    def has_dense_linear_fp8_api(self) -> bool: return bool(getattr(self, "_has_dense_linear_fp8", False))
+    @property
+    def has_warm_decode_scratch_api(self) -> bool: return bool(getattr(self, "_has_warm_decode_scratch", False))
+    @property
     def has_embed_lookup_api(self) -> bool: return bool(getattr(self, "_has_embed_lookup", False))
     @property
     def has_moe_tp_api(self) -> bool: return bool(getattr(self, "_has_moe_tp", False))
@@ -138,6 +138,14 @@ class UtqCudaRuntime:
     def dequant_ws_lock(self) -> threading.RLock: return self._dequant_ws_lock
     @property
     def vram_bytes(self) -> int: return int(self._lib.utq_cuda_vram_bytes(self._ctx)) if self._ctx else 0
+    def has_dense_fp8_ready(self, handles: Any) -> bool:
+        return self.has_dense_linear_fp8_api and all(int(h) in self._fp8_dense_handles for h in handles)
+    def load_dense_proj_fp8(self, shard_path: str | pathlib.Path, proj_prefix: str) -> tuple[int, tuple[int, int, int, int]]:
+        return load_dense_proj_fp8_via_slices(self, shard_path, proj_prefix)
+    def dense_linear_dev(self, stream_ptr: int, proj_handle: int, d_x_bf16: int, x_ld: int, d_y: int, y_ld: int, y_col: int, y_is_f32: int, m: int, orig_k: int, orig_n: int, prefill_mode: int) -> None:
+        dense_linear_dev_call(self, stream_ptr, proj_handle, d_x_bf16, x_ld, d_y, y_ld, y_col, y_is_f32, m, orig_k, orig_n, prefill_mode)
+    def warm_decode_scratch(self, max_tokens: int, topk: int, pad_h: int, pad_i: int) -> None:
+        warm_decode_scratch_call(self, max_tokens, topk, pad_h, pad_i)
 
     def ensure_dequant_workspace(self, min_elems: int = 0) -> Any:
         import torch
@@ -145,7 +153,9 @@ class UtqCudaRuntime:
         with self._dequant_ws_lock:
             if self._dequant_ws_bf16 is not None and int(self._dequant_ws_bf16.numel()) >= int(min_elems):
                 return self._dequant_ws_bf16
-            ws_mib = env_int("UTQ_CUDA_DEQUANT_WORKSPACE_MIB", default=64, min_value=16, max_value=256, strict=False) or 64
+            ws_mib = env_int(
+                "UTQ_CUDA_DEQUANT_WORKSPACE_MIB", default=64, min_value=8, max_value=256, strict=False
+            ) or 64
             elems = max(int(ws_mib) * 524288, int(min_elems))
             self._dequant_ws_bf16 = torch.empty(
                 (elems,), dtype=torch.bfloat16, device=torch.device("cuda", self.device_id)
@@ -164,9 +174,7 @@ class UtqCudaRuntime:
         if rc != 0:
             raise RuntimeError(f"{op} failed rc={rc}")
 
-    def load_dense_proj(
-        self, shard_path: str | pathlib.Path, proj_prefix: str, rate_x2: int = 0, cb_id: int = 0xFFFFFFFF
-    ) -> tuple[int, tuple[int, int, int, int]]:
+    def load_dense_proj(self, shard_path: str | pathlib.Path, proj_prefix: str, rate_x2: int = 0, cb_id: int = 0xFFFFFFFF) -> tuple[int, tuple[int, int, int, int]]:
         err = ctypes.create_string_buffer(512)
         h = int(self._lib.utq_cuda_load_dense_proj(
             self._ctx, os.fsencode(str(shard_path)), proj_prefix.encode("utf-8"),
@@ -182,17 +190,13 @@ class UtqCudaRuntime:
         self._chk(rc, f"utq_cuda_dense_dims(handle={h})")
         return h, (int(n.value), int(k.value), int(on.value), int(ok.value))
 
-    def dense_forward_dev_bf16(
-        self, stream_ptr: int, proj_handle: int, d_x_bf16: int, n_tokens: int, is_prefill: int, d_y_f32: int
-    ) -> None:
+    def dense_forward_dev_bf16(self, stream_ptr: int, proj_handle: int, d_x_bf16: int, n_tokens: int, is_prefill: int, d_y_f32: int) -> None:
         rc = int(self._lib.utq_cuda_dense_forward_dev_bf16(
             self._ctx, stream_ptr, int(proj_handle), d_x_bf16, int(n_tokens), int(is_prefill), d_y_f32
         ))
         self._chk(rc, f"utq_cuda_dense_forward_dev_bf16(handle={proj_handle})")
 
-    def dense_forward_dev_f32(
-        self, stream_ptr: int, proj_handle: int, d_x_f32: int, n_tokens: int, is_prefill: int, d_y_f32: int
-    ) -> None:
+    def dense_forward_dev_f32(self, stream_ptr: int, proj_handle: int, d_x_f32: int, n_tokens: int, is_prefill: int, d_y_f32: int) -> None:
         rc = int(self._lib.utq_cuda_dense_forward_dev_f32(
             self._ctx, stream_ptr, int(proj_handle), d_x_f32, int(n_tokens), int(is_prefill), d_y_f32
         ))
@@ -206,17 +210,13 @@ class UtqCudaRuntime:
             raise RuntimeError(f"utq_cuda_dense_same_su({handle_a}, {handle_b}) failed rc={rc}")
         return rc == 1
 
-    def prep_dense_bf16(
-        self, stream_ptr: int, proj_handle: int, d_x_bf16: int, orig_k: int, n_tokens: int, d_x_rot_bf16: int
-    ) -> None:
+    def prep_dense_bf16(self, stream_ptr: int, proj_handle: int, d_x_bf16: int, orig_k: int, n_tokens: int, d_x_rot_bf16: int) -> None:
         rc = int(self._lib.utq_cuda_prep_dense_bf16(
             self._ctx, stream_ptr, int(proj_handle), d_x_bf16, int(orig_k), int(n_tokens), d_x_rot_bf16
         ))
         self._chk(rc, f"utq_cuda_prep_dense_bf16(handle={proj_handle})")
 
-    def dequant_dense_bf16(
-        self, stream_ptr: int, proj_handle: int, row_start: int, row_count: int, apply_srow: int, d_w_bf16: int
-    ) -> None:
+    def dequant_dense_bf16(self, stream_ptr: int, proj_handle: int, row_start: int, row_count: int, apply_srow: int, d_w_bf16: int) -> None:
         rc = int(self._lib.utq_cuda_dequant_dense_bf16(
             self._ctx, stream_ptr, int(proj_handle), int(row_start), int(row_count), int(apply_srow), d_w_bf16
         ))
@@ -260,10 +260,7 @@ class UtqCudaRuntime:
         self, layer_idx: int, shard_path: str | pathlib.Path, rate_x2: int = 0, cb_id: int = 0xFFFFFFFF
     ) -> tuple[int, int, int]:
         err = ctypes.create_string_buffer(512)
-        rc = int(self._lib.utq_cuda_load_moe_shard(
-            self._ctx, int(layer_idx), os.fsencode(str(shard_path)),
-            int(rate_x2), int(cb_id), err, ctypes.sizeof(err),
-        ))
+        rc = int(self._lib.utq_cuda_load_moe_shard(self._ctx, int(layer_idx), os.fsencode(str(shard_path)), int(rate_x2), int(cb_id), err, ctypes.sizeof(err)))
         if rc != 0:
             msg = err.value.decode("utf-8", "replace")
             raise RuntimeError(f"utq_cuda_load_moe_shard(layer={layer_idx}, shard={shard_path}) failed rc={rc}: {msg}")
@@ -279,10 +276,7 @@ class UtqCudaRuntime:
         if world == 1 and rank == 0:
             return self.load_moe_shard(layer_idx, shard_path, rate_x2=rate_x2, cb_id=cb_id)
         if not self.has_moe_tp_api:
-            raise RuntimeError(
-                "libutq_cuda_runtime.so does not export utq_cuda_load_moe_shard_tp; "
-                "rebuild the native CUDA runtime to enable TP > 1 MoE slicing."
-            )
+            raise RuntimeError("libutq_cuda_runtime.so does not export utq_cuda_load_moe_shard_tp; rebuild to enable TP > 1 MoE slicing.")
         err = ctypes.create_string_buffer(512)
         rc = int(self._lib.utq_cuda_load_moe_shard_tp(
             self._ctx, int(layer_idx), os.fsencode(str(shard_path)),
@@ -290,10 +284,7 @@ class UtqCudaRuntime:
         ))
         if rc != 0:
             msg = err.value.decode("utf-8", "replace")
-            raise RuntimeError(
-                f"utq_cuda_load_moe_shard_tp(layer={layer_idx}, shard={shard_path}, tp={rank}/{world}) "
-                f"failed rc={rc}: {msg}"
-            )
+            raise RuntimeError(f"utq_cuda_load_moe_shard_tp(layer={layer_idx}, shard={shard_path}, tp={rank}/{world}) failed rc={rc}: {msg}")
         return self._query_moe_layer_dims(layer_idx)
 
     def moe_forward_dev_bf16(
@@ -318,6 +309,17 @@ class UtqCudaRuntime:
             float(swiglu_limit), float(linear_beta), int(orig_hidden), d_y_bf16,
         ))
         self._chk(rc, f"utq_cuda_moe_forward_dev_bf16_io(layer={layer_idx})")
+
+
+def _dense_strip_rows(elems: int, k: int, n: int) -> int:
+    """Mirror CUDA dense_strip_rows, balancing GEMMs without adding launches."""
+    cap = (elems // k) & ~31
+    if cap == 0 or n <= cap:
+        return cap
+    strips = (n + cap - 1) // cap
+    rows = (n + strips - 1) // strips
+    aligned = (rows + 127) & ~127
+    return aligned if aligned <= cap else (rows + 31) & ~31
 
 
 def run_dense_roofline_bf16(
@@ -348,13 +350,14 @@ def run_dense_roofline_bf16(
         ws_lock = getattr(rt, "dequant_ws_lock", None)
         with ws_lock if ws_lock is not None else contextlib.nullcontext():
             ws = rt.get_dequant_workspace(min_elems=32 * padded_in)
-            strip_rows = max(32, ((int(ws.numel()) // padded_in) // 32) * 32)
+            ws_elems = int(ws.numel())
             last_su_gid = -1
             for h, col_off, orig_n, su_gid in zip(proj_handles, col_offsets, orig_outs, su_group_ids):
                 hi, c_base, n_tot, gid = int(h), int(col_off), int(orig_n), int(su_gid)
                 if gid != last_su_gid:
                     rt.prep_dense_bf16(stream_ptr, hi, int(x_bf16.data_ptr()), orig_k, m, int(x_rot.data_ptr()))
                     last_su_gid = gid
+                strip_rows = _dense_strip_rows(ws_elems, padded_in, n_tot)
                 for row0 in range(0, n_tot, strip_rows):
                     cur_rows = min(strip_rows, n_tot - row0)
                     rt.dequant_dense_bf16(stream_ptr, hi, row0, cur_rows, 1, int(ws.data_ptr()))
@@ -370,6 +373,7 @@ def run_dense_roofline_bf16(
 def make_cuda_op_impls(
     get_runtime: Callable[[int], Any], *, force_moe_decode_under_capture: bool = False,
     op_label: str = "UTQ", clamp_prefill_mode: bool = True, strict_hidden_check: bool = False,
+    dense_prefill_mode_fn: Callable[[], int] | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """Build isolated per-plugin CUDA op + FakeTensor closures looking up `get_runtime` dynamically."""
 
@@ -420,10 +424,9 @@ def make_cuda_op_impls(
 
                 out = F.pad(out, (0, expected_out - int(out.shape[-1])))
             return out
-        return run_dense_roofline_bf16(
-            rt, int(torch.cuda.current_stream(x_2d.device).cuda_stream), x_2d,
-            proj_handles, col_offsets, orig_outs, su_group_ids, padded_in, expected_out, prefill_threshold,
-        )
+        st_ptr = int(torch.cuda.current_stream(x_2d.device).cuda_stream)
+        y_fp8 = dispatch_dense_fused_prefill(rt, st_ptr, x_2d, proj_handles, col_offsets, orig_outs, padded_in, expected_out, prefill_threshold, dense_prefill_mode_fn=dense_prefill_mode_fn)
+        return y_fp8 if y_fp8 is not None else run_dense_roofline_bf16(rt, st_ptr, x_2d, proj_handles, col_offsets, orig_outs, su_group_ids, padded_in, expected_out, prefill_threshold)
 
     def dense_fused_fake(
         x_2d: Any, _d: int, _h: list[int], _co: list[int], _po: list[int], _oo: list[int],
@@ -456,9 +459,7 @@ def make_cuda_op_impls(
         out = out_bf16 if out_dt == torch.bfloat16 else out_bf16.to(dtype=out_dt)
         return out.reshape(*orig_shape, orig_d)
 
-    def embed_lookup_fake(
-        input_ids: Any, _d: int, _h: int, _ov: int, orig_d: int, out_dtype_code: int
-    ) -> Any:
+    def embed_lookup_fake(input_ids: Any, _d: int, _h: int, _ov: int, orig_d: int, out_dtype_code: int) -> Any:
         import torch
 
         out_dt = code_to_dtype(int(out_dtype_code))
@@ -501,14 +502,10 @@ def make_cuda_op_impls(
                 f"topk_ids={tuple(eids_raw.shape)}, topk_weights={tuple(wts_raw.shape)}"
             )
         x_bf16 = _pad_bf16_2d(x_2d, padded_hidden)
-        eff_pre_mode = (1 if int(prefill_mode) == 1 else 2) if clamp_prefill_mode else int(prefill_mode)
-        is_cap = (
-            force_moe_decode_under_capture
-            and hasattr(torch.cuda, "is_current_stream_capturing")
-            and bool(torch.cuda.is_current_stream_capturing())
-        )
-        is_prefill = 0 if (is_cap or m < int(prefill_threshold)) else eff_pre_mode
+        raw_cap = is_cuda_stream_capturing(torch) if (force_moe_decode_under_capture or int(prefill_mode) == 4) else False
         rt = get_runtime(device_id)
+        eff_pre_mode = effective_moe_prefill_mode(prefill_mode, clamp_prefill_mode=clamp_prefill_mode, rt=rt, is_capturing=raw_cap)
+        is_prefill = 0 if ((force_moe_decode_under_capture and raw_cap) or m < int(prefill_threshold)) else eff_pre_mode
         st_ptr = int(torch.cuda.current_stream(x_2d.device).cuda_stream)
         if getattr(rt, "has_moe_bf16_io_api", False) and x_2d.dtype == torch.bfloat16:
             y_bf16 = torch.empty((m, orig_hidden), dtype=torch.bfloat16, device=x_2d.device)

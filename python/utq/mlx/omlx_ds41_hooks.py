@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reversible, UTQ-instance-scoped oMLX 0.8.7/0.8.8 runtime hooks for DeepSeek-V4.1."""
+"""Reversible, UTQ-instance-scoped oMLX runtime hooks for DeepSeek-V4.1."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -34,7 +34,7 @@ def _install_ds41_hooks(
     Returns a zero-arg rollback callable that undoes only the patches installed by this call.
     """
     head_mod, lang_mod, dspark_mod, mtp_mod = mods["head"], mods["language"], mods["dspark"], mods["mtp"]
-    fused_mod, dm, dn = mods.get("decode_fused"), mods["decode_moe"], mods["decode_nax"]
+    fused_mod, dm, dn = mods.get("decode_fused"), mods.get("decode_moe"), mods.get("decode_nax")
     utq_lin_cls = _get_utq_mlx_linear_cls()
     utq_grp_cls = _get_utq_mlx_grouped_linear_cls()
     utq_sw_cls = _get_utq_mlx_switch_glu_cls()
@@ -118,11 +118,9 @@ def _install_ds41_hooks(
             # Unfused path must NOT touch optional decode_fused._woa_mxfp8, but language.py still
             # calls decode_fused.supported on decode — fail closed to stock MLX if it is missing.
             if fused_mod is None or not callable(getattr(fused_mod, "supported", None)):
-                from .omlx import _PinError
+                from .omlx_contracts import ContractError
 
-                err = _PinError("missing required decode_fused.supported for unfused DS4.1 guard")
-                err.core = True  # type: ignore[attr-defined]
-                raise err
+                raise ContractError("missing decode_fused.supported for unfused DS4.1 guard", core=True)
             orig_supported = fused_mod.supported
 
             def utq_disable_fused(blk: Any, c: Any) -> bool:
@@ -422,7 +420,7 @@ def _setup_ds41_dual_rate(
             continue
         if want_dual:
             try:
-                plan = DualRate(m)
+                plan = DualRate(m, top_k=getattr(getattr(model, "config", None), "n_activated_experts", None))
                 plan.verify_once(m)
             except (ValueError, RuntimeError) as exc:
                 log.warning("UTQ DualRate skipped for DS4.1 layer (%s); using stock buckets.", exc)

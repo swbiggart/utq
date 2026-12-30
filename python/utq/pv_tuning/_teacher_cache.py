@@ -9,6 +9,7 @@ import pathlib
 from collections.abc import Sequence
 from typing import Any
 
+from .._core.paths import validate_safe_rel_path
 from .shard_write import PVGuardError, sha256_file
 from .stage2_runtime import CachedTopKLogits
 
@@ -18,6 +19,7 @@ _LOCAL_IDENTITY_FILES: tuple[str, ...] = (
     "model.safetensors.index.json",
     "pytorch_model.bin.index.json",
     "config.json",
+    "adapter_config.json",
     "generation_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -98,6 +100,32 @@ def _discover_local_weight_shards(bp: pathlib.Path) -> tuple[list[tuple[str, pat
     return sorted(found.items(), key=lambda kv: kv[0]), complete
 
 
+def _discover_local_code_files(bp: pathlib.Path) -> tuple[list[tuple[str, pathlib.Path]], bool]:
+    found: list[tuple[str, pathlib.Path]] = []
+    for sp in sorted(bp.rglob("*.py")):
+        rel_p = sp.relative_to(bp)
+        if "__pycache__" in rel_p.parts:
+            continue
+        rel = rel_p.as_posix()
+        errs: list[str] = []
+        safe = validate_safe_rel_path(bp, rel, "teacher_logits_cache", errs)
+        if errs or safe is None:
+            return [], False
+        if safe.is_dir():
+            continue
+        if not safe.is_file():
+            return [], False
+        found.append((rel, safe))
+    return found, True
+
+
+def _without_runtime_paths(fields: dict[str, Any]) -> dict[str, Any]:
+    # Transformers also serializes location hints in nested text/vision configs.
+    fields.pop("_name_or_path", None)
+    fields.pop("name_or_path", None)
+    return fields
+
+
 def _teacher_model_identity(teacher_model: Any, *, is_local_dir: bool) -> tuple[list[str], bool]:
     parts: list[str] = []
     cfg = getattr(teacher_model, "config", None)
@@ -106,13 +134,17 @@ def _teacher_model_identity(teacher_model: Any, *, is_local_dir: bool) -> tuple[
     if has_commit:
         parts.append(f"commit:{commit_hash.strip()}")
     name_or_path = getattr(teacher_model, "name_or_path", None) or getattr(cfg, "_name_or_path", None)
-    if isinstance(name_or_path, str) and name_or_path.strip():
+    if not is_local_dir and isinstance(name_or_path, str) and name_or_path.strip():
         parts.append(f"name:{name_or_path.strip()}")
     if cfg is not None and callable(to_json := getattr(cfg, "to_json_string", None)):
         try:
-            parts.append(f"cfg:{hashlib.sha256(str(to_json(use_diff=False)).encode('utf-8')).hexdigest()}")
+            serialized = str(to_json(use_diff=False))
         except TypeError:
-            parts.append(f"cfg:{hashlib.sha256(str(to_json()).encode('utf-8')).hexdigest()}")
+            serialized = str(to_json())
+        if is_local_dir:
+            config = json.loads(serialized, object_hook=_without_runtime_paths)
+            serialized = json.dumps(config, sort_keys=True, separators=(",", ":"))
+        parts.append(f"cfg:{hashlib.sha256(serialized.encode('utf-8')).hexdigest()}")
     return parts, (is_local_dir or has_commit)
 
 
@@ -130,22 +162,30 @@ def _teacher_logits_cache_key(
 ) -> str | None:
     bp = pathlib.Path(base_model).expanduser()
     is_local_dir = bp.is_dir()
-    parts = ["v4", str(bp.resolve(strict=False)) if bp.exists() else str(base_model)]
-    for name in _LOCAL_IDENTITY_FILES:
-        fp = bp / name
-        if fp.is_file():
-            parts.append(f"{name}:{sha256_file(fp)}")
-    has_local_weights = False
+    parts = ["v5"]
     if is_local_dir:
-        shards, shards_ok = _discover_local_weight_shards(bp)
-        if not shards_ok:
+        for name in _LOCAL_IDENTITY_FILES:
+            errs: list[str] = []
+            safe = validate_safe_rel_path(bp, name, "teacher_logits_cache", errs)
+            if errs or safe is None:
+                return None
+            if safe.is_file():
+                parts.append(f"{name}:{sha256_file(safe)}")
+        code_files, code_ok = _discover_local_code_files(bp)
+        if not code_ok:
             return None
-        has_local_weights = bool(shards)
+        for rel, fp in code_files:
+            parts.append(f"py:{rel}:{sha256_file(fp)}")
+        shards, shards_ok = _discover_local_weight_shards(bp)
+        if not shards_ok or not shards:
+            return None
         for rel, sp in shards:
             parts.append(_fingerprint_weight_file(sp, rel))
-    immutable = has_local_weights
+    else:
+        parts.append(str(base_model))
+    immutable = is_local_dir
     if teacher_model is not None:
-        m_parts, m_immutable = _teacher_model_identity(teacher_model, is_local_dir=has_local_weights)
+        m_parts, m_immutable = _teacher_model_identity(teacher_model, is_local_dir=is_local_dir)
         parts.extend(m_parts)
         immutable = immutable or m_immutable
     if not immutable:
@@ -225,7 +265,15 @@ def _load_cached_teacher_topk(
         )
     import torch
 
-    payload = torch.load(str(cache_path), map_location="cpu", weights_only=True)
+    try:
+        payload = torch.load(str(cache_path), map_location="cpu", weights_only=True)
+    except Exception as exc:
+        if overwrite:
+            return None
+        raise PVGuardError(
+            f"Teacher logits cache mismatch or unreadable file at {cache_path} ({type(exc).__name__}: {exc}); "
+            "pass --overwrite or pick a new --teacher-logits-cache path."
+        ) from exc
     ok = (
         isinstance(payload, dict)
         and payload.get("cache_key") == cache_key

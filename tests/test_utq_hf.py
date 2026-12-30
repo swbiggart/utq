@@ -416,16 +416,12 @@ class TestUtqHfStdlibGuards(unittest.TestCase):
             layer_ids=[0, 1],
             model_name="hybrid-moe",
         )
-        # scope="dense" on a MoE model MUST fail closed (never silently skip experts!)
-        with self.assertRaises(ValueError):
-            _validate_calibrate_layer_specs(
-                [dense_layer, stacked_layer],
-                "model.layers",
-                {1: spec_s},
-                effective_scope="dense",
-                layer_ids=[0, 1],
-                model_name="hybrid-moe",
-            )
+        # Explicit dense selection captures attention on routed layers.
+        stacked_layer.self_attn = dense_layer.self_attn
+        _validate_calibrate_layer_specs(
+            [dense_layer, stacked_layer], "model.layers", {1: spec_s},
+            effective_scope="dense", layer_ids=[0, 1], model_name="hybrid-moe",
+        )
         # Non-standard MoE layout (mixer.experts / mlp.moe.experts) MUST fail closed with NotImplementedError!
         unhandled_mixer = types.SimpleNamespace(
             self_attn=dense_layer.self_attn,

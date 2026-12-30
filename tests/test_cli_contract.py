@@ -93,6 +93,7 @@ BANNED_LEGACY_STRINGS: tuple[str, ...] = (
 )
 
 ALLOWED_SUPPRESSED_OPTIONS: frozenset[str] = frozenset({
+    "--config",
     "--debug",
     "-q",
     "--quiet",
@@ -189,6 +190,15 @@ class TestCliTerminologyContract(unittest.TestCase):
                     if opt in ("-r", "--rate") or opt.endswith("-rate") or "-rate-" in opt or opt.startswith("--rate-"):
                         violations.append(f"utq {cmd_name}: disallowed rate flag {opt!r} (use --bpw / --*-bpw)")
         self.assertEqual(violations, [], "Disallowed --*-rate flags:\n" + "\n".join(violations))
+
+    def test_projection_exclusion_names(self):
+        from utq._core.discovery import normalize_exclude_proj
+
+        top = _top_level_subcommands(build_parser())
+        for name in ("mlp.gate_up_proj", "self_attn.qkv_proj", "mlp.shared_experts.gate_proj"):
+            self.assertEqual(normalize_exclude_proj(name), (name,))
+            for command in ("convert", "quantize", "calibrate"):
+                self.assertIn(name, top[command].format_help())
 
     def test_scope_choices_match_canonical_set(self) -> None:
         parser = build_parser()

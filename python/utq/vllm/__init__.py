@@ -10,8 +10,8 @@ import sys
 import threading
 from typing import Any
 
+from .._core.cuda_fp8 import resolve_dense_prefill_mode
 from .._core.cuda_ops import (
-    UtqCudaRuntime,
     assert_cuda_device_match as _assert_cuda_device_match,
     make_cuda_op_impls,
     register_utq_torch_ops,
@@ -33,6 +33,7 @@ from .resolve import (
     resolve_utq_linear_specs,
     resolve_utq_moe_triplet,
 )
+from .workspace import VllmCudaRuntime as UtqCudaRuntime
 
 _REGISTER_LOCK = threading.Lock()
 _REGISTERED = False
@@ -46,7 +47,7 @@ _UTQ_TORCH_LIB: Any = None
 
 
 def _get_cuda_runtime(device_id: int) -> Any:
-    """Return process-global per-device `UtqCudaRuntime` (single-stream `DenseScratch` per ctx)."""
+    """Return process-global per-device `UtqCudaRuntime` with independent routed and dense scratch."""
     dev_id = int(device_id)
     rt = _CUDA_RUNTIMES.get(dev_id)
     if rt is not None:
@@ -69,9 +70,31 @@ _OP_IMPLS = make_cuda_op_impls(
     op_label="UTQ",
     clamp_prefill_mode=True,
     strict_hidden_check=False,
+    dense_prefill_mode_fn=lambda: resolve_dense_prefill_mode(vllm_serving=True),
 )
 _utq_dense_forward_bf16_cuda = _OP_IMPLS["dense_forward_bf16"]
-_utq_dense_fused_forward_bf16_cuda = _OP_IMPLS["dense_fused_forward_bf16"]
+_dense_fused = _OP_IMPLS["dense_fused_forward_bf16"]
+
+
+def _utq_dense_fused_forward_bf16_cuda(
+    x_2d: Any, device_id: int, proj_handles: list[int], col_offsets: list[int], padded_outs: list[int],
+    orig_outs: list[int], su_group_ids: list[int], padded_in: int, expected_out: int,
+    prefill_threshold: int, legacy_prefill_threshold: int,
+) -> Any:
+    # Native decode selects the lane from the handle. For prefill the Python
+    # strip workspace must follow that same handle, including FP8 fallback.
+    forward = _dense_fused
+    if x_2d.shape[0] >= prefill_threshold and proj_handles:
+        rt = _resolve_runtime_late(device_id)
+        if getattr(rt, "has_disjoint_shared_scratch", False) is True:
+            forward = rt.dense_lane(proj_handles).forward
+    return forward(
+        x_2d, device_id, proj_handles, col_offsets, padded_outs, orig_outs, su_group_ids, padded_in,
+        expected_out, prefill_threshold, legacy_prefill_threshold,
+    )
+
+
+_OP_IMPLS["dense_fused_forward_bf16"] = _utq_dense_fused_forward_bf16_cuda
 _utq_embed_lookup_bf16_cuda = _OP_IMPLS["embed_lookup_bf16"]
 _utq_moe_forward_bf16_cuda = _OP_IMPLS["moe_forward_bf16"]
 

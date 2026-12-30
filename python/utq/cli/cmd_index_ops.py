@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import sys
 from typing import Any
 
-from .._cli_util import CliUsageError, normalize_torch_device, resolve_progress_jsonl
+from .._cli_util import check_discovery_approval, CliUsageError, normalize_torch_device, resolve_progress_jsonl
 from .._core.encode_tui import EncodeProgressTUI, StageSpec
 from .._core.env import env_str
 from ..index import (
@@ -186,6 +187,7 @@ def _cmd_index_build(args: argparse.Namespace) -> int:
         doc = build_utq_index(
             sources,
             out_path=args.output,
+            expert_hashes_out=getattr(args, "expert_hashes_out", None),
             base_model=getattr(args, "base_model", None),
             base_dir=getattr(args, "base_dir", None),
             author=getattr(args, "author", None),
@@ -202,6 +204,39 @@ def _cmd_index_build(args: argparse.Namespace) -> int:
             f"Wrote {doc['schema_version']} ({len(doc['sources'])} sources, "
             f"compat={doc['compat_fingerprint'][:16]}) -> {args.output}"
         )
+    return 0
+
+
+def _cmd_index_tune(args: argparse.Namespace) -> int:
+    from contextlib import redirect_stdout
+    from dataclasses import fields
+
+    from ..index import TuneConfig, TuneUsageError, tune_index
+    from .cmd_publish import _scan
+    from .common import _parse_gpus_arg
+
+    opts = {f.name: getattr(args, f.name) for f in fields(TuneConfig)}
+    if (args.branches_dir is None) != (args.carriers is None):
+        raise CliUsageError("Supply --branches-dir and --carriers together")
+    carriers = list(args.dense_carrier or ())
+    if args.carriers is not None:
+        for raw in args.carriers.split(","):
+            name = raw.strip()
+            if not name or name in (".", "..") or pathlib.Path(name).name != name:
+                raise CliUsageError("Expected plain directory names in --carriers")
+            carriers.append(args.branches_dir / name)
+    opts.update(gpus=tuple(_parse_gpus_arg(args.gpus) or ()), dense_carrier=tuple(carriers),
+                source=tuple(args.source or ()))
+    with redirect_stdout(sys.stderr):
+        try:
+            report = tune_index(TuneConfig(**opts), scan=_scan)
+        except TuneUsageError as exc:
+            raise CliUsageError(str(exc)) from exc
+    if args.json or args.dry_run:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        winner = report["winner"]
+        print(f"Selected {winner['tag']} at {winner['vram_gib']:.6f} GiB, KL {winner['macro_kl']:.6g} -> {args.output}")
     return 0
 
 
@@ -259,6 +294,7 @@ def _cmd_index_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_trace_router(args: argparse.Namespace) -> int:
+    check_discovery_approval(args, args.model_dir)
     raw_md = getattr(args, "max_docs", None)
     dev = normalize_torch_device(getattr(args, "device", "auto"), "--device") or "auto"
     progress_jsonl = resolve_progress_jsonl(args, "utq trace-router(--progress-jsonl)")
@@ -299,6 +335,7 @@ __all__ = [
     "_cmd_index_build",
     "_cmd_index_stats",
     "_cmd_index_verify",
+    "_cmd_index_tune",
     "_cmd_search",
     "_cmd_trace_router",
     "_resolve_hf_token",

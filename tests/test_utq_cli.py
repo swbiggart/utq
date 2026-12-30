@@ -41,6 +41,8 @@ PUBLIC_SUBCOMMANDS: tuple[str, ...] = (
     "inspect",
     "verify",
     "card",
+    "publish",
+    "reproduce",
     "eval",
     "compare",
     "mlx",

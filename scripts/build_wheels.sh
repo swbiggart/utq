@@ -3,15 +3,16 @@
 # Build prebuilt platform wheels and pure-Python sdist for UTQ (`utq.v1`).
 #
 # Targets:
-#   --linux-cuda   Build `manylinux_2_28_x86_64` wheel (CUDA 12.9 static runtime,
-#                  sm_80/86/89/90/100/120 + PTX compute_80/compute_120) inside a
-#                  CPU-only glibc 2.28 Docker container (NEVER passes --gpus).
+#   --linux-cuda          Build the x86_64 CUDA wheel inside CPU-only Docker.
+#   --linux-cuda-aarch64  Build the aarch64 CUDA wheel for sm_90 and sm_121 inside CPU-only Docker.
 #   --sdist        Build pure-Python `utq-<ver>.tar.gz` (zero bundled native libs).
 #   --macos-arm64  Build `macosx_15_0_arm64` wheel natively on Apple Silicon macOS
 #                  bundling utq_metal32.metallib, utq_metal4.metallib,
 #                  libutq_metal_runtime.dylib, utq_trellis_enc_m32.metallib,
 #                  and libutq_metal_enc.dylib.
 #
+# Release builds: run each Linux target with --compile-cuda-only --out-dir dist/native,
+# then use --cuda-libs-dir dist/native on every target, including macOS and sdist.
 # Usage:
 #   bash scripts/build_wheels.sh --linux-cuda [--sdist] [--out-dir dist]
 #   bash scripts/build_wheels.sh --macos-arm64 [--metal-libs-dir DIR] [--compile-metal]
@@ -25,7 +26,10 @@ CPUS="${UTQ_BUILD_CPUS:-8}"
 PYTHON_BIN="${UTQ_PYTHON:-python3}"
 METAL_LIBS_DIR=""
 COMPILE_METAL=0
-BUILD_LINUX_CUDA=0
+CUDA_TARGET=""
+COMPILE_CUDA_ONLY=0
+CUDA_LIBS_DIR=""
+ENCODER_SM80_PTX=0
 BUILD_SDIST=0
 BUILD_MACOS_ARM64=0
 IN_CONTAINER=0
@@ -36,12 +40,16 @@ Usage: build_wheels.sh [OPTIONS]
 
 Targets (at least one required):
   --linux-cuda            Build manylinux_2_28_x86_64 CUDA 12.9 static wheel via CPU-only Docker
+  --linux-cuda-aarch64    Build manylinux_2_28_aarch64 CUDA wheel for sm_90 and sm_121 via CPU-only Docker
   --sdist                 Build pure-Python source distribution (.tar.gz)
   --macos-arm64           Assemble macosx_15_0_arm64 wheel natively on macOS arm64
 
 Options:
   --out-dir DIR           Output directory (default: <utq_root>/dist)
-  --image IMAGE           Docker image for --linux-cuda (default: nvidia/cuda:12.9.1-devel-rockylinux8)
+  --compile-cuda-only     Export checked libraries to OUT_DIR/cuda-ARCH without assembling a wheel
+  --cuda-libs-dir DIR     Assemble from DIR/{cuda-x86_64,cuda-aarch64} on native hosts without Docker
+  --encoder-sm80-ptx      Limit the encoder to an sm_80 cubin + compute_80 PTX for the 95 MB size gate
+  --image IMAGE           Docker image for Linux wheels (default: nvidia/cuda:12.9.1-devel-rockylinux8)
   --cpus N                CPU count for Docker & nvcc --threads (default: 8)
   --python BIN            Python executable for local builds (default: python3)
   --metal-libs-dir DIR    Directory containing prebuilt Metal artifacts for --macos-arm64
@@ -53,7 +61,15 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --linux-cuda) BUILD_LINUX_CUDA=1; shift ;;
+    --linux-cuda|--linux-cuda-aarch64)
+      if [[ -n "${CUDA_TARGET}" && "${CUDA_TARGET}" != "$1" ]]; then
+        echo "ERROR: Select one Linux architecture per build." >&2
+        exit 2
+      fi
+      CUDA_TARGET="$1"; shift ;;
+    --compile-cuda-only) COMPILE_CUDA_ONLY=1; shift ;;
+    --cuda-libs-dir) CUDA_LIBS_DIR="${2:?missing CUDA library directory}"; shift 2 ;;
+    --encoder-sm80-ptx) ENCODER_SM80_PTX=1; shift ;;
     --sdist) BUILD_SDIST=1; shift ;;
     --macos-arm64) BUILD_MACOS_ARM64=1; shift ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -68,11 +84,52 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${BUILD_LINUX_CUDA}" -eq 0 && "${BUILD_SDIST}" -eq 0 && "${BUILD_MACOS_ARM64}" -eq 0 ]]; then
-  echo "ERROR: Specify at least one target (--linux-cuda, --sdist, --macos-arm64)." >&2
+if (( COMPILE_CUDA_ONLY )); then
+  if [[ -z "${CUDA_TARGET}" || -n "${CUDA_LIBS_DIR}" ]] || (( BUILD_SDIST || BUILD_MACOS_ARM64 )); then
+    echo "ERROR: --compile-cuda-only requires a single Linux target and no staged libraries." >&2
+    exit 2
+  fi
+fi
+if [[ -n "${CUDA_LIBS_DIR}" && "${ENCODER_SM80_PTX}" -eq 1 ]]; then
+  echo "ERROR: --encoder-sm80-ptx applies only when compiling CUDA libraries." >&2
+  exit 2
+fi
+
+if [[ -z "${CUDA_TARGET}" && "${ENCODER_SM80_PTX}" -eq 1 ]]; then
+  echo "ERROR: --encoder-sm80-ptx requires a Linux CUDA target." >&2
+  exit 2
+fi
+
+if [[ -z "${CUDA_TARGET}" && "${BUILD_SDIST}" -eq 0 && "${BUILD_MACOS_ARM64}" -eq 0 ]]; then
+  echo "ERROR: Specify at least one target (--linux-cuda, --linux-cuda-aarch64, --sdist, --macos-arm64)." >&2
   usage >&2
   exit 2
 fi
+
+if [[ "${CUDA_TARGET}" == "--linux-cuda-aarch64" ]]; then
+  CUDA_MACHINE=aarch64
+  DOCKER_PLATFORM=linux/arm64
+  CUDA_GENCODE=(
+    "-gencode=arch=compute_80,code=compute_80"
+    "-gencode=arch=compute_90,code=sm_90"
+    "-gencode=arch=compute_121,code=sm_121"
+  )
+else
+  CUDA_MACHINE=x86_64
+  DOCKER_PLATFORM=linux/amd64
+  CUDA_GENCODE=(
+    "-gencode=arch=compute_80,code=sm_80"
+    "-gencode=arch=compute_80,code=compute_80"
+    "-gencode=arch=compute_86,code=sm_86"
+    "-gencode=arch=compute_89,code=sm_89"
+    "-gencode=arch=compute_90,code=sm_90"
+    "-gencode=arch=compute_100,code=sm_100"
+    "-gencode=arch=compute_120,code=sm_120"
+    "-gencode=arch=compute_120,code=compute_120"
+    "-gencode=arch=compute_121,code=sm_121"
+  )
+fi
+CUDA_TAG="manylinux_2_28_${CUDA_MACHINE}"
 
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
@@ -88,43 +145,197 @@ _cleanup_tmpdirs() {
 }
 trap _cleanup_tmpdirs EXIT
 
-# Build the Qwen4 selector and auxiliary operators independently of the trellis runtime.
-build_selector2() {
-  local stage="$1"
-  local log_out="${2:-}"
-  local selector="${stage}/python/utq/_libs/libutq_selector2.so"
-  local sel_log
-  sel_log="$(mktemp /tmp/utq_selector2_ptxas.XXXXXX)"
-  nvcc -O3 -std=c++17 \
-    --threads "${CPUS}" \
-    -gencode=arch=compute_80,code=sm_80 \
-    -gencode=arch=compute_80,code=compute_80 \
-    -gencode=arch=compute_86,code=sm_86 \
-    -gencode=arch=compute_89,code=sm_89 \
-    -gencode=arch=compute_90,code=sm_90 \
-    -gencode=arch=compute_100,code=sm_100 \
-    -gencode=arch=compute_120,code=sm_120 \
-    -gencode=arch=compute_120,code=compute_120 \
-    -cudart static \
-    -Xcompiler -fPIC,-fvisibility=hidden,-Wall,-Wextra,-Werror,-static-libgcc \
-    -Xptxas -v \
-    -Xlinker --as-needed -Xlinker --exclude-libs,ALL --shared \
-    "${stage}/kernels/vllm/selector2.cu" "${stage}/kernels/vllm/aux_quant_ops.cu" -o "${selector}" \
-    2>&1 | tee "${sel_log}" >/dev/null
-  if [[ -n "${log_out}" ]]; then
-    {
-      echo "=== selector2.cu + aux_quant_ops.cu (sm_80/86/89/90/100/120) ==="
-      cat "${sel_log}"
-    } >> "${log_out}"
-  fi
-  if grep -Ei 'warning|[1-9][0-9]* bytes (stack frame|spill stores|spill loads)' "${sel_log}"; then
+check_cuda_wheel_size() {
+  local bytes
+  bytes="$(wc -c < "$1")"
+  if (( bytes >= 95000000 )); then
+    echo "ERROR: CUDA wheel must be < 95 MB (got ${bytes} bytes)." >&2
+    if [[ "${ENCODER_SM80_PTX}" -eq 0 ]]; then
+      echo "Retry with --encoder-sm80-ptx to ship an sm_80 cubin + compute_80 PTX encoder." >&2
+    fi
     return 1
   fi
-  rm -f "${sel_log}"
-  strip --strip-unneeded "${selector}"
-  for symbol in utq_qsa_select512 utq_aux_linear utq_aux_nf4 utq_hc_down_silu_int8 utq_hc_up_gate_mix_int8; do
-    nm -D --defined-only "${selector}" | grep -w "${symbol}"
-  done
+}
+
+build_cuda_library() {
+  local stage="$1" log_out="$2" name="$3"
+  shift 3
+  local so_path="${stage}/python/utq/_libs/${name}" log="${log_out}.${name}"
+  local gencode=("${CUDA_GENCODE[@]}") sources=()
+  local host_flags="-fPIC,-Wall,-Wextra,-Werror,-static-libstdc++,-static-libgcc"
+  case "${name}" in
+    libutq_cuda_runtime.so)
+      sources=("${stage}/kernels/cuda/utq_cuda_runtime.cu")
+      if [[ "${CUDA_MACHINE}" == aarch64 ]]; then
+        # GH200 and newer PTX targets need the FP8 prefill path compiled in.
+        gencode+=("-gencode=arch=compute_89,code=compute_89" "-gencode=arch=compute_90,code=compute_90")
+      fi
+      host_flags+=",-fvisibility=hidden" ;;
+    libutq_selector2.so)
+      sources=("${stage}/kernels/vllm/selector2.cu" "${stage}/kernels/vllm/aux_quant_ops.cu")
+      host_flags+=",-fvisibility=hidden" ;;
+    libutq_trellis_enc.so)
+      # Encoder extern "C" functions rely on the default symbol visibility.
+      sources=("${stage}/quantizer/utq_trellis_enc.cu")
+      if [[ "${ENCODER_SM80_PTX}" -eq 1 ]]; then
+        gencode=("-gencode=arch=compute_80,code=sm_80" "-gencode=arch=compute_80,code=compute_80")
+      fi ;;
+    *) return 2 ;;
+  esac
+  local nvcc_threads="${CPUS}"
+  if (( ${#sources[@]} > 1 )); then
+    # Avoid an nvcc 12.9 multi-TU device-link temp-file race with --threads > 1.
+    nvcc_threads=1
+  fi
+  echo "[utq-build] Compiling ${name} ${gencode[*]}"
+  nvcc -O3 -std=c++17 --threads "${nvcc_threads}" "${gencode[@]}" -Xfatbin=-compress-all \
+    -cudart static -I"${stage}/include" -I"${stage}/kernels/cuda" -Xcompiler "${host_flags}" \
+    -Xptxas -v -Xlinker --as-needed -Xlinker --exclude-libs,ALL --shared \
+    "${sources[@]}" -o "${so_path}" >"${log}" 2>&1 || { tail -100 "${log}" >&2; return 1; }
+  strip --strip-unneeded "${so_path}"
+  echo "=== ${name} ===" >> "${log_out}"
+  cat "${log}" >> "${log_out}"
+  "${PYTHON_BIN}" - "${log}" "${gencode[@]}" <<'PY'
+import collections, re, sys
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+warns = [ln for ln in text.splitlines() if "warning" in ln.lower()]
+if warns:
+    print("ERROR: Compiler/ptxas warnings detected:", file=sys.stderr)
+    for w in warns[:20]:
+        print("  ", w, file=sys.stderr)
+    sys.exit(1)
+
+stats = collections.defaultdict(
+    lambda: {"kernels": 0, "reports": 0, "max_regs": 0, "max_stack": 0, "max_spill_st": 0, "max_spill_ld": 0}
+)
+cur_arch = None
+cur_kernel = None
+spillers = []
+for ln in text.splitlines():
+    m = re.search(r"Compiling entry function '([^']+)' for '(sm_\d+[a-z]?)'", ln)
+    if m:
+        cur_kernel = m.group(1)
+        cur_arch = m.group(2)
+        stats[cur_arch]["kernels"] += 1
+        continue
+    if cur_arch:
+        m2 = re.search(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", ln)
+        if m2:
+            stats[cur_arch]["reports"] += 1
+            st, sp_st, sp_ld = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+            stats[cur_arch]["max_stack"] = max(stats[cur_arch]["max_stack"], st)
+            stats[cur_arch]["max_spill_st"] = max(stats[cur_arch]["max_spill_st"], sp_st)
+            stats[cur_arch]["max_spill_ld"] = max(stats[cur_arch]["max_spill_ld"], sp_ld)
+            if st > 0 or sp_st > 0 or sp_ld > 0:
+                spillers.append((cur_arch, st, sp_st, sp_ld, cur_kernel or "<unknown>"))
+        m3 = re.search(r"Used (\d+) registers", ln)
+        if m3:
+            stats[cur_arch]["max_regs"] = max(stats[cur_arch]["max_regs"], int(m3.group(1)))
+
+failed = False
+expected = [flag.split("code=")[-1] for flag in sys.argv[2:] if ",code=sm_" in flag]
+if not expected:
+    sys.exit("ERROR: No cubins requested")
+for arch in expected:
+    s = stats[arch]
+    print(
+        f"  {arch:6s}: kernels={s['kernels']:3d}  max_regs={s['max_regs']:3d}  "
+        f"stack={s['max_stack']}B  spill_stores={s['max_spill_st']}B  spill_loads={s['max_spill_ld']}B"
+    )
+    if not s["kernels"] or not s["reports"] or s["max_stack"] > 0 or s["max_spill_st"] > 0 or s["max_spill_ld"] > 0:
+        failed = True
+if failed:
+    for a, st, ss, sl, k in spillers[:10]:
+        print(f"  SPILL {a}: stack={st}B spill_st={ss}B spill_ld={sl}B  {k}", file=sys.stderr)
+    sys.exit("ERROR: Missing arch or non-zero stack/register spill detected!")
+print("  PASS: 0 warnings, 0 bytes stack frame, 0 bytes spill stores/loads across all requested architectures.")
+PY
+
+  "${PYTHON_BIN}" - "${so_path}" "$@" <<'PY'
+import re, subprocess, sys
+
+so_path = sys.argv[1]
+dyn = subprocess.check_output(["readelf", "-d", so_path], text=True)
+needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+forbidden = [lib for lib in needed if re.match(r"^(libcudart|libstdc\+\+|libgcc_s)\.so", lib)]
+if forbidden:
+    sys.exit(f"ERROR: Forbidden dynamic DT_NEEDED entries in {so_path}: {forbidden}")
+
+sym_v = subprocess.check_output(["readelf", "-V", so_path], text=True)
+sym_t = subprocess.check_output(["objdump", "-T", so_path], text=True)
+glibc_tags = sorted(
+    set(re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", sym_v + "\n" + sym_t)),
+    key=lambda t: (int(t[0]), int(t[1]), int(t[2] or 0)),
+)
+if not glibc_tags:
+    sys.exit(f"ERROR: No GLIBC version tags found in {so_path}")
+max_tag = glibc_tags[-1]
+max_tuple = (int(max_tag[0]), int(max_tag[1]), int(max_tag[2] or 0))
+max_str = f"GLIBC_{max_tag[0]}.{max_tag[1]}" + (f".{max_tag[2]}" if max_tag[2] else "")
+print(f"  DT_NEEDED: {needed}")
+print(f"  Max GLIBC symbol version: {max_str}")
+if max_tuple > (2, 28, 0):
+    sys.exit(f"ERROR: Symbol version {max_str} exceeds GLIBC_2.28!")
+
+nm_out = subprocess.check_output(["nm", "-D", "--defined-only", so_path], text=True)
+required_syms = sys.argv[2:]
+missing_syms = [s for s in required_syms if not re.search(rf"\bT\s+{re.escape(s)}\b", nm_out)]
+if missing_syms:
+    sys.exit(f"ERROR: Missing exported C ABI symbols: {missing_syms}")
+print(f"  PASS: Static cudart/libstdc++/libgcc clean, max {max_str} <= GLIBC_2.28, all C ABI symbols exported.")
+PY
+}
+
+# Hash the exact stripped encoders in fixed order on every packaging host.
+# Only the staged registry changes. Metal retains its separate equivalence group.
+register_cuda_tags() {
+  local stage="$1" src_ctag="$2"
+  shift 2
+  UTQ_SCALE_REFIT=1 UTQ_CUDA_ENCODER_LIB="" UTQ_SRC_DIR="" PYTHONPATH="${stage}/python" \
+    "${PYTHON_BIN}" - "${stage}" "${src_ctag}" "${CUDA_MACHINE}" "$@" <<'PY'
+import json, pathlib, sys
+from utq._core.enc_common import cuda_encoder_source_tag
+from utq.encode.cuda import get_encoder_source_tag, _CUDA_PROVENANCE_ANCHORS
+
+stage = pathlib.Path(sys.argv[1])
+pkg = stage / "python" / "utq"
+src = sys.argv[2] or get_encoder_source_tag()
+registry = pkg / "pack" / "equivalent_encoder_tags.json"
+data = json.loads(registry.read_text(encoding="utf-8"))
+group = next((g for g in data["groups"][1:] if src in g), None)
+if group is None or any(tag.startswith("metal_") for tag in group):
+    sys.exit(f"ERROR: Missing dedicated CUDA provenance group for {src}")
+machines = {"x86_64": 62, "aarch64": 183}
+libs = sys.argv[4:]
+arches = [sys.argv[3]] if len(libs) == 1 else list(machines)
+if len(libs) != len(arches):
+    sys.exit("ERROR: Expected one local encoder or both release encoders")
+seen = set()
+changed = False
+for arch, name in zip(arches, libs):
+    lib = pathlib.Path(name)
+    if not lib.is_file() or not lib.stat().st_size:
+        sys.exit(f"ERROR: Missing or empty CUDA encoder: {lib}")
+    with lib.open("rb") as stream:
+        header = stream.read(20)
+    if len(header) != 20 or header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != machines[arch]:
+        sys.exit(f"ERROR: Expected an {arch} ELF CUDA encoder: {lib}")
+    binary = cuda_encoder_source_tag(pkg, stage, wheel_lib=lib, extra_entries=_CUDA_PROVENANCE_ANCHORS)
+    if binary in seen or any(binary in g for g in data["groups"] if g is not group):
+        sys.exit(f"ERROR: Unexpected bundled CUDA encoder tag {binary}")
+    seen.add(binary)
+    if binary in group:
+        if data["ranks"].get(binary) != data["ranks"][src]:
+            sys.exit(f"ERROR: CUDA encoder tag {binary} has a different rank from {src}")
+        continue
+    group.append(binary)
+    data["ranks"][binary] = data["ranks"][src]
+    changed = True
+    print(f"[utq-build] Registered {lib.parent.name} CUDA encoder tag {binary} with source {src}")
+if changed:
+    registry.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
 }
 
 # Copy a pristine staging tree of utq/ without build caches or pre-existing _libs/.
@@ -153,6 +364,11 @@ for item in src.iterdir():
     elif item.is_file() and item.name != ".DS_Store":
         shutil.copy2(item, target)
 PY
+  if [[ -n "${CUDA_LIBS_DIR}" ]]; then
+    register_cuda_tags "${dst}" "" \
+      "${CUDA_LIBS_DIR}/cuda-x86_64/libutq_trellis_enc.so" \
+      "${CUDA_LIBS_DIR}/cuda-aarch64/libutq_trellis_enc.so"
+  fi
 }
 
 # Retag a wheel cleanly (`Root-Is-Purelib: false`, platform Tag, recomputed RECORD SHA-256).
@@ -378,10 +594,10 @@ print(f"[utq-build] PASS sdist verified ({len(names)} files, root:root normalize
 PY
 }
 
-build_linux_in_container() {
-  echo "[utq-build] Verifying glibc <= 2.28 & x86_64 container environment..."
-  if [[ "$(uname -m)" != "x86_64" ]]; then
-    echo "ERROR: --linux-cuda requires x86_64 container, got $(uname -m)" >&2
+prepare_cuda_toolchain() {
+  echo "[utq-build] Verifying glibc <= 2.28 & ${CUDA_MACHINE} container environment..."
+  if [[ "$(uname -m)" != "${CUDA_MACHINE}" ]]; then
+    echo "ERROR: ${CUDA_TARGET} requires ${CUDA_MACHINE} container, got $(uname -m)" >&2
     exit 1
   fi
   local glibc_ver
@@ -400,7 +616,7 @@ build_linux_in_container() {
 
   # Ensure static libstdc++, binutils (readelf/objdump/nm), and Python 3.11 are installed.
   local need_pkgs=()
-  if [[ ! -f /usr/lib/gcc/x86_64-redhat-linux/8/libstdc++.a ]]; then
+  if [[ ! -f "$(g++ -print-file-name=libstdc++.a)" ]]; then
     local stdcpp_ver
     stdcpp_ver="$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}' libstdc++-devel)"
     need_pkgs+=("libstdc++-static-${stdcpp_ver}")
@@ -416,19 +632,49 @@ build_linux_in_container() {
 
   PYTHON_BIN="$(command -v python3.11 || command -v python3.12 || command -v python3.9 || command -v python3)"
   echo "[utq-build] Using Python: $("${PYTHON_BIN}" --version)"
+}
 
+compile_cuda() {
+  local stage="$1" nvcc_log="$2"
+  echo "[utq-build] Gates 1-2: Checking ptxas, static linkage, GLIBC <= 2.28 and C ABI exports..."
+  build_cuda_library "${stage}" "${nvcc_log}" libutq_cuda_runtime.so \
+    utq_cuda_init utq_cuda_destroy utq_cuda_load_dense_proj utq_cuda_dense_forward_dev_bf16 \
+    utq_cuda_load_moe_shard utq_cuda_moe_forward_dev_bf16
+  build_cuda_library "${stage}" "${nvcc_log}" libutq_selector2.so \
+    utq_qsa_select512 utq_aux_linear utq_aux_nf4 utq_hc_down_silu_int8 utq_hc_up_gate_mix_int8
+  build_cuda_library "${stage}" "${nvcc_log}" libutq_trellis_enc.so \
+    utq_enc_create_handle utq_enc_destroy_handle utq_enc_quantize_device_ldlq \
+    utq_enc_quantize_device_ldlq_weighted utq_pack_su_f32_to_u32_device
+  if [[ -n "${UTQ_SAVE_PTXAS_LOG:-}" ]]; then
+    cp -f "${nvcc_log}" "${UTQ_SAVE_PTXAS_LOG}"
+    chmod 0644 "${UTQ_SAVE_PTXAS_LOG}"
+  fi
+}
+
+build_linux() {
+  if [[ "$(uname -s)" != Linux || "$(uname -m)" != "${CUDA_MACHINE}" ]]; then
+    echo "ERROR: ${CUDA_TARGET} assembly requires Linux ${CUDA_MACHINE}." >&2
+    exit 1
+  fi
   local workdir
-  workdir="$(mktemp -d /tmp/utq_wheel_build.XXXXXX)"
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/utq_wheel_build.XXXXXX")"
   _CLEANUP_DIRS+=("${workdir}")
+
+  local stage="${workdir}/utq-stage"
+  stage_clean_utq "${stage}"
+  local libs="${stage}/python/utq/_libs"
+  if (( COMPILE_CUDA_ONLY )); then
+    mkdir -p "${libs}" "${OUT_DIR}/cuda-${CUDA_MACHINE}"
+    compile_cuda "${stage}" "${workdir}/nvcc.log"
+    cp "${libs}"/*.so "${OUT_DIR}/cuda-${CUDA_MACHINE}/"
+    return
+  fi
 
   local bvenv="${workdir}/build-venv"
   "${PYTHON_BIN}" -m venv "${bvenv}"
   export PATH="${bvenv}/bin:${PATH}"
   "${bvenv}/bin/pip" -q install --upgrade pip >/dev/null
   "${bvenv}/bin/pip" -q install "setuptools>=77.0.3" wheel build auditwheel patchelf >/dev/null
-
-  local stage="${workdir}/utq-stage"
-  stage_clean_utq "${stage}"
 
   if [[ "${BUILD_SDIST}" -eq 1 ]]; then
     echo "[utq-build] Building pure-Python sdist..."
@@ -455,132 +701,23 @@ build_linux_in_container() {
     echo "[utq-build] Wrote sdist: ${OUT_DIR}/$(basename "${sdist_file}")"
   fi
 
-  if [[ "${BUILD_LINUX_CUDA}" -eq 1 ]]; then
+  if [[ -n "${CUDA_TARGET}" ]]; then
     mkdir -p "${stage}/python/utq/_libs"
     cp -f "${stage}/kernels/cuda/utq_cuda_runtime.h" "${stage}/include/utq_cuda_runtime.h"
     cp -f "${stage}/kernels/metal/utq_metal_runtime.h" "${stage}/include/utq_metal_runtime.h"
-    local so_path="${stage}/python/utq/_libs/libutq_cuda_runtime.so"
-    local nvcc_log="${workdir}/nvcc.log"
-
-    echo "[utq-build] Compiling 6-arch CUDA 12.9 static runtime (sm_80/86/89/90/100/120 + compute_80/120 PTX, threads=${CPUS})..."
-    nvcc -O3 -std=c++17 \
-      --threads "${CPUS}" \
-      -gencode=arch=compute_80,code=sm_80 \
-      -gencode=arch=compute_80,code=compute_80 \
-      -gencode=arch=compute_86,code=sm_86 \
-      -gencode=arch=compute_89,code=sm_89 \
-      -gencode=arch=compute_90,code=sm_90 \
-      -gencode=arch=compute_100,code=sm_100 \
-      -gencode=arch=compute_120,code=sm_120 \
-      -gencode=arch=compute_120,code=compute_120 \
-      -cudart static \
-      -I"${stage}/include" \
-      -I"${stage}/kernels/cuda" \
-      -Xcompiler -fPIC,-fvisibility=hidden,-Wall,-Wextra,-Werror,-static-libstdc++,-static-libgcc \
-      -Xlinker --exclude-libs,ALL \
-      -Xptxas -v \
-      --shared \
-      "${stage}/kernels/cuda/utq_cuda_runtime.cu" \
-      -o "${so_path}" 2>&1 | tee "${nvcc_log}" >/dev/null
-    strip --strip-unneeded "${so_path}"
-
-    echo "[utq-build] Gate 1/4: Checking 0 warnings & 0 register spills across sm_80/86/89/90/100/120..."
-    "${bvenv}/bin/python" - "${nvcc_log}" <<'PY'
-import collections, re, sys
-
-text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-warns = [ln for ln in text.splitlines() if "warning" in ln.lower()]
-if warns:
-    print("ERROR: Compiler/ptxas warnings detected:", file=sys.stderr)
-    for w in warns[:20]:
-        print("  ", w, file=sys.stderr)
-    sys.exit(1)
-
-stats = collections.defaultdict(
-    lambda: {"kernels": 0, "max_regs": 0, "max_stack": 0, "max_spill_st": 0, "max_spill_ld": 0}
-)
-cur_arch = None
-for ln in text.splitlines():
-    m = re.search(r"Compiling entry function .* for '(sm_\d+[a-z]?)'", ln)
-    if m:
-        cur_arch = m.group(1)
-        stats[cur_arch]["kernels"] += 1
-        continue
-    if cur_arch:
-        m2 = re.search(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", ln)
-        if m2:
-            st, sp_st, sp_ld = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
-            stats[cur_arch]["max_stack"] = max(stats[cur_arch]["max_stack"], st)
-            stats[cur_arch]["max_spill_st"] = max(stats[cur_arch]["max_spill_st"], sp_st)
-            stats[cur_arch]["max_spill_ld"] = max(stats[cur_arch]["max_spill_ld"], sp_ld)
-        m3 = re.search(r"Used (\d+) registers", ln)
-        if m3:
-            stats[cur_arch]["max_regs"] = max(stats[cur_arch]["max_regs"], int(m3.group(1)))
-
-failed = False
-for arch in ("sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"):
-    s = stats[arch]
-    print(
-        f"  {arch:6s}: kernels={s['kernels']:3d}  max_regs={s['max_regs']:3d}  "
-        f"stack={s['max_stack']}B  spill_stores={s['max_spill_st']}B  spill_loads={s['max_spill_ld']}B"
-    )
-    if s["kernels"] == 0 or s["max_stack"] > 0 or s["max_spill_st"] > 0 or s["max_spill_ld"] > 0:
-        failed = True
-if failed:
-    sys.exit("ERROR: Missing arch or non-zero stack/register spill detected!")
-print("  PASS: 0 warnings, 0 bytes stack frame, 0 bytes spill stores/loads across all 6 architectures.")
-PY
-
-    echo "[utq-build] Gate 2/4: Checking readelf -d NEEDED, max GLIBC <= 2.28, and C ABI symbols..."
-    readelf -d "${so_path}" | grep NEEDED || true
-    "${bvenv}/bin/python" - "${so_path}" <<'PY'
-import re, subprocess, sys
-
-so_path = sys.argv[1]
-dyn = subprocess.check_output(["readelf", "-d", so_path], text=True)
-needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
-forbidden = [lib for lib in needed if re.match(r"^(libcudart|libstdc\+\+|libgcc_s)\.so", lib)]
-if forbidden:
-    sys.exit(f"ERROR: Forbidden dynamic DT_NEEDED entries in {so_path}: {forbidden}")
-
-sym_v = subprocess.check_output(["readelf", "-V", so_path], text=True)
-sym_t = subprocess.check_output(["objdump", "-T", so_path], text=True)
-glibc_tags = sorted(
-    set(re.findall(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", sym_v + "\n" + sym_t)),
-    key=lambda t: (int(t[0]), int(t[1]), int(t[2] or 0)),
-)
-if not glibc_tags:
-    sys.exit(f"ERROR: No GLIBC version tags found in {so_path}")
-max_tag = glibc_tags[-1]
-max_tuple = (int(max_tag[0]), int(max_tag[1]), int(max_tag[2] or 0))
-max_str = f"GLIBC_{max_tag[0]}.{max_tag[1]}" + (f".{max_tag[2]}" if max_tag[2] else "")
-print(f"  DT_NEEDED: {needed}")
-print(f"  Max GLIBC symbol version: {max_str}")
-if max_tuple > (2, 28, 0):
-    sys.exit(f"ERROR: Symbol version {max_str} exceeds GLIBC_2.28!")
-
-nm_out = subprocess.check_output(["nm", "-D", "--defined-only", so_path], text=True)
-required_syms = (
-    "utq_cuda_init",
-    "utq_cuda_destroy",
-    "utq_cuda_load_dense_proj",
-    "utq_cuda_dense_forward_dev_bf16",
-    "utq_cuda_load_moe_shard",
-    "utq_cuda_moe_forward_dev_bf16",
-)
-missing_syms = [s for s in required_syms if not re.search(rf"\bT\s+{re.escape(s)}\b", nm_out)]
-if missing_syms:
-    sys.exit(f"ERROR: Missing exported C ABI symbols: {missing_syms}")
-print(f"  PASS: Static cudart/libstdc++/libgcc clean, max {max_str} <= GLIBC_2.28, all C ABI symbols exported.")
-PY
-
-    build_selector2 "${stage}" "${nvcc_log}"
-    if [[ -n "${UTQ_SAVE_PTXAS_LOG:-}" ]]; then
-      cp -f "${nvcc_log}" "${UTQ_SAVE_PTXAS_LOG}"
-      chmod 0644 "${UTQ_SAVE_PTXAS_LOG}"
-      echo "[utq-build] Archived full 6-arch ptxas log -> ${UTQ_SAVE_PTXAS_LOG}"
+    local nvcc_log="${workdir}/nvcc.log" src_ctag
+    src_ctag="$(
+      UTQ_SCALE_REFIT=1 UTQ_CUDA_ENCODER_LIB="" UTQ_SRC_DIR="" PYTHONPATH="${stage}/python" "${PYTHON_BIN}" \
+        -c 'from utq.encode.cuda import get_encoder_source_tag; print(get_encoder_source_tag())'
+    )"
+    if [[ -n "${CUDA_LIBS_DIR}" ]]; then
+      local arch_dir="${CUDA_LIBS_DIR}/cuda-${CUDA_MACHINE}"
+      cp "${arch_dir}"/{libutq_cuda_runtime,libutq_selector2,libutq_trellis_enc}.so "${libs}/"
+    else
+      compile_cuda "${stage}" "${nvcc_log}"
+      register_cuda_tags "${stage}" "${src_ctag}" "${libs}/libutq_trellis_enc.so"
     fi
-    echo "[utq-build] Building & retagging manylinux_2_28_x86_64 wheel..."
+    echo "[utq-build] Building & retagging ${CUDA_TAG} wheel..."
     local whl_tmp="${workdir}/whl_tmp"
     local whl_retag="${workdir}/whl_retag"
     mkdir -p "${whl_tmp}" "${whl_retag}"
@@ -588,13 +725,14 @@ PY
     local raw_whl
     raw_whl="$(find "${whl_tmp}" -maxdepth 1 -name 'utq-*.whl' | head -n1)"
     local final_whl
-    final_whl="$(retag_platform_wheel "${bvenv}/bin/python" "${raw_whl}" "manylinux_2_28_x86_64" "${whl_retag}")"
+    final_whl="$(retag_platform_wheel "${bvenv}/bin/python" "${raw_whl}" "${CUDA_TAG}" "${whl_retag}")"
+    check_cuda_wheel_size "${final_whl}"
 
     echo "[utq-build] Gate 3/4: Running auditwheel show..."
     local audit_out
     audit_out="$("${bvenv}/bin/auditwheel" show "${final_whl}" 2>&1)"
     echo "${audit_out}"
-    "${bvenv}/bin/python" - "${audit_out}" <<'PY'
+    "${bvenv}/bin/python" - "${audit_out}" "${CUDA_MACHINE}" <<'PY'
 import re, sys
 
 out = sys.argv[1]
@@ -603,13 +741,13 @@ m = re.search(r'consistent with the following platform tag:\s*"([^"]+)"', norm)
 if not m:
     sys.exit(f"ERROR: auditwheel did not report a consistent manylinux tag:\n{out}")
 tag = m.group(1)
-m_ver = re.match(r"^manylinux_(\d+)_(\d+)_x86_64$", tag)
+m_ver = re.match(rf"^manylinux_(\d+)_(\d+)_{sys.argv[2]}$", tag)
 if not m_ver:
-    sys.exit(f"ERROR: Unexpected auditwheel platform tag {tag!r} (expected manylinux_2_<=28_x86_64)")
+    sys.exit(f"ERROR: Unexpected auditwheel platform tag {tag!r} (expected manylinux_2_<=28_{sys.argv[2]})")
 maj, mn = int(m_ver.group(1)), int(m_ver.group(2))
 if (maj, mn) > (2, 28):
     sys.exit(f"ERROR: auditwheel tag {tag!r} requires glibc > 2.28!")
-print(f"  PASS: auditwheel verified {tag} (compatible with manylinux_2_28_x86_64).")
+print(f"  PASS: auditwheel verified {tag} (compatible with manylinux_2_28_{sys.argv[2]}).")
 PY
 
     echo "[utq-build] Gate 4/4: Installing wheel into fresh CPU-only venv & verifying _native resolution..."
@@ -618,13 +756,24 @@ PY
     "${smoke_venv}/bin/pip" -q install --no-deps --no-index "${final_whl}"
     (
       cd /tmp
-      UTQ_CUDA_RUNTIME_LIB="" PATH="/usr/bin:/bin" "${smoke_venv}/bin/python" - <<'PY'
+      UTQ_CUDA_RUNTIME_LIB="" UTQ_CUDA_ENCODER_LIB="" UTQ_SCALE_REFIT=1 PATH="/usr/bin:/bin" \
+        "${smoke_venv}/bin/python" - "${src_ctag}" <<'PY'
 import importlib.resources
 import pathlib
+import sys
 import utq
 from utq import _native
+from utq.encode import cuda
+from utq.pack.constants import encoder_tags_equivalent
 
-art = _native.resolve_cuda_runtime(auto_build=False)
+enc = cuda.ensure_libutq_enc()
+assert enc == pathlib.Path(utq.__file__).parent / "_libs" / "libutq_trellis_enc.so", enc
+cuda._load_cdll(enc)
+tag = cuda.get_encoder_source_tag()
+assert tag != sys.argv[1] and encoder_tags_equivalent([tag, sys.argv[1]]), tag
+assert not encoder_tags_equivalent([tag, "metal_9c4152df5267"])
+assert not encoder_tags_equivalent([tag, "237a5d4de1e0"])
+art = _native.resolve_cuda_runtime(auto_build=False, arch="sm_121")
 p = _native.locate_cuda_runtime(auto_build=False)
 assert art.source == "wheel", f"Expected source='wheel', got {art}"
 assert art.path == p and p.is_file(), f"Invalid path: {p}"
@@ -694,6 +843,20 @@ build_macos_arm64() {
   cp -f "${stage}/kernels/cuda/utq_cuda_runtime.h" "${stage}/include/utq_cuda_runtime.h"
   cp -f "${stage}/kernels/metal/utq_metal_runtime.h" "${stage}/include/utq_metal_runtime.h"
 
+  local src_mtag
+  src_mtag="$(
+    UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
+      UTQ_SCALE_REFIT=1 PYTHONPATH="${stage}/python" "${PYTHON_BIN}" - "${stage}" <<'PY'
+import pathlib
+import sys
+from utq._core.enc_common import metal_encoder_source_tag
+
+stage = pathlib.Path(sys.argv[1])
+print(metal_encoder_source_tag(stage / "python" / "utq", stage))
+PY
+  )"
+  echo "[utq-build] Unbundled Metal source tag: ${src_mtag}"
+
   local metal_src_dir="${METAL_LIBS_DIR}"
   if [[ "${COMPILE_METAL}" -eq 1 ]]; then
     echo "[utq-build] Compiling Metal 3.2 + Metal 4.0 runtime and Metal 3.2 encoder artifacts natively..."
@@ -750,31 +913,54 @@ build_macos_arm64() {
 
   echo "[utq-build] Registering and verifying macOS bundled Metal encoder_tag..."
   UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
-    UTQ_SCALE_REFIT=1 PYTHONPATH="${stage}/python" "${PYTHON_BIN}" - "${stage}" <<'PY'
-import json, pathlib, sys
+    UTQ_SCALE_REFIT=1 PYTHONPATH="${stage}/python" "${PYTHON_BIN}" - "${stage}" "${src_mtag}" <<'PY'
+import json
+import pathlib
+import sys
+
 stage = pathlib.Path(sys.argv[1])
+src_mtag = sys.argv[2].strip()
 pkg = stage / "python" / "utq"
 reg_p = pkg / "pack" / "equivalent_encoder_tags.json"
 from utq._core.enc_common import metal_encoder_source_tag
+
 mtag = metal_encoder_source_tag(pkg, stage)
 assert mtag.startswith("metal_") and len(mtag) == len("metal_") + 12, f"Unexpected non-bundled Metal tag: {mtag}"
 data = json.loads(reg_p.read_text(encoding="utf-8"))
-grp = data["groups"][0]
-changed = False
-if mtag not in grp:
-    grp.append(mtag)
-    changed = True
+groups = data["groups"]
 ranks = data.get("ranks")
-if isinstance(ranks, dict) and mtag not in ranks:
-    ranks[mtag] = max(int(v) for v in ranks.values()) if ranks else 0
+max_rank = max((int(v) for v in ranks.values()), default=-1) if isinstance(ranks, dict) else -1
+changed = False
+target_grp = next((g for g in groups if src_mtag in g), None)
+if target_grp is not None:
+    if mtag not in target_grp:
+        target_grp.append(mtag)
+        changed = True
+    if isinstance(ranks, dict) and mtag not in ranks:
+        ranks[mtag] = int(ranks.get(src_mtag, max_rank if max_rank >= 0 else 0))
+        changed = True
+else:
+    new_grp = [src_mtag] if mtag == src_mtag else [src_mtag, mtag]
+    groups.append(new_grp)
+    if isinstance(ranks, dict):
+        next_rank = max_rank + 1
+        for tag in new_grp:
+            if tag not in ranks:
+                ranks[tag] = next_rank
     changed = True
 if changed:
     reg_p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 mtag2 = metal_encoder_source_tag(pkg, stage)
 assert mtag2 == mtag, f"Circular encoder_tag change: {mtag} -> {mtag2}"
-reg_after = json.loads(reg_p.read_text(encoding="utf-8"))["groups"][0]
-assert mtag2 in reg_after, f"Built Metal encoder_tag {mtag2} missing from registry"
-print(f"[utq-build] PASS Metal encoder_tag registered (non-circular): {mtag2}")
+groups_after = json.loads(reg_p.read_text(encoding="utf-8"))["groups"]
+assert any(mtag2 in g and src_mtag in g for g in groups_after), (
+    f"Built Metal encoder_tag {mtag2} not paired with source tag {src_mtag}"
+)
+if src_mtag not in groups_after[0]:
+    assert mtag2 not in groups_after[0], (
+        f"Built Metal encoder_tag {mtag2} leaked into legacy groups[0]"
+    )
+print(f"[utq-build] PASS Metal encoder_tag registered (non-circular, src={src_mtag}): {mtag2}")
 PY
 
   echo "[utq-build] Verifying MTLB deployment targets (m32/enc_m32 <= 15.0, m4 <= 26.0)..."
@@ -841,10 +1027,11 @@ PY
   (
     cd /tmp
     UTQ_SCALE_REFIT=1 UTQ_METAL_METALLIB="" UTQ_METAL_RUNTIME_LIB="" UTQ_METAL_ENC_LIB="" UTQ_METAL_ENC_METALLIB="" \
-      "${smoke_venv}/bin/python" - <<'PY'
+      "${smoke_venv}/bin/python" - "${src_mtag}" <<'PY'
 import importlib.resources
 import pathlib
 import platform
+import sys
 import utq
 from utq import _native
 from utq.encode import metal as metal_enc
@@ -874,8 +1061,20 @@ assert enc_dylib.parent.name == "_libs" and enc_dylib.name == "libutq_metal_enc.
 assert enc_mtlb.parent.name == "_libs" and enc_mtlb.name == "utq_trellis_enc_m32.metallib", enc_mtlb
 enc_tag = metal_enc.get_metal_encoder_source_tag()
 assert enc_tag.startswith("metal_") and len(enc_tag) == len("metal_") + 12, enc_tag
-from utq.pack.constants import UTQ_EQUIVALENT_ENCODER_TAG_GROUPS
-assert enc_tag in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0], f"{enc_tag} missing from installed equivalent_encoder_tags.json"
+src_mtag = sys.argv[1].strip()
+from utq.pack.constants import UTQ_EQUIVALENT_ENCODER_TAG_GROUPS, encoder_tags_equivalent
+assert any(enc_tag in g for g in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS), (
+    f"{enc_tag} missing from installed equivalent_encoder_tags.json"
+)
+assert encoder_tags_equivalent([enc_tag, src_mtag]), (
+    f"{enc_tag} not equivalent to source tag {src_mtag}"
+)
+if src_mtag not in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0]:
+    assert enc_tag not in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0], (
+        f"{enc_tag} leaked into legacy groups[0]"
+    )
+    assert not encoder_tags_equivalent([enc_tag, "237a5d4de1e0"])
+    assert not encoder_tags_equivalent([enc_tag, "5c606fa222bd"])
 assert len(utq.verify_lut_hashes()) == 3
 print(
     f"  PASS: Fresh venv resolved {m4.path.name}, {m32.path.name}, {rt.path.name}, "
@@ -889,16 +1088,26 @@ PY
 }
 
 if [[ "${IN_CONTAINER}" -eq 1 ]]; then
-  build_linux_in_container
+  prepare_cuda_toolchain
+  build_linux
   exit 0
 fi
 
-if [[ "${BUILD_LINUX_CUDA}" -eq 1 ]]; then
+if [[ -n "${CUDA_TARGET}" && -n "${CUDA_LIBS_DIR}" ]]; then
+  build_linux
+  BUILD_SDIST=0
+elif [[ -n "${CUDA_TARGET}" ]]; then
   if ! command -v docker >/dev/null 2>&1; then
     echo "ERROR: docker not found on PATH (required for --linux-cuda manylinux_2_28 build)." >&2
     exit 1
   fi
-  DOCKER_ARGS=(--linux-cuda --in-container --out-dir /out --cpus "${CPUS}")
+  DOCKER_ARGS=("${CUDA_TARGET}" --in-container --out-dir /out --cpus "${CPUS}")
+  if (( COMPILE_CUDA_ONLY )); then
+    DOCKER_ARGS+=(--compile-cuda-only)
+  fi
+  if [[ "${ENCODER_SM80_PTX}" -eq 1 ]]; then
+    DOCKER_ARGS+=(--encoder-sm80-ptx)
+  fi
   if [[ "${BUILD_SDIST}" -eq 1 ]]; then
     DOCKER_ARGS+=(--sdist)
     BUILD_SDIST=0
@@ -909,7 +1118,7 @@ if [[ "${BUILD_LINUX_CUDA}" -eq 1 ]]; then
   fi
   echo "[utq-build] Launching CPU-only Docker container (${DOCKER_IMAGE}, cpus=${CPUS}, CUDA_VISIBLE_DEVICES='')..."
   docker run --rm \
-    --cpus="${CPUS}" \
+    --platform "${DOCKER_PLATFORM}" --cpus="${CPUS}" \
     "${DOCKER_ENV[@]}" \
     --entrypoint "" \
     -v "${UTQ_ROOT}:/src/utq:ro" \

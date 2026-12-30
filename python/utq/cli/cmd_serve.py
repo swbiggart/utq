@@ -16,6 +16,7 @@ from .._cli_util import CliUsageError, add_global_flags
 from .._core.env import env_copy
 from .._ple_policy import resolve_vllm_ple_mmap
 from .cmd_doctor import detect_hardware
+from .doctor_model import inspect_model_target
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -57,11 +58,32 @@ def _redact_command(cmd: list[str]) -> list[str]:
 def _build_serve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     if args.json and not args.dry_run:
         raise CliUsageError("--json is only supported with --dry-run")
-    hw = detect_hardware(platform_override="auto")
     model = str(args.model).strip()
     if not model:
         raise CliUsageError("MODEL must not be empty")
+    profile = inspect_model_target(model) if _is_local_model_dir(model) else None
+    model = profile["model"] if profile else model.rstrip("/")
+    repo = model.rsplit("/", 1)[-1].lower()
+    if (profile and profile["is_2matrix_moe"] and not profile["is_dense_only"]) or (
+        not profile and "nemochonk" in repo
+    ):
+        raise CliUsageError(
+            "Quantized two-matrix NemoChonk experts require TensorFold. For --scope dense output, "
+            "pass a local checkpoint with a dense-only manifest and use a runtime that supports "
+            "the source-format experts."
+        )
+    hw = detect_hardware(platform_override="auto", profile=profile)
     backend = _resolve_backend(str(args.backend), hw, model)
+    qwen4 = profile["is_qwen4"] if profile else "qwen4" in repo
+    vision = profile["has_vision"] if profile else qwen4 or any(
+        marker in repo for marker in ("qwen2-vl", "qwen2.5-vl", "qwen3-vl", "llava")
+    )
+    ple = profile["has_ple"] if profile else qwen4
+    if args.mtp and (backend != "vllm" or not qwen4 or (profile and not profile["has_mtp"])):
+        raise CliUsageError(
+            "--mtp configures qwen4_mtp on vLLM and requires a Qwen4 draft head. "
+            "For another method pass --extra-arg=--speculative-config --extra-arg='<JSON>' to vLLM."
+        )
     host = str(args.host).strip() or "127.0.0.1"
     port = int(args.port)
     if not 1 <= port <= 65535:
@@ -73,6 +95,8 @@ def _build_serve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], list[st
 
     env_overrides: dict[str, str] = {}
     warnings: list[str] = []
+    if profile and profile["is_2matrix_moe"]:
+        warnings.append(f"{backend} must support the source-format experts left by --scope dense.")
     extra = list(getattr(args, "extra_arg", None) or [])
     raw_engram_dir = getattr(args, "engram_dir", None)
     if raw_engram_dir is not None:
@@ -110,30 +134,31 @@ def _build_serve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], list[st
                 raise CliUsageError(f"--gpu-memory-utilization must be in [0.1, 0.99], got {gmu}")
             cmd.extend(["--gpu-memory-utilization", f"{gmu:.2f}"])
         auto_lm_only = (
-            args.lm_only is None
+            args.lm_only is None and vision
             and hw["platform"] == "cuda"
             and 0.0 < float(hw.get("vram_gib") or 0.0) <= 17.0
         )
         if args.lm_only is True or auto_lm_only:
             cmd.append("--language-model-only")
             if auto_lm_only:
-                warnings.append("Auto-enabled --language-model-only for <= 16 GiB GPU (pass --no-lm-only to override).")
+                warnings.append("Auto-enabled --language-model-only on a small GPU (override with --no-lm-only).")
         if args.mtp:
             cmd.extend(["--speculative-config", '{"method":"qwen4_mtp","num_speculative_tokens":1}'])
         if args.api_key:
             cmd.extend(["--api-key", str(args.api_key)])
 
-        ple_mmap_active, _ple_src = resolve_vllm_ple_mmap(
-            str(args.ple_mmap),
-            total_gib=hw.get("host_ram_gib"),
-            avail_gib=hw.get("host_ram_avail_gib"),
-        )
-        env_overrides["UTQ_VLLM_PLE_MMAP"] = "1" if ple_mmap_active else "0"
-        if ple_mmap_active and "--enforce-eager" not in extra:
-            cmd.append("--enforce-eager")
-            warnings.append(
-                "Enabled --enforce-eager because disk-backed mmap NF4 PLE does not run inside CUDA Graph capture."
+        if ple or args.ple_mmap != "auto":
+            ple_mmap_active, _ple_src = resolve_vllm_ple_mmap(
+                str(args.ple_mmap),
+                total_gib=hw.get("host_ram_gib"),
+                avail_gib=hw.get("host_ram_avail_gib"),
             )
+            env_overrides["UTQ_VLLM_PLE_MMAP"] = "1" if ple_mmap_active else "0"
+            if ple and ple_mmap_active and "--enforce-eager" not in extra:
+                cmd.append("--enforce-eager")
+                warnings.append(
+                    "Enabled --enforce-eager because disk-backed mmap NF4 PLE does not run inside CUDA Graph capture."
+                )
         cmd.extend(extra)
     elif backend == "omlx":
         model_p = pathlib.Path(model).expanduser()
@@ -166,6 +191,8 @@ def _build_serve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], list[st
         "env_overrides": env_overrides,
         "warnings": warnings,
     }
+    if profile is not None:
+        plan["model_profile"] = profile
     return plan, cmd
 
 
@@ -203,6 +230,7 @@ def register_serve_parser(sub: argparse._SubParsersAction) -> None:
         ),
         epilog=(
             "Examples:\n"
+            "  utq serve ./model-utq --dry-run --json\n"
             "  utq serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --dry-run\n"
             "  utq serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --mtp --max-model-len 32768\n"
             "  utq serve ./models/Qwen4-35B-A3B-UTQ-3.6bpw-18G --ple-mmap on --dry-run --json"

@@ -84,7 +84,9 @@ class TestUtqMlxCliAndImport(unittest.TestCase):
         import io
         with self.assertRaises(SystemExit) as cm_cors:
             with contextlib.redirect_stderr(io.StringIO()):
-                parser.parse_args(["mlx", "serve", "--model", "org/model", "--cors-origin", "https://legacy.example.com"])
+                parser.parse_args(
+                    ["mlx", "serve", "--model", "org/model", "--cors-origin", "https://legacy.example.com"]
+                )
         self.assertEqual(cm_cors.exception.code, 2)
 
         # Unified `utq` CLI parser wires card + mlx generate + mlx serve with zero third-party imports
@@ -217,7 +219,8 @@ class TestUtqMlxCliAndImport(unittest.TestCase):
             "uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]], "
             f"uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{{mp._UTQ_MLX_DEQUANT_SRC}}}",
             'template [[host_name("p0")]] kernel void k_prep<bfloat16_t, bfloat16_t>'
-            "(const device bfloat16_t*, const device uint*, const device uint*, device bfloat16_t*, uint3, uint, uint);",
+            "(const device bfloat16_t*, const device uint*, "
+            "const device uint*, device bfloat16_t*, uint3, uint, uint);",
             'template [[host_name("c0")]] kernel void k_c1<0, 7, 8, 1, 1, bfloat16_t, bfloat16_t>'
             "(const device bfloat16_t*, const device uint*, const device uint*, const device float*, "
             "const device half*, const device uint*, device bfloat16_t*, uint3, uint, uint, uint);",
@@ -245,9 +248,11 @@ class TestUtqMlxCliAndImport(unittest.TestCase):
             'template [[host_name("r0")]] kernel void k_red<bfloat16_t>'
             "(const device float*, const device float*, const device uint*, device bfloat16_t*, uint3);",
             'template [[host_name("q0")]] kernel void k_deqq<2, 9, 1, bfloat16_t>'
-            "(const device uint*, const device float*, const device half*, const device uint*, device bfloat16_t*, uint3, uint, uint, uint);",
+            "(const device uint*, const device float*, const device half*, "
+            "const device uint*, device bfloat16_t*, uint3, uint, uint, uint);",
             'template [[host_name("q1")]] kernel void k_deqq<0, 7, 0, half>'
-            "(const device uint*, const device float*, const device half*, const device uint*, device half*, uint3, uint, uint, uint);",
+            "(const device uint*, const device float*, const device half*, "
+            "const device uint*, device half*, uint3, uint, uint, uint);",
             'template [[host_name("e0")]] kernel void k_emb<2, 8, bfloat16_t>'
             "(const device uint*, const device float*, const device uint*, const device int*, "
             "const device half*, const device uint*, device bfloat16_t*, uint3, uint);",
@@ -321,7 +326,8 @@ class TestUtqMlxCliAndImport(unittest.TestCase):
             'template [[host_name("mgu0")]] kernel void k_mgu<0, 7, 8, 1, 0, bfloat16_t, bfloat16_t>'
             "(const device bfloat16_t*, const device uint*, const device uint*, const device uint*, "
             "const device float*, const device uint*, const device float*, const device float*, "
-            "const device float*, const device half*, const device uint*, device bfloat16_t*, uint3, uint, uint, uint);",
+            "const device float*, const device half*, const device uint*, "
+            "device bfloat16_t*, uint3, uint, uint, uint);",
             'template [[host_name("mgu1")]] kernel void k_mgu<2, 9, 4, 0, 1, float, float>'
             "(const device float*, const device uint*, const device uint*, const device uint*, "
             "const device float*, const device uint*, const device float*, const device float*, "
@@ -442,9 +448,11 @@ class TestUtqMlxCliAndImport(unittest.TestCase):
             "const device int8_t* b_i8 [[buffer(2)]], device float* out_f [[buffer(3)]], "
             f"device int32_t* out_i [[buffer(4)]]) {{{mp._UTQ_MLX_NAX_PROBE_SRC}}}",
             'template [[host_name("pi8_bf")]] kernel void k_pi8<bfloat16_t>'
-            "(const device bfloat16_t*, const device uint*, const device uint*, device int8_t*, device float*, uint3, uint, uint);",
+            "(const device bfloat16_t*, const device uint*, "
+            "const device uint*, device int8_t*, device float*, uint3, uint, uint);",
             'template [[host_name("pi8_h")]] kernel void k_pi8<half>'
-            "(const device half*, const device uint*, const device uint*, device int8_t*, device float*, uint3, uint, uint);",
+            "(const device half*, const device uint*, const device uint*, "
+            "device int8_t*, device float*, uint3, uint, uint);",
             'template [[host_name("w8_8")]] kernel void k_w8<0, 7, 8, 4, bfloat16_t>'
             "(const device uint*, const device float*, const device bfloat*, const device int8_t*, "
             "const device uint*, device bfloat16_t*, uint3, uint, uint);",
@@ -500,14 +508,14 @@ class TestUtqMlxCliAndImport(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MLX, "Requires Apple Silicon MLX with Metal GPU")
 class TestUtqMlxConformance(unittest.TestCase):
-    """Verify all 20 positive L1/L2 conformance vectors inside `mx.fast.metal_kernel`."""
+    """Verify all positive L1/L2 conformance vectors inside `mx.fast.metal_kernel`."""
 
-    def test_all_20_positive_conformance_vectors(self) -> None:
+    def test_all_positive_conformance_vectors(self) -> None:
         import mlx.core as mx
         from utq.mlx import UTQMLXEmbedding, UTQMLXLinear, dequantize_utq_mlx, utq_mlx_linear
 
         manifest = json.loads((VEC_ROOT / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["positive_count"], 20)
+        self.assertEqual(manifest["positive_count"], 21)
         checked_vectors = 0
 
         for entry in manifest["positive"]:
@@ -586,7 +594,9 @@ class TestUtqMlxConformance(unittest.TestCase):
                     if t["kind"] == "embedding" and "l2_embed_ref_f64" in t:
                         ids = mx.array(t["l2_token_ids"], dtype=mx.int32)
                         rows = w_deq[ids]
-                        emb_mod = UTQMLXEmbedding(tw, sr, su, codebook_id=cid, orig_shape=orig_shape, out_dtype=mx.float32)
+                        emb_mod = UTQMLXEmbedding(
+                            tw, sr, su, codebook_id=cid, orig_shape=orig_shape, out_dtype=mx.float32
+                        )
                         emb_rows = emb_mod(ids)
                         mx.eval(rows, emb_rows)
                         for ri, (gr, mr, er) in enumerate(
@@ -597,7 +607,7 @@ class TestUtqMlxConformance(unittest.TestCase):
 
             checked_vectors += 1
 
-        self.assertEqual(checked_vectors, 20)
+        self.assertEqual(checked_vectors, manifest["positive_count"])
 
 
 @unittest.skipUnless(HAS_MLX, "Requires Apple Silicon MLX with Metal GPU")

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exact K=2/K=3 fused-gate_up & role-normalized per-expert DP planner (outside `encoder_tag`)."""
+"""Byte-capped fused gate/up planner with role-normalized per-expert losses."""
 from __future__ import annotations
 
 import itertools
-import math
 import pathlib
 from typing import Any, Sequence
 
@@ -28,11 +27,13 @@ from ._exact_budget import (
     validate_exact_budget as _validate_exact_budget,
     validate_requested_domains,
 )
+from . import _defaults
 from ._exact_dp import (
     _INF, _TIE_TOL, combine_layers_exact_bytes, compute_role_marginals,
-    extract_layer_traffic_fp64, isotonic_nonincreasing, isotonic_nonincreasing_by_rate,
+    isotonic_nonincreasing, isotonic_nonincreasing_by_rate,
     load_imputed_isotonic_h_err, reconstruct_k2, solve_layer_subset_dp, solve_layer_subset_k2_masked,
 )
+from ._exact_lagrangian import solve_lagrangian
 from ._helpers import _HEX64_RX
 from ._local_base import LocalCheckpointInfo, inspect_local_checkpoint, validate_local_config_matches_sources
 from ._local_reuse import load_expert_hash_sidecar
@@ -56,7 +57,7 @@ def plan_exact_per_expert_mix(
     target_gib: float | None = None,
     fixed_non_routed_bytes: int = 0,
     tie_mode: str = "gu",
-    max_k: int = 2,
+    max_k: int = _defaults.MAX_K,
     domain: str = "general",
     router_profile: dict[str, Any] | None = None,
     components: dict[str, str] | None = None,
@@ -64,8 +65,9 @@ def plan_exact_per_expert_mix(
     max_rate_x2: int | None = None,
     kv_gib: float = 0.0,
     fixed_overhead_gib: float = 0.0,
-    rare_prior: float = 0.0,
-    protect_early_layers: int = 0,
+    rare_prior: float = _defaults.RARE_PRIOR,
+    traffic_power: float = _defaults.TRAFFIC_POWER,
+    protect_early_layers: int | str = "auto",
     role_weights: dict[str, float] | None = None,
     min_hits: int = 200,
     allowed_subsets: Sequence[Sequence[tuple[int, int]]] | None = None,
@@ -79,7 +81,7 @@ def plan_exact_per_expert_mix(
     minimize_diff: bool = False,
     expert_hashes_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Plan an exact `K<=max_k` fused-`gate_up`, role-normalized per-expert mix (`utq.recipe.v1`)."""
+    """Plan a fused gate/up mix with exact byte accounting and a per-layer tier limit."""
     validate_index_doc(index_doc, allow_local=allow_local)
     if router_profile is not None:
         validate_router_profile_doc(router_profile)
@@ -215,23 +217,16 @@ def plan_exact_per_expert_mix(
         source_keys=source_keys, moe_only_overhead=moe_only_overhead, carrier_ov_by_layer=carrier_ov,
     )
 
-    traffic = {
-        lk: extract_layer_traffic_fp64(lk, e_by_layer[lk], index_doc, domain_blend, router_profile, rare_prior)
-        for lk in common_layers
-    }
+    protect_early_layers = _defaults.protected_count(protect_early_layers, n_layers)
+    traffic = _defaults.layer_traffic(
+        index_doc, e_by_layer, source_keys, domain_blend, router_profile, rare_prior, traffic_power,
+    )
     h_star, imputed_curves = load_imputed_isotonic_h_err(
         source_stats, source_keys, common_layers, roles_by_layer, e_by_layer, bpw_x2s=bpw_x2s, min_hits=min_hits
     )
     marginals = compute_role_marginals(h_star, traffic, common_layers, bpw_x2s)
 
-    if role_weights is not None:
-        raw_rw = [float(role_weights[r]) for r in ("gate_proj", "up_proj", "down_proj")]
-        if any((not math.isfinite(w)) or w <= 0.0 for w in raw_rw):
-            raise ValueError(f"role_weights must be positive finite values, got {role_weights!r}")
-        sw = sum(raw_rw)
-        rw_norm = [w / sw for w in raw_rw]
-    else:
-        rw_norm = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    rw_norm = _defaults.normalized_weights(role_weights)
 
     all_steps = [
         (sg + su + sd) if tie_mode == "gud" else step
@@ -253,7 +248,7 @@ def plan_exact_per_expert_mix(
     r_max_total = (
         sum(6 * e_by_layer[lk] for lk in common_layers) if (max_k > 1 and include_ragged_u8_overhead) else 0
     ) + (max_rem_sum if exact_rem_mode else 0)
-    eff_max_k = max_k
+    large_dp = n_layers * global_cap_units * max(1, r_max_total) > 5_000_000
 
     n_tiers = len(sources)
     pair_to_idx = {(bpw_x2s[ti], cb_ids[ti]): ti for ti in range(n_tiers)}
@@ -261,14 +256,14 @@ def plan_exact_per_expert_mix(
         cand_subsets: list[tuple[int, ...]] = []
         for sub in allowed_subsets:
             idxs = tuple(sorted({pair_to_idx[(int(r), int(c))] for r, c in sub}))
-            if 1 <= len(idxs) <= eff_max_k and idxs not in cand_subsets:
+            if 1 <= len(idxs) <= max_k and idxs not in cand_subsets:
                 cand_subsets.append(idxs)
         if not cand_subsets:
             raise ValueError("allowed_subsets produced zero valid candidate tier subsets")
     else:
         cand_subsets = [
             sub
-            for k_sz in range(1, min(eff_max_k, n_tiers) + 1)
+            for k_sz in range(1, min(max_k, n_tiers) + 1)
             for sub in itertools.combinations(range(n_tiers), k_sz)
         ]
 
@@ -317,7 +312,12 @@ def plan_exact_per_expert_mix(
             rem_j -= mults[i] * deltas[ti_loc]
         return out_t
 
-    def _solve_dp(losses_by_layer: list[list[list[float]]]) -> tuple[list[list[int]], list[int]]:
+    def _solve(losses_by_layer: list[list[list[float]]]) -> tuple[list[list[int]], list[int]]:
+        if large_dp:
+            return solve_lagrangian(
+                losses_by_layer, layer_unit_mults, unit_gcd, bpw_x2s, [ov_extra[k] for k in common_layers],
+                cand_subsets, delta_bytes, tie_mode, include_ragged_u8_overhead,
+            )
         l_states: list[list[list[tuple[int, float, int, int]]]] = []
         l_meta: list[list[list[tuple[tuple[int, ...], tuple[int, int] | None, int, int, int]]]] = []
         for l_idx, lkey in enumerate(common_layers):
@@ -465,7 +465,7 @@ def plan_exact_per_expert_mix(
             extra_bs.append(extra_b)
         return unit_tiers, extra_bs
 
-    chosen_unit_tiers, chosen_extra_bs = _solve_dp(base_unit_losses)
+    chosen_unit_tiers, chosen_extra_bs = _solve(base_unit_losses)
     minimize_diff_meta: dict[str, Any] | None = None
     if minimize_diff and local_info is not None:
         chosen_unit_tiers, chosen_extra_bs, minimize_diff_meta = run_minimize_diff_pass(
@@ -474,7 +474,7 @@ def plan_exact_per_expert_mix(
             bpw_x2s=bpw_x2s, codebook_ids=cb_ids, sources_map={sk: d for sk, d in zip(source_keys, sources)},
             tie_mode=tie_mode, base_unit_losses=base_unit_losses,
             base_unit_tiers=chosen_unit_tiers, base_extra_bs=chosen_extra_bs,
-            solve_fn=_solve_dp, expert_hashes=expert_hashes,
+            solve_fn=_solve, expert_hashes=expert_hashes,
         )
 
     layers_recipe: dict[str, Any] = {}
@@ -551,8 +551,8 @@ def plan_exact_per_expert_mix(
         "schema_version": UTQ_RECIPE_SCHEMA, "base_model": str(index_doc["base_model"]),
         "compat_fingerprint": str(index_doc["compat_fingerprint"]),
         "author": next(iter(authors)) if len(authors) == 1 else "multi-author",
-        "granularity": "expert", "planner": "exact_dp", "budget_scope": budget_scope,
-        "tie_mode": tie_mode, "max_k": eff_max_k,
+        "granularity": "expert", "planner": "lagrangian" if large_dp else "exact_dp", "budget_scope": budget_scope,
+        "tie_mode": tie_mode, "max_k": max_k,
         "rare_prior": round(float(rare_prior), 6), "can_fuse_gu": False, "max_layer_buckets": max_layer_buckets,
         "imputed_curves": imputed_curves, "role_marginals": [round(m, 8) for m in marginals],
         "metric_source": metric_source, "domain_blend": domain_blend,

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "utq"
-version = "0.2.0"
+version = "0.3.0"
 description = "UTQ (Unified Trellis Quantization, utq.v1): open 1.0-6.0 bpw cross-backend CUDA + Metal quantization format and quantizer"
 readme = "README.md"
 license = "Apache-2.0"
@@ -52,6 +52,12 @@ hf = [
     "torch>=2.4",
     "transformers>=4.45",
 ]
+# Optional fast Triton Gated DeltaNet (GDN) kernels for Linux CUDA (e.g. Qwen3.5 / Qwen4).
+gdn = [
+    "einops>=0.8; sys_platform == 'linux'",
+    "fla-core>=0.6.2; sys_platform == 'linux' and python_version >= '3.10'",
+    "flash-linear-attention>=0.6.2; sys_platform == 'linux' and python_version >= '3.10'",
+]
 # Requires Apple Silicon + macOS 15+ + Python 3.11+.
 mlx = [
     "mlx-lm>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
@@ -82,6 +88,7 @@ packages = [
     "utq.calibrate",
     "utq.card",
     "utq.cli",
+    "utq.discover",
     "utq.embed_head",
     "utq.encode",
     "utq.eval",
@@ -91,6 +98,7 @@ packages = [
     "utq.pipeline",
     "utq.pv_tuning",
     "utq.sequential",
+    "utq.vision",
     "utq.vllm",
     "utq._native_include",
     "utq._native_quantizer",
@@ -110,6 +118,7 @@ utq = "python/utq"
 "utq.calibrate" = "python/utq/calibrate"
 "utq.card" = "python/utq/card"
 "utq.cli" = "python/utq/cli"
+"utq.discover" = "python/utq/discover"
 "utq.embed_head" = "python/utq/embed_head"
 "utq.encode" = "python/utq/encode"
 "utq.eval" = "python/utq/eval"
@@ -119,6 +128,7 @@ utq = "python/utq"
 "utq.pipeline" = "python/utq/pipeline"
 "utq.pv_tuning" = "python/utq/pv_tuning"
 "utq.sequential" = "python/utq/sequential"
+"utq.vision" = "python/utq/vision"
 "utq.vllm" = "python/utq/vllm"
 "utq._native_include" = "include"
 "utq._native_quantizer" = "quantizer"
@@ -129,6 +139,7 @@ utq = "python/utq"
 "utq._spec" = "spec"
 
 [tool.setuptools.package-data]
+"utq.calibrate" = ["diverse_v1_pins.json"]
 utq = ["_libs/*.so", "_libs/*.dylib", "_libs/*.metallib"]
 "utq.cli" = ["agent_guide.md"]
 "utq.pack" = ["equivalent_encoder_tags.json"]

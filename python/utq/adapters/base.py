@@ -58,34 +58,8 @@ class SafetensorsIndex:
                     self.weight_block_size = (int(wbs[0]), int(wbs[1]))
             except Exception:
                 pass
-        idx_path = assert_contained_file(self.model_dir, "model.safetensors.index.json", "SafetensorsIndex")
-        if idx_path is not None:
-            data = json.loads(idx_path.read_text(encoding="utf-8"))
-            raw_map = data["weight_map"]
-            if not isinstance(raw_map, dict):
-                raise ValueError(f"Invalid weight_map in {idx_path}")
-            for shard_rel in sorted({str(v) for v in raw_map.values()}):
-                require_safe_rel_path(self.model_dir, shard_rel, "SafetensorsIndex")
-            self.weight_map: dict[str, str] = {str(k): str(v) for k, v in raw_map.items()}
-        else:
-            single = assert_contained_file(self.model_dir, "model.safetensors", "SafetensorsIndex")
-            if single is not None:
-                shards = [single]
-            else:
-                shards = [
-                    require_safe_rel_path(self.model_dir, sp.name, "SafetensorsIndex")
-                    for sp in sorted(self.model_dir.glob("*.safetensors"))
-                ]
-            if not shards:
-                raise FileNotFoundError(f"No .safetensors files found under {self.model_dir}")
-            self.weight_map = {}
-
-            for sh in shards:
-                hdr, _, _ = read_safetensors_header(sh)
-                self._shard_headers[sh.name] = hdr
-                for k in hdr:
-                    if k != "__metadata__":
-                        self.weight_map[k] = sh.name
+        from .._core.target_coverage import read_source_index
+        self.weight_map, self._shard_headers = read_source_index(self.model_dir, listing=True)
 
     def keys(self) -> list[str]:
         return list(self.weight_map.keys())

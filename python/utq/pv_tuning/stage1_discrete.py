@@ -63,20 +63,31 @@ class DiscreteAcceptanceEvent:
         return asdict(self)
 
 
+_CACHED_ENCODERS: dict[tuple[str, int], Any] = {}
+
+
 def _resolve_encoder(device: str, encoder: Any | None) -> tuple[Any, Any]:
     import torch
 
     dev = torch.device(device)
     if encoder is not None:
         return dev, encoder
+    dev_idx = int(dev.index or 0)
+    cache_key = (dev.type, dev_idx)
+    if cache_key in _CACHED_ENCODERS:
+        return dev, _CACHED_ENCODERS[cache_key]
     if dev.type == "cuda" and torch.cuda.is_available():
         from ..encode import UtqCudaEncoder
 
-        return dev, UtqCudaEncoder(device_id=int(dev.index or 0))
+        enc = UtqCudaEncoder(device_id=dev_idx)
+        _CACHED_ENCODERS[cache_key] = enc
+        return dev, enc
     if dev.type == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         from ..encode.metal import UtqMetalEncoder
 
-        return dev, UtqMetalEncoder(device_id=int(dev.index or 0))
+        enc = UtqMetalEncoder(device_id=dev_idx)
+        _CACHED_ENCODERS[cache_key] = enc
+        return dev, enc
     raise RuntimeError(
         "default_utq_discrete_projector requires CUDA/Metal or an explicit `discrete_projector` callback "
         f"(got device={device!r})."
@@ -276,8 +287,9 @@ def select_discrete_experts(
             if g is None:
                 continue
             if tp.role in ("moe_stacked_gu", "moe_stacked_down"):
-                for e in range(min(mspec.num_experts, int(g.shape[0]))):
-                    scores[e] += float(g[e].norm().item())
+                n_e = min(mspec.num_experts, int(g.shape[0]))
+                for e, nv in enumerate(g[:n_e].reshape(n_e, -1).norm(dim=-1).detach().cpu().tolist()):
+                    scores[e] += float(nv)
             elif tp.expert_idx is not None:
                 scores[tp.expert_idx] += float(g.norm().item())
     k_budget = int(top_k_override) if top_k_override is not None else int(config.top_k_experts)

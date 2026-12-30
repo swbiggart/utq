@@ -43,6 +43,7 @@ from .quant import (
 )
 
 _TARGET_MOD_RX = re.compile(r"^(.*?):(dense|lm_head)=([^:=]+)$")
+_TARGET_MOD_ALL_RX = re.compile(r"^(.*?):(dense|lm_head|embed)=([^:=]+)$")
 CALIBRATE_SCOPES = ("auto", "dense", "experts", "all")
 
 
@@ -88,6 +89,25 @@ def _resolve_opt_cb(rx2: int | None, cb_id: int | None, ctx: str) -> int | None:
     return cid
 
 
+def _parse_all_target_mods(rspec: str) -> tuple[str, int | None, int | None, int | None]:
+    cur = str(rspec).strip()
+    if not cur:
+        raise ValueError("Target rate spec must not be empty")
+    mods: dict[str, int] = {}
+    while True:
+        m = _TARGET_MOD_ALL_RX.match(cur)
+        if not m:
+            break
+        base_part, mkey, mval = m.group(1).strip(), m.group(2), m.group(3).strip()
+        if mkey in mods:
+            raise ValueError(f"Duplicate :{mkey}= modifier in target spec {rspec!r}")
+        mods[mkey] = bpw_to_bpw_x2(mval)
+        cur = base_part
+    if not cur:
+        raise ValueError(f"Target spec {rspec!r} missing base rate or plan")
+    return cur, mods.get("dense"), mods.get("lm_head"), mods.get("embed")
+
+
 def resolve_target_extra_rates(
     rspec: str,
     *,
@@ -97,12 +117,13 @@ def resolve_target_extra_rates(
     cb_id: int | None = None,
 ) -> TargetRateSpec:
     """Resolve `(base_spec, dense_rx2, dense_cid, lm_head_rx2, lm_head_cid, embed_rx2, embed_cid)`."""
-    base_spec, d_rx2, lm_rx2 = parse_calibrate_target_spec(rspec)
+    base_spec, d_rx2, lm_rx2, emb_rx2 = _parse_all_target_mods(rspec)
     if d_rx2 is None and default_dense_rate is not None:
         d_rx2 = bpw_to_bpw_x2(default_dense_rate)
     if lm_rx2 is None and default_lm_head_rate is not None:
         lm_rx2 = bpw_to_bpw_x2(default_lm_head_rate)
-    emb_rx2 = bpw_to_bpw_x2(default_embed_rate) if default_embed_rate is not None else None
+    if emb_rx2 is None and default_embed_rate is not None:
+        emb_rx2 = bpw_to_bpw_x2(default_embed_rate)
     return TargetRateSpec(
         base_spec=base_spec,
         dense_rx2=d_rx2,
@@ -210,13 +231,6 @@ def build_hybrid_expected_proj_maps(
     """Build exact `(expected_proj_rates, expected_proj_cbs)` for hybrid/mixed-rate `ShardProvenance`."""
     pr: dict[str, int] = {}
     pc: dict[str, int] = {}
-    for (ol, pfx), (orx2, ocid) in proj_overrides.items():
-        if ol == lid:
-            pr[pfx], pc[pfx] = int(orx2), (int(ocid) if cb_id is None else int(cb_id))
-    if pr:
-        return pr, pc
-    if effective_scope != "all" and target_rates.dense_rx2 is None:
-        return None, None
     if use_moe and mspec is not None:
         for pname in mspec.proj_names:
             pfx = f"{mspec.experts_pfx}.{pname}"
@@ -225,7 +239,8 @@ def build_hybrid_expected_proj_maps(
     d_cid = target_rates.dense_cid if target_rates.dense_cid is not None else int(layer_cid)
     for pfx, _hkey, _sug, _mod in dense_specs:
         pr[pfx], pc[pfx] = int(d_rx2), int(d_cid)
-    return (pr or None), (pc or None)
+    from .._core.target_coverage import apply_projection_overrides
+    return apply_projection_overrides(lid, pr, pc, proj_overrides, cb_id)
 
 
 def validate_sequential_target_overrides(
@@ -235,11 +250,7 @@ def validate_sequential_target_overrides(
     has_any_moe: bool,
     preloaded_plans: dict[str, dict[str, Any]] | None = None,
 ) -> None:
-    """Reject target/auxiliary overrides that sequential dual-stream QEP does not yet implement."""
-    if getattr(cfg, "capture_lm_head_hessian", False) or getattr(cfg, "capture_lm_head_fisher", False):
-        raise ValueError("Sequential mode does not yet support inline lm_head Hessian/Fisher capture.")
-    if any(tr.lm_head_rx2 is not None or tr.embed_rx2 is not None for tr in target_rate_specs.values()):
-        raise ValueError("Sequential mode does not yet support --embed-bpw / --lm-head-bpw / :lm_head= overrides.")
+    """Reject target/auxiliary overrides that sequential dual-stream QEP does not support."""
     if cfg.dense_hessian_dir is not None:
         raise ValueError("Sequential mode does not support pre-captured --dense-hessian-dir.")
     has_dense_ov = any(tr.dense_rx2 is not None for tr in target_rate_specs.values())
@@ -256,6 +267,9 @@ def validate_sequential_target_overrides(
                     f"Target {rspec!r} combines a projection-granularity plan with --dense-bpw / :dense= override; "
                     "projection plans set per-projection bitrates directly and cannot be mixed with dense modifiers."
                 )
+    if preloaded_plans is not None and hasattr(cfg, "model_dir"):
+        from .coverage import calibration_targets
+        calibration_targets(cfg, mode="sequential", in_memory=True)
 
 
 def resolve_sequential_layer_proj_maps(
@@ -280,6 +294,8 @@ def resolve_sequential_layer_proj_maps(
         if use_dense
         else []
     )
+    from .._core.target_coverage import check_routes
+    check_routes((row[0] for row in dense_specs), mode="sequential")
     exp_pr, exp_pc = build_hybrid_expected_proj_maps(
         lid=lid,
         effective_scope=eff_scope,
@@ -299,6 +315,7 @@ def load_dense_hessians_for_layer(
     dense_hessian_dir: pathlib.Path,
     lid: int,
     l_specs: list[tuple[str, str, str, Any]],
+    *, shapes_only: bool = False,
 ) -> dict[tuple[int, str], Any]:
     """Load pre-captured dense FP64 Hessians for layer `lid` from `--dense-hessian-dir`."""
     import torch
@@ -313,12 +330,16 @@ def load_dense_hessians_for_layer(
     cand_p = next((dense_hessian_dir / n for n in cands if (dense_hessian_dir / n).is_file()), None)
     if cand_p is None:
         raise FileNotFoundError(f"Missing dense Hessian file for layer {lid} in {dense_hessian_dir}")
-    obj = torch.load(cand_p, map_location="cpu", weights_only=True)
+    obj = torch.load(cand_p, map_location="meta" if shapes_only else "cpu", weights_only=True)
     if not isinstance(obj, dict):
         raise ValueError(f"Expected dict payload in {cand_p}, got {type(obj).__name__}")
     missing = [hk for hk in needed if hk not in obj]
     if missing:
         raise KeyError(f"{cand_p} missing required dense Hessian group(s) {missing}")
+    for prefix, hk, _, mod in l_specs:
+        k = mod.weight.shape[-1]
+        if tuple(getattr(obj[hk], "shape", ())) != (k, k):
+            raise ValueError(f"Invalid dense Hessian dimensions for {prefix}, expected {(k, k)}")
     return {(lid, hk): obj[hk] for hk in needed}
 
 
@@ -446,6 +467,10 @@ def quantize_calibrated_lm_heads(
     so_path: pathlib.Path | None,
     model_fp: str,
     enc_tag: str,
+    backend: str = "cuda",
+    encoder: Any | None = None,
+    metal_dylib: pathlib.Path | None = None,
+    metal_shader: pathlib.Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Quantize optional `embed` / `lm_head` aux shards across targets requesting `--embed-bpw` or `--lm-head-bpw`."""
     from ..embed_head import prune_stale_aux_shards, quantize_embed_and_lm_head
@@ -483,6 +508,13 @@ def quantize_calibrated_lm_heads(
                     f_lm, f_toks, v_dim = f_res
                     f_path = save_lm_head_fisher(tdir, f_lm, prefix=lm_head_acc.prefix, n_tokens=f_toks, vocab_size=v_dim)
                 h_dir = tdir
+        extra_enc_kw: dict[str, Any] = {}
+        if encoder is not None:
+            extra_enc_kw["encoder"] = encoder
+        if metal_dylib is not None:
+            extra_enc_kw["metal_dylib"] = metal_dylib
+        if metal_shader is not None:
+            extra_enc_kw["metal_shader"] = metal_shader
         for rspec, odir in cfg.out_dirs.items():
             tr = target_rate_specs[rspec]
             if tr.lm_head_rx2 is None and tr.embed_rx2 is None:
@@ -506,9 +538,10 @@ def quantize_calibrated_lm_heads(
                 resume=cfg.resume,
                 allow_no_hessian=False,
                 so_path=so_path,
-                backend="cuda",
+                backend=backend,
                 model_fingerprint=model_fp,
                 encoder_tag=enc_tag,
+                **extra_enc_kw,
             )
             if aux:
                 out_aux[rspec] = aux

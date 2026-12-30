@@ -3,6 +3,11 @@ name: Build Wheels
 
 on:
   workflow_dispatch:
+    inputs:
+      encoder_sm80_ptx:
+        description: Use the compact x86_64 encoder (sm_80 cubin and compute_80 PTX)
+        type: boolean
+        default: false
   push:
     branches: [main]
     tags: ["v*"]
@@ -28,10 +33,20 @@ permissions:
   contents: read
 
 jobs:
-  build-linux-cuda:
-    name: Linux CUDA manylinux_2_28_x86_64 wheel
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  compile-linux-cuda:
+    name: Compile Linux CUDA ${{ matrix.arch }} libraries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: --linux-cuda
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: --linux-cuda-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -40,73 +55,68 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
-      - name: Build 6-arch CUDA 12.9 manylinux_2_28_x86_64 wheel
+      - name: Compile and check CUDA runtime, selector and encoder
+        env:
+          COMPACT: ${{ inputs.encoder_sm80_ptx || vars.UTQ_ENCODER_SM80_PTX == 'true' }}
         run: |
-          bash scripts/build_wheels.sh \
-            --linux-cuda \
-            --cpus "$(nproc)" \
-            --out-dir dist
-          ls -lh dist/
+          flags=()
+          if [[ "${{ matrix.arch }}" == x86_64 && "$COMPACT" == true ]]; then
+            flags+=(--encoder-sm80-ptx)
+          fi
+          bash scripts/build_wheels.sh ${{ matrix.target }} --compile-cuda-only \
+            "${flags[@]}" --cpus "$(nproc)" --out-dir dist
 
-      - name: Upload Linux wheel artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: wheel-linux-x86_64
-          path: dist/utq-*-manylinux_2_28_x86_64.whl
+          name: cuda-${{ matrix.arch }}
+          path: dist/cuda-${{ matrix.arch }}/*.so
           if-no-files-found: error
 
-  build-macos-arm64:
-    name: macOS arm64 Metal 3.2/4.0 wheel
-    runs-on: macos-26
+  assemble:
+    name: Assemble ${{ matrix.artifact }}
+    needs: compile-linux-cuda
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: wheel-linux-x86_64
+            runner: ubuntu-24.04
+            target: --linux-cuda
+          - artifact: wheel-linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: --linux-cuda-aarch64
+          - artifact: wheel-macos-arm64
+            runner: macos-26
+            target: --macos-arm64 --compile-metal
+          - artifact: sdist
+            runner: ubuntu-24.04
+            target: --sdist
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cuda-*
+          path: dist/native
+
       - name: Show macOS and Xcode toolchain versions
+        if: runner.os == 'macOS'
         run: |
           sw_vers
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
 
-      - name: Build macosx_15_0_arm64 wheel (Metal 3.2 + Metal 4.0)
+      - name: Assemble with both CUDA encoder tags
         run: |
-          bash scripts/build_wheels.sh \
-            --macos-arm64 \
-            --compile-metal \
-            --python "$(which python3)" \
-            --out-dir dist
-          ls -lh dist/
-
-      - name: Upload macOS wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheel-macos-arm64
-          path: dist/utq-*-macosx_15_0_arm64.whl
-          if-no-files-found: error
-
-  build-sdist:
-    name: Pure-Python normalized sdist
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Build and normalize sdist
-        run: |
-          bash scripts/build_wheels.sh --sdist --out-dir dist
-          ls -lh dist/
+          bash scripts/build_wheels.sh ${{ matrix.target }} --cuda-libs-dir dist/native --out-dir dist
 
       - name: Smoke-test sdist in fresh zero-dep venv (39/39 conformance)
+        if: matrix.artifact == 'sdist'
         run: |
           python3 - <<'PY'
           import pathlib, subprocess, tarfile, tempfile
@@ -130,38 +140,63 @@ jobs:
               print(f"PASS sdist smoke: {ver} | {conf_out.strip().splitlines()[-1]}")
           PY
 
-      - name: Upload sdist artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: sdist
-          path: dist/utq-*.tar.gz
+          name: ${{ matrix.artifact }}
+          path: dist/utq-*
           if-no-files-found: error
 
   verify-and-bundle:
     name: Verify metadata, RECORD, ownership, and SHA256SUMS
-    needs: [build-linux-cuda, build-macos-arm64, build-sdist]
+    needs: assemble
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check release tag version and main ancestry
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          PYTHONPATH=python python3 - <<'PY'
+          import os, pathlib, tomllib, utq
+          version = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          if version != utq.__version__ or os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit("Release tag, pyproject.toml and utq.__version__ must agree")
+          PY
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
 
       - name: Download all built artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: "{wheel-*,sdist}"
           path: dist
           merge-multiple: true
 
       - name: Verify wheels, sdist normalization, and generate SHA256SUMS.txt
         run: |
-          python3 - <<'PY'
-          import base64, hashlib, pathlib, tarfile, zipfile
+          PYTHONPATH=python UTQ_SCALE_REFIT=1 python3 - <<'PY'
+          import base64, copy, hashlib, json, pathlib, shutil, tarfile, tempfile, zipfile
+          from utq._core.enc_common import cuda_encoder_source_tag, metal_encoder_source_tag
+          from utq.encode.cuda import get_encoder_source_tag, _CUDA_PROVENANCE_ANCHORS
 
+          src = get_encoder_source_tag()
+          pkg = pathlib.Path("python/utq")
+          metal_src = metal_encoder_source_tag(pkg, pathlib.Path("."))
+          binaries = {}
+          registries = {}
+          registry = "utq/pack/equivalent_encoder_tags.json"
+          committed = json.loads((pathlib.Path("python") / registry).read_text())
           dist = pathlib.Path("dist")
           readme = pathlib.Path("README.md").read_text(encoding="utf-8")
 
-          sdist = next(dist.glob("utq-*.tar.gz"))
+          sdist, = dist.glob("utq-*.tar.gz")
           with tarfile.open(sdist, "r:gz") as tf:
               members = tf.getmembers()
+              reg, = [m for m in members if m.name.endswith("/python/" + registry)]
+              registries[sdist.name] = json.load(tf.extractfile(reg))
               mtimes = {m.mtime for m in members}
               assert len(mtimes) == 1, f"Non-uniform sdist mtimes: {mtimes}"
               for m in members:
@@ -174,9 +209,35 @@ jobs:
           print(f"PASS sdist: {sdist.name} ({sdist.stat().st_size:,} B, {len(members)} root:root files)")
 
           whls = sorted(dist.glob("utq-*.whl"))
-          assert len(whls) == 2, f"Expected 2 wheels, got {[w.name for w in whls]}"
+          platforms = {"manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_15_0_arm64"}
+          stem = sdist.name.removesuffix(".tar.gz")
+          assert {w.name for w in whls} == {f"{stem}-py3-none-{p}.whl" for p in platforms}, whls
           for whl in whls:
               with zipfile.ZipFile(whl) as zf:
+                  registries[whl.name] = json.loads(zf.read(registry))
+                  if "manylinux" in whl.name:
+                      assert whl.stat().st_size < 95_000_000, whl
+                      arch = "x86_64" if whl.name.endswith("_x86_64.whl") else "aarch64"
+                      machine = {"x86_64": 62, "aarch64": 183}[arch]
+                      for lib in ("libutq_cuda_runtime.so", "libutq_selector2.so", "libutq_trellis_enc.so"):
+                          with zf.open(f"utq/_libs/{lib}") as stream:
+                              header = stream.read(20)
+                          assert len(header) == 20 and header[:4] == b"\x7fELF", (whl, lib)
+                          assert int.from_bytes(header[18:20], "little") == machine, (whl, lib)
+                      with tempfile.TemporaryDirectory() as td:
+                          lib = pathlib.Path(zf.extract("utq/_libs/libutq_trellis_enc.so", td))
+                          binaries[arch] = cuda_encoder_source_tag(
+                              pkg, pathlib.Path("."), wheel_lib=lib,
+                              extra_entries=_CUDA_PROVENANCE_ANCHORS,
+                          )
+                  else:
+                      # Hash the bundled Metal encoder against the same Python sources as the build.
+                      with tempfile.TemporaryDirectory() as td:
+                          staged = shutil.copytree(pkg, pathlib.Path(td) / "utq")
+                          for lib in ("libutq_metal_enc.dylib", "utq_trellis_enc_m32.metallib"):
+                              zf.extract(f"utq/_libs/{lib}", td)
+                          metal_binary = metal_encoder_source_tag(staged, pathlib.Path("."))
+                          assert metal_binary.startswith("metal_") and metal_binary not in committed["ranks"], whl
                   meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
                   rec_name = next(n for n in zf.namelist() if n.endswith(".dist-info/RECORD"))
                   _hdr, body = zf.read(meta_name).decode("utf-8").split("\n\n", 1)
@@ -194,6 +255,23 @@ jobs:
                       assert got == b64, f"{whl.name}: RECORD mismatch on {name}"
                       checked += 1
               print(f"PASS wheel: {whl.name} ({whl.stat().st_size:,} B, METADATA==README.md, RECORD {checked}/{checked})")
+          tags = {src, *binaries.values()}
+          assert len(tags) == 3 and not set(binaries.values()).intersection(committed["ranks"]), tags
+          # Reconstruct the only allowed additions. All other groups, order and ranks stay fixed.
+          shared = copy.deepcopy(committed)
+          cuda_group, = [g for g in shared["groups"][1:] if src in g]
+          cuda_group.extend([binaries["x86_64"], binaries["aarch64"]])
+          assert not any(t.startswith("metal_") for t in cuda_group), cuda_group
+          for tag in binaries.values():
+              shared["ranks"][tag] = committed["ranks"][src]
+          mac = copy.deepcopy(shared)
+          metal_group, = [g for g in mac["groups"][1:] if metal_src in g]
+          metal_group.append(metal_binary)
+          mac["ranks"][metal_binary] = committed["ranks"][metal_src]
+          for name, data in registries.items():
+              expected = mac if name.endswith("-macosx_15_0_arm64.whl") else shared
+              assert data == expected and all(type(v) is int for v in data["ranks"].values()), name
+          print(f"PASS shared CUDA encoder tags: {sorted(tags)}")
           PY
           cd dist
           sha256sum utq-*.whl utq-*.tar.gz > SHA256SUMS.txt
@@ -208,6 +286,9 @@ jobs:
               echo "| \`${fname}\` | ${sz} | \`${digest}\` |"
             done < SHA256SUMS.txt
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Test all distribution artifacts
+        run: UTQ_REQUIRE_DIST_ARTIFACTS=1 PYTHONPATH=python:tests python3 -m unittest -v tests/test_utq_packaging_artifacts.py
 
       - name: Upload verified release bundle
         uses: actions/upload-artifact@v4

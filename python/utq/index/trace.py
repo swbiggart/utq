@@ -174,6 +174,8 @@ def trace_router_profile(
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    from ..calibrate.stream import _extract_cpu_only_suffixes, _move_module_respecting_cpu_only
+
     mdir = pathlib.Path(model_dir).expanduser()
     pfile = pathlib.Path(prompts_path).expanduser()
     items = _load_prompts(pfile, max_docs=max_docs)
@@ -183,9 +185,10 @@ def trace_router_profile(
     model = AutoModelForCausalLM.from_pretrained(
         str(mdir),
         torch_dtype=torch.bfloat16 if dev != "cpu" else torch.float32,
-        device_map=dev if dev != "cpu" else None,
         trust_remote_code=trust_remote_code,
     )
+    if dev != "cpu":
+        _move_module_respecting_cpu_only(model, dev, _extract_cpu_only_suffixes(model))
     model.eval()
 
     cfg = getattr(model, "config", None)

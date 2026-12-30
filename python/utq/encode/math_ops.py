@@ -236,12 +236,14 @@ class QuantizedTensorResult:
     tb_closed: int
     tb_fallback: int
     Wq_orig: Any | None = None
+    expert_h_err: list[float] | None = None
 
 
 def _quantize_block_exact(
     *,
     enc: Any,
     w_rot: Any,
+    expert_h_err: list[float] | None = None,
     valid_rows: int,
     pad_N: int,
     su_dev: Any,
@@ -338,12 +340,14 @@ def _quantize_block_exact(
             h_eval = H_rot
         else:
             h_eval = H_rot.to(device=dev, dtype=torch.float64)
-        if H_rot_is_per_expert:
-            herr_num = float((torch.bmm(diff_rot, h_eval) * diff_rot).sum().item())
-            herr_den = float((torch.bmm(w_ref_rot, h_eval) * w_ref_rot).sum().item())
-        else:
-            herr_num = float(((diff_rot @ h_eval) * diff_rot).sum().item())
-            herr_den = float(((w_ref_rot @ h_eval) * w_ref_rot).sum().item())
+        # Reduce the existing quadratic forms over rows and columns only.
+        # Transfer two scalars per expert together, without a second decode or GEMM.
+        num = ((diff_rot @ h_eval) * diff_rot).sum(dim=(-2, -1))
+        den = ((w_ref_rot @ h_eval) * w_ref_rot).sum(dim=(-2, -1))
+        nums, dens = torch.stack((num, den)).tolist()
+        herr_num, herr_den = sum(nums), sum(dens)
+        if expert_h_err is not None:
+            expert_h_err.extend(max(0.0, n / max(d, 1e-12)) for n, d in zip(nums, dens))
         if h_eval is not H_rot:
             del h_eval
 
@@ -448,6 +452,7 @@ def quantize_weight_utq(
 
         sse_tot = ssw_tot = herr_num = herr_den = 0.0
         tot_closed = tot_fb = 0
+        expert_h_err = [] if not is_dense and H is not None else None
 
         if is_dense and row_chunk is not None and orig_N > row_chunk:
             for r0 in range(0, orig_N, row_chunk):
@@ -536,7 +541,7 @@ def quantize_weight_utq(
                     enc=enc, w_rot=w_rot, valid_rows=orig_N, pad_N=pad_N,
                     su_dev=su_dev, H128=H128, d_L=d_L_chunk, shared_H=shared_H,
                     H_rot=h_rot_chunk if use_per_exp else H_rot_shared,
-                    H_rot_is_per_expert=use_per_exp, d_lut_pos=d_lut_pos,
+                    H_rot_is_per_expert=use_per_exp, expert_h_err=expert_h_err, d_lut_pos=d_lut_pos,
                     cid=cid, rate_x2=rate_x2, warm_steps=warm_steps, srow_fold=srow_fold,
                     orig_K=orig_K, return_wq=return_wq, dev=dev, row_swt_blk=swt_blk,
                     scale_refit=scale_refit, deterministic=deterministic,
@@ -579,5 +584,5 @@ def quantize_weight_utq(
         orig_shape=[orig_N, orig_K] if is_dense else [E, orig_N, orig_K],
         padded_shape=[pad_N, pad_K] if is_dense else [E, pad_N, pad_K],
         rate_x2=rate_x2, cb_id=cid, snr_db=snr_db, h_err_pct=h_err_pct,
-        tb_closed=tot_closed, tb_fallback=tot_fb, Wq_orig=Wq_out_cpu,
+        tb_closed=tot_closed, tb_fallback=tot_fb, Wq_orig=Wq_out_cpu, expert_h_err=expert_h_err,
     )

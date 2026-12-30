@@ -293,7 +293,14 @@ class TestBankHardeningPass2(unittest.TestCase):
 
             class _UploadApi:
                 def repo_info(self, **_kw: Any) -> Any:
-                    return SimpleNamespace(private=True)
+                    return SimpleNamespace(private=True, sha="1" * 40)
+
+                def list_repo_files(self, **_kw: Any) -> list[str]:
+                    return []
+
+                def create_commit(self, **kw: Any) -> None:
+                    for op in kw["operations"]:
+                        uploads[op.path_in_repo] = op.path_or_fileobj
 
                 def create_repo(self, **_kw: Any) -> None:
                     pass

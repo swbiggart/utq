@@ -15,23 +15,12 @@ from .._core.env import env_bool
 from .._core.model_specs import patch_qwen4_moe_config_dict
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR
 from .._core.paths import assert_contained_file
-
-
-def _set_submodule(root: Any, dotted_path: str, new_module: Any) -> None:
-    parts = dotted_path.split(".")
-    parent = root
-    for seg in parts[:-1]:
-        parent = getattr(parent, seg)
-    setattr(parent, parts[-1], new_module)
-
-
-def _get_submodule(root: Any, dotted_path: str) -> Any | None:
-    cur = root
-    for seg in dotted_path.split("."):
-        if not hasattr(cur, seg):
-            return None
-        cur = getattr(cur, seg)
-    return cur
+from .model_paths import (
+    _get_submodule,
+    _resolve_skeleton_submodule as _resolve_skeleton_submodule,
+    _set_submodule as _set_submodule,
+    _skeleton_path_candidates as _skeleton_path_candidates,
+)
 
 
 _KNOWN_RECOMPUTABLE_META_BUFFERS: frozenset[str] = frozenset({
@@ -287,6 +276,8 @@ def _build_empty_skeleton(
     prefer_causal_lm: bool,
     trust_remote_code: bool = False,
     local_files_only: bool = False,
+    *,
+    text_only: bool | None = None,
 ) -> Any:
     import transformers
 
@@ -321,64 +312,27 @@ def _build_empty_skeleton(
         if auto_it is not None:
             with _empty_weights_ctx():
                 return auto_it.from_config(cfg, trust_remote_code=trust_remote_code)
-    with _empty_weights_ctx():
-        try:
-            return transformers.AutoModelForCausalLM.from_config(cfg, trust_remote_code=trust_remote_code)
-        except (ValueError, KeyError):
-            if hasattr(cfg, "get_text_config"):
-                return transformers.AutoModelForCausalLM.from_config(
-                    cfg.get_text_config(), trust_remote_code=trust_remote_code
-                )
-            raise
-
-
-def _skeleton_path_candidates(raw_pfx: str, strip_lm_prefix: bool, *, is_moe: bool = False) -> list[str]:
-    """Generate ordered model-skeleton submodule path candidates for a checkpoint prefix."""
-    cands: list[str] = []
-
-    def _add(p: str) -> None:
-        if p and p not in cands:
-            cands.append(p)
-
-    if strip_lm_prefix and raw_pfx.startswith("model.language_model."):
-        _add("model." + raw_pfx[len("model.language_model.") :])
-    _add(raw_pfx)
-    if raw_pfx.startswith("model.language_model."):
-        rest = raw_pfx[len("model.language_model.") :]
-        _add("model." + rest)
-        _add(rest)
-    elif raw_pfx.startswith("language_model.model."):
-        rest = raw_pfx[len("language_model.model.") :]
-        _add("model." + rest)
-        _add(rest)
-    elif raw_pfx.startswith("layers."):
-        _add("model." + raw_pfx)
-        _add("model.language_model." + raw_pfx)
-
-    if is_moe:
-        base_cands = list(cands)
-        for c in base_cands:
-            for src_s, dst_s in (
-                (".ffn.experts", ".mlp.experts"),
-                (".ffn.experts", ".block_sparse_moe.experts"),
-                (".block_sparse_moe.experts", ".mlp.experts"),
-                (".block_sparse_moe.experts", ".ffn.experts"),
-                (".mlp.experts", ".block_sparse_moe.experts"),
-                (".mlp.experts", ".ffn.experts"),
-            ):
-                if c.endswith(src_s):
-                    _add(c[: -len(src_s)] + dst_s)
-    return cands
-
-
-def _resolve_skeleton_submodule(
-    model: Any, raw_pfx: str, strip_lm_prefix: bool, *, is_moe: bool = False
-) -> tuple[str, Any] | None:
-    for cand in _skeleton_path_candidates(raw_pfx, strip_lm_prefix, is_moe=is_moe):
-        mod = _get_submodule(model, cand)
-        if mod is not None:
-            return cand, mod
-    return None
+    try:
+        with _empty_weights_ctx():
+            try:
+                return transformers.AutoModelForCausalLM.from_config(cfg, trust_remote_code=trust_remote_code)
+            except (ValueError, KeyError):
+                if hasattr(cfg, "get_text_config"):
+                    return transformers.AutoModelForCausalLM.from_config(
+                        cfg.get_text_config(), trust_remote_code=trust_remote_code
+                    )
+                raise
+    except (ValueError, KeyError) as exc:
+        if text_only is True and any("ConditionalGeneration" in a for a in archs):
+            raise ValueError(
+                f"{archs or type(cfg).__name__} has no standalone ForCausalLM class in the installed transformers. "
+                "Load the full multimodal checkpoint with text_only=False or text_only=None."
+            ) from exc
+        if prefer_causal_lm and text_only is None and any("ConditionalGeneration" in a for a in archs):
+            return _build_empty_skeleton(
+                cfg, prefer_causal_lm=False, trust_remote_code=trust_remote_code, local_files_only=local_files_only,
+            )
+        raise
 
 
 def _moe_block_returns_router_logits(parent_mod: Any) -> bool:
@@ -518,6 +472,12 @@ def _group_moe_triplets(
 
     for parent_pfx, grp in moe_groups.items():
         leaves = set(grp.keys())
+        if leaves in ({"w1", "w2"}, {"up_proj", "down_proj"}):
+            raise NotImplementedError(
+                f"2-matrix ungated MoE at {parent_pfx!r}: native utq.v1 fused CUDA MoE requires 3-matrix gated "
+                "experts (gate, up, down) or (w1, w3, w2). Use a 2-matrix MoE runtime "
+                "(e.g. TensorFold) or re-encode with --scope dense."
+            )
         if leaves not in ({"gate_proj", "up_proj", "down_proj"}, {"w1", "w3", "w2"}):
             raise ValueError(
                 f"Incomplete or unrecognized MoE projection triplet under {parent_pfx!r}: {sorted(leaves)}"

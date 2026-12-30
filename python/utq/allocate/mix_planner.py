@@ -433,7 +433,7 @@ def plan_source_mix(
                 else:
                     if si == 0:
                         layer_params = float(b_vec[0]) * 16.0 / max(1.0, float(int(d["bpw_x2"])))
-                    l_vec.append(lpri * (2.0 ** (-0.5 * int(d["bpw_x2"]))))
+                    l_vec.append(lpri * (2.0 ** (-int(d["bpw_x2"]))))
             units.append({"lkey": lkey, "bytes": b_vec, "loss": l_vec, "params": max(1.0, layer_params)})
         chosen, used_bytes = _greedy_upgrade_knapsack(units, moe_budget_bytes)
         for u, ci in zip(units, chosen):
@@ -482,7 +482,7 @@ def plan_source_mix(
                         if si == 0:
                             proj_params = float(b_est) * 16.0 / max(1.0, float(int(d["bpw_x2"])))
                         b_vec.append(b_est)
-                        l_vec.append(lpri * pw * (2.0 ** (-0.5 * int(d["bpw_x2"]))))
+                        l_vec.append(lpri * pw * (2.0 ** (-int(d["bpw_x2"]))))
                 units.append({"lkey": lkey, "role": role, "bytes": b_vec, "loss": l_vec, "params": max(1.0, proj_params)})
         chosen, trellis_used = _greedy_upgrade_knapsack(units, moe_budget_bytes - fixed_shard_overhead)
         used_bytes = trellis_used + fixed_shard_overhead

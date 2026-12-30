@@ -8,10 +8,11 @@ import pathlib
 import secrets
 import shutil
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from .paths import assert_safe_output_file
+from .paths import assert_safe_output_file, read_safetensors_header, unique_object
+from .target_coverage import check_target_stats
 
 
 def format_seed_hex(seed: int) -> str:
@@ -105,7 +106,7 @@ def _scalar_or_map_match(
     elif scalar_key in m:
         return False
 
-    got_map = json.loads(m[map_key]) if map_key in m else None
+    got_map = json.loads(m[map_key], object_pairs_hook=unique_object) if map_key in m else None
     if expected_map:
         if not isinstance(got_map, dict) or set(got_map.keys()) != set(expected_map.keys()):
             return False
@@ -148,6 +149,14 @@ class ShardProvenance:
     cal_sig: str | None = None
     weight_content_fp: str | None = None
     allow_no_hessian: bool = False
+    expected_shapes: dict[str, tuple[int, ...]] | None = None
+    exclude_proj: tuple[str, ...] = ()
+    quant_mode: str | None = None
+
+    def selection_metadata(self) -> dict[str, str]:
+        if self.quant_mode is None:
+            return {}
+        return {"exclude_proj": _compact_json(sorted(set(self.exclude_proj))), "quant_mode": self.quant_mode}
 
     def matches_metadata(self, m: dict[str, Any]) -> bool:
         """Return True iff shard header metadata matches every expected provenance parameter."""
@@ -157,6 +166,10 @@ class ShardProvenance:
             if not _scalar_or_map_match(
                 m, "codebook_id", "codebook_map_json", self.expected_cid, self.expected_proj_cbs
             ):
+                return False
+            if self.expected_proj_rates is not None:
+                check_target_stats(m, self.expected_proj_rates, self.expected_proj_cbs, self.expected_shapes)
+            if any(m.get(k) != v for k, v in self.selection_metadata().items()):
                 return False
             eq_str = (
                 ("hessian_fingerprint", self.hessian_fingerprint),
@@ -213,7 +226,13 @@ class ShardProvenance:
 
     def matches_shard(self, shard_path: pathlib.Path, *, verify_fn: Callable[..., dict[str, Any]]) -> bool:
         try:
-            return self.matches_metadata(verify_fn(shard_path, strict_utq=True)["metadata"])
+            meta = verify_fn(shard_path, strict_utq=True)["metadata"]
+            if not self.matches_metadata(meta):
+                return False
+            if self.expected_proj_rates is not None:
+                hdr, _, _ = read_safetensors_header(shard_path)
+                check_target_stats(meta, self.expected_proj_rates, self.expected_proj_cbs, self.expected_shapes, hdr)
+            return True
         except Exception:
             return False
 
@@ -242,6 +261,8 @@ class ShardProvenance:
             kwargs["cal_sig"] = self.cal_sig
         if self.weight_content_fp is not None:
             kwargs["weight_content_fp"] = self.weight_content_fp
+        if self.quant_mode is not None:
+            kwargs.update(self.selection_metadata())
         return pool_key_fn(**kwargs)
 
     def pool_shard_path(
@@ -277,6 +298,7 @@ class ShardProvenance:
             "block_ldl": str(self.block_ldl),
             "damp": format_float_meta(self.damp),
         }
+        meta.update(self.selection_metadata())
         if self.shrink_alpha is not None:
             meta["shrink_alpha"] = format_float_meta(self.shrink_alpha)
         meta["warm_steps"] = str(self.warm_steps)
@@ -306,12 +328,17 @@ class ShardProvenance:
         meta["codebook_map_json"] = _compact_json(cb_map)
         meta["bpw_x2_map_json"] = _compact_json(rate_map_proj)
         meta["targets_json"] = _compact_json(target_stats)
+        if self.expected_shapes is not None:
+            if rate_map_proj != self.expected_proj_rates or cb_map != self.expected_proj_cbs:
+                raise ValueError(f"Layer {layer_idx}: emitted assignments differ from selected source targets")
         if len(set(rate_map_proj.values())) == 1:
             meta["bpw_x2"] = str(next(iter(rate_map_proj.values())))
         if len(set(cb_map.values())) == 1:
             meta["codebook_id"] = str(next(iter(cb_map.values())))
         if orig_shapes:
             meta["orig_shapes_json"] = _compact_json(orig_shapes)
+        if self.expected_shapes is not None:
+            check_target_stats(meta, rate_map_proj, cb_map, self.expected_shapes)
         if su_aliases:
             meta["signs_alias_json"] = _compact_json(su_aliases)
         return meta
@@ -541,6 +568,7 @@ def try_resume_or_pool_shard(
     verify_fn: Callable[..., dict[str, Any]],
     inspect_fn: Callable[..., dict[str, Any]],
     pool_key_fn: Callable[..., str],
+    pool_tags: tuple[str, ...] = (),
 ) -> str | None:
     """Check atomic resume or shard-pool reuse; returns `'resume'`, `'pool'`, or `None`."""
     if not resume:
@@ -548,12 +576,14 @@ def try_resume_or_pool_shard(
     if shard_path.is_file() and prov.matches_shard(shard_path, verify_fn=verify_fn):
         return "resume"
     if pool_dir is not None:
-        pool_shard = prov.pool_shard_path(pool_dir, layer_idx, pool_key_fn=pool_key_fn)
-        if verify_pool_shard_integrity(pool_shard, inspect_fn=inspect_fn) and prov.matches_shard(
-            pool_shard, verify_fn=verify_fn
-        ):
-            link_or_copy_atomic(pool_shard, shard_path)
-            return "pool"
+        for tag in (prov.encoder_tag, *pool_tags):
+            expected = prov if tag == prov.encoder_tag else replace(prov, encoder_tag=tag)
+            path = expected.pool_shard_path(pool_dir, layer_idx, pool_key_fn=pool_key_fn)
+            if not verify_pool_shard_integrity(path, inspect_fn=inspect_fn):
+                continue
+            if expected.matches_shard(path, verify_fn=verify_fn):
+                link_or_copy_atomic(path, shard_path)
+                return "pool"
     return None
 
 
@@ -563,9 +593,7 @@ __all__ = [
     "ShardProvenance",
     "format_float_meta",
     "format_seed_hex",
-    "link_or_copy_atomic",
-    "save_to_pool",
-    "try_resume_or_pool_shard",
+    "link_or_copy_atomic", "save_to_pool", "try_resume_or_pool_shard",
     "verify_pool_shard_integrity",
     "write_text_atomic",
 ]

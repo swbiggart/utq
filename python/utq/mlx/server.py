@@ -13,7 +13,7 @@ from .._cli_util import CliUsageError, validate_explicit_local_path
 from .._core.overlay import OVERLAY_BUNDLED_SUBDIR
 from .._core.paths import assert_contained_file, assert_non_symlink_subdir
 from ._state import DEFAULT_MLX_CORS_ORIGINS, _pkg
-from .skeleton import _resolve_model_dir
+from .skeleton import _resolve_model_dir, _server_model_pin
 from .vlm import read_mlx_raw_config, run_mlx_vlm_server, should_use_mlx_vlm
 
 
@@ -122,6 +122,8 @@ def _cmd_mlx_serve(args: argparse.Namespace) -> int:
     from mlx_lm.processors import load_processor
     from mlx_lm.utils import maybe_set_recommended_wired_limit
 
+    select_model = _server_model_pin(model_ref, args.trust_remote_code)
+
     class UTQModelProvider(mlx_server.ModelProvider):
         """Drop-in `mlx_lm.server.ModelProvider` that loads `utq.v1` checkpoints (single-node and TP)."""
 
@@ -131,12 +133,16 @@ def _cmd_mlx_serve(args: argparse.Namespace) -> int:
             adapter_path: str | None = None,
             draft_model_path: str | None = None,
         ) -> None:
+            requested_model_path = model_path
+            resolved_path = select_model(model_path, adapter_path, draft_model_path)
             if adapter_path is not None or draft_model_path is not None:
-                return super()._load(model_path, adapter_path, draft_model_path)
+                return super()._load(resolved_path, adapter_path, draft_model_path)
 
-            mdir = _resolve_model_dir(model_path, revision=getattr(self.cli_args, "revision", None))
+            mdir = _resolve_model_dir(resolved_path, revision=getattr(self.cli_args, "revision", None))
             if not (mdir / "utq_config.json").is_file():
-                return super()._load(model_path, adapter_path, draft_model_path)
+                super()._load(resolved_path, adapter_path, draft_model_path)
+                self.model_key = (requested_model_path, adapter_path, draft_model_path)
+                return
 
             if self.pipeline_group is not None:
                 raise ValueError(
@@ -165,7 +171,7 @@ def _cmd_mlx_serve(args: argparse.Namespace) -> int:
                 tokenizer.chat_template = tokenizer.default_chat_template
 
             is_batchable = all(hasattr(c, "merge") for c in make_prompt_cache(model))
-            self.model_key = (model_path, adapter_path, draft_model_path)
+            self.model_key = (requested_model_path, adapter_path, draft_model_path)
             self.model = model
             self.tokenizer = tokenizer
             self.processor = load_processor(model, config)

@@ -148,6 +148,47 @@ def _write_dummy_utq_moe_layer_shard(
 
 
 class TestQwen4DiscoveryAndAccounting(unittest.TestCase):
+    def test_convert_int8_passthrough_resident_budget(self) -> None:
+        from utq.cli._convert_helpers import plan_convert_allocation
+
+        headers, config = _make_qwen4_40l_headers()
+        for lid in range(40):
+            for block in ("attn", "mlp"):
+                prefix = f"model.language_model.layers.{lid}.{block}_hyper_connection"
+                headers[f"{prefix}.block_inject_weight.weight"] = ("BF16", [2048, 2048], 2 * 2048**2)
+        headers["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"] = (
+            "BF16", [1024, 8192], 2 * 1024 * 8192
+        )
+        headers["mtp.layers.0.linear_attn.out_proj.weight"] = ("BF16", [2048, 4096], 2 * 2048 * 4096)
+        with tempfile.TemporaryDirectory() as td:
+            model = pathlib.Path(td)
+            (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+            def plan(quant: str, **kwargs: object) -> dict:
+                return plan_convert_allocation(model, target_bpw=3.0, passthrough_quant=quant, **kwargs)
+
+            with mock.patch("utq.allocate.planner.read_checkpoint_tensor_headers", return_value=headers):
+                baseline = plan("none", scope="experts")
+                self.assertEqual(baseline, plan_allocation_from_headers(
+                    headers, model.name, target_bpw=3.0, scope="experts", config=config
+                ))
+                packed = plan("int8_gs64", scope="experts")
+                before = baseline["budget_breakdown_bytes"]
+                after = packed["budget_breakdown_bytes"]
+                saved = before["fixed_resident_bytes"] - after["fixed_resident_bytes"]
+                elements = 30 * 2048 * 4096 + 80 * 2048**2 + 1024 * 8192
+                self.assertEqual(saved, elements - 2 * (elements // 64))
+                self.assertAlmostEqual(saved / 2**30, 0.54, places=2)
+                self.assertEqual(before["offloaded_bytes"], after["offloaded_bytes"])
+                # A projection consumed by the trellis encoder receives no passthrough credit.
+                for scope, patterns in (("all", None), ("experts", [r"linear_attn\.out_proj"])):
+                    opts = dict(scope=scope, offload_patterns=patterns)
+                    a = plan("none", **opts)["budget_breakdown_bytes"]
+                    b = plan("int8_gs64", **opts)["budget_breakdown_bytes"]
+                    self.assertEqual(a["offloaded_bytes"], b["offloaded_bytes"])
+                    self.assertEqual(a["fixed_resident_bytes"] - b["fixed_resident_bytes"],
+                                     saved - 30 * 2048 * 4096 * 31 // 32)
+
     def test_qwen4_40l_header_accounting_auto_ple_offload_and_embed_refusal(self) -> None:
         hdrs, cfg = _make_qwen4_40l_headers()
         lp, by_layer, consumed = discover_targets(hdrs, scope="experts", config=cfg)

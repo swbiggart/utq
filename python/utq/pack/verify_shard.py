@@ -150,8 +150,10 @@ def verify_utq_safetensors_header(
         meta = raw_meta
     if "schema_version" in meta and str(meta["schema_version"]).strip() != "utq.v1":
         errors.append(f"{name}: unsupported schema_version={meta['schema_version']!r} (expected 'utq.v1')")
-    if "format" in meta and str(meta["format"]).strip() != "utq.v1":
-        errors.append(f"{name}: unsupported format={meta['format']!r} (expected 'utq.v1')")
+    if "format" in meta:
+        fmt_val = str(meta["format"]).strip()
+        if fmt_val != "utq.v1" and (strict_utq or fmt_val not in ("pt", "np", "tf", "flax", "mlx", "paddle")):
+            errors.append(f"{name}: unsupported format={meta['format']!r} (expected 'utq.v1')")
     if "format_version" in meta:
         try:
             if parse_strict_int(meta["format_version"]) != 1:

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import resource
+import shlex
+import shutil
 import sys
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -285,11 +288,34 @@ def restore_layer_weights_inplace(layer_mod: Any, saved_snapshots: Mapping[str, 
                 p.copy_(snap.to(device=p.device, dtype=p.dtype))
 
 
+def _safe_find_spec(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+
+
+def _has_triton_c_compiler() -> bool:
+    raw_cc = os.environ.get("CC", "").strip()
+    if raw_cc:
+        try:
+            head = shlex.split(raw_cc)[0]
+        except ValueError:
+            head = raw_cc
+        if head and ((os.path.isfile(head) and os.access(head, os.X_OK)) or shutil.which(head)):
+            return True
+    return any(shutil.which(c) is not None for c in ("gcc", "clang", "cc"))
+
+
 def detect_fast_gdn_kernels() -> dict[str, bool]:
-    """Auto-detect optional fast Gated DeltaNet kernels (`causal_conv1d`, `fla`) with zero hard deps."""
+    """Auto-detect optional fast Gated DeltaNet kernels (`causal_conv1d`, `fla.ops`, `einops`, C compiler)."""
+    fla_ok = _safe_find_spec("fla.ops.gated_delta_rule") and _safe_find_spec("einops")
+    cc_ok = _has_triton_c_compiler()
     return {
-        "causal_conv1d": importlib.util.find_spec("causal_conv1d") is not None,
-        "fla": importlib.util.find_spec("fla") is not None,
+        "causal_conv1d": _safe_find_spec("causal_conv1d"),
+        "fla": fla_ok,
+        "triton_c_compiler": cc_ok,
+        "fla_ready": bool(fla_ok and cc_ok),
     }
 
 

@@ -10,13 +10,10 @@ import struct
 from typing import Any
 
 from .._core.compat import shard_compat_fingerprint
-from .._core.paths import read_safetensors_header, write_json_atomic
-from ..pack import (
-    UTQ_STATS_SCHEMA,
-    encode_f16_b64,
-)
+from .._core.paths import read_safetensors_header
+from ..pack import encode_f16_b64
+from ..pack.stats import emit_shard_stats
 from ._rate_compat import (
-    validate_stats_doc_compat as validate_stats_doc,
     verify_shard_compat as verify_utq_safetensors,
 )
 
@@ -171,36 +168,6 @@ def _compute_diff_metrics_torch(
     return h_errs, snrs, norm2s
 
 
-def emit_shard_stats(
-    out_path: str | pathlib.Path,
-    *,
-    base_model: str,
-    compat_fingerprint: str,
-    layers: dict[str, dict[str, Any]],
-    rate_x2: int | None = None,
-    codebook_id: int | None = None,
-    metric_source: str = "encoder_measurement",
-    device: str | None = None,
-) -> dict[str, Any]:
-    """Validate and atomically write a `utq.stats.v1` sidecar (`utq_stats.json`)."""
-    doc: dict[str, Any] = {
-        "schema_version": UTQ_STATS_SCHEMA,
-        "base_model": str(base_model),
-        "compat_fingerprint": str(compat_fingerprint),
-        "metric_source": str(metric_source),
-        "layers": layers,
-    }
-    if rate_x2 is not None:
-        doc["bpw_x2"] = int(rate_x2)
-    if codebook_id is not None:
-        doc["codebook_id"] = int(codebook_id)
-    if device:
-        doc["device"] = str(device)
-    validate_stats_doc(doc)
-    write_json_atomic(pathlib.Path(out_path), doc)
-    return doc
-
-
 def compute_source_stats(
     source_dir: str | pathlib.Path,
     *,
@@ -325,7 +292,7 @@ def compute_source_stats(
             else:
                 norm2s = _read_srow_energy_per_expert(sp, pfx, hdr, data_start)
                 # Analytic rate-distortion proxy scaled by per-expert row energy
-                scale_err = 2.0 ** (-(rx2 * 0.5))
+                scale_err = 2.0 ** (-rx2)
                 h_errs = [scale_err * max(1e-6, v) for v in norm2s]
                 snrs = [min(60.0, 3.0 * rx2 + 2.0) for _ in range(e_dim)]
 

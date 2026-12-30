@@ -2,6 +2,7 @@
 """UTQ Hugging Face quantizer core tests."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import pathlib
@@ -261,6 +262,41 @@ class TestUtqHfQuantizerCore(unittest.TestCase):
             self.assertIn("utq_config.json", str(ctx_snap.exception))
             self.assertEqual(calls, [], "Must not silently call snapshot_download when checkpoint_files is set")
 
+    def test_attention_output_projection(self) -> None:
+        import utq.hf as hfq
+
+        tf5_mods, _, _ = _make_mock_transformers(version="5.25.1")
+        torch, hf = _make_mock_torch_and_utq_hf()
+        nn = torch.nn
+        patched = {**tf5_mods, "torch": torch, "torch.nn": nn, "utq.hf": hf}
+        with mock.patch.dict(sys.modules, patched), tempfile.TemporaryDirectory() as td:
+            cfg_cls, quant_cls = hfq.register()
+            root, _ = _build_synthetic_utq_checkpoint(
+                pathlib.Path(td), with_embed=False, with_bias=False, dense_prefix="model.layers.0.self_attn.out_proj",
+            )
+            special = nn.modules.linear.NonDynamicallyQuantizableLinear
+            for parent, projection in ((nn.MultiheadAttention, special), (nn.MultiheadAttention, nn.Linear),
+                                       (nn.Module, special), (nn.Module, nn.Linear)):
+                with self.subTest(parent=parent, projection=projection):
+                    model = nn.Module()
+                    model.config = types.SimpleNamespace(_name_or_path=str(root), dtype="bfloat16")
+                    model.model = nn.Module()
+                    model.model.layers = nn.Module()
+                    layer = nn.Module()
+                    setattr(model.model.layers, "0", layer)
+                    layer.self_attn = parent()
+                    original = layer.self_attn.out_proj = projection(128, 64)
+                    quantizer = quant_cls(cfg_cls(), pre_quantized=True)
+                    if parent is nn.Module and projection is nn.Linear:
+                        quantizer.preprocess_model(model, device_map={"": "cuda:0"})
+                        self.assertIsInstance(layer.self_attn.out_proj, hf.UTQLinear)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "MultiheadAttention.*out_proj.weight"):
+                            quantizer.preprocess_model(model, device_map={"": "cuda:0"})
+                        self.assertIs(layer.self_attn.out_proj, original)
+                        self.assertEqual(quantizer._cuda_runtime.loaded_dense, [])
+            hfq.unregister()
+
     def test_mocked_transformers_v5_native_cuda_flow_device_guards_and_class_tied_keys_intact(self) -> None:
         import utq.hf as hfq
 
@@ -336,6 +372,13 @@ class TestUtqHfQuantizerCore(unittest.TestCase):
             model.model._modules["layers"] = model.model.layers
             model.model.norm = _MockNorm(128)
             model.lm_head = _MockLinear(128, 64, bias=False)
+
+            invalid = copy.deepcopy(model)
+            target = getattr(invalid.model.layers, "0").self_attn
+            target.q_proj = _MockEmbedding(64, 128)
+            with self.assertRaisesRegex(ValueError, "dense.*nn.Embedding"):
+                auto_q_map["utq"](qcfg, pre_quantized=True).preprocess_model(invalid, device_map={"": "cuda:0"})
+            self.assertIsInstance(target.q_proj, _MockEmbedding)
 
             quantizer.preprocess_model(model, device_map={"": "cuda:0"})
             self.assertIsInstance(layer0.self_attn.q_proj, fake_utq_hf.UTQLinear)

@@ -29,6 +29,7 @@ from ..pack.index_schemas import budget_component_warnings
 from .cmd_index_ops import (
     _cmd_index_build,
     _cmd_index_stats,
+    _cmd_index_tune,
     _cmd_index_verify,
     _cmd_search,
     _cmd_trace_router,
@@ -135,7 +136,8 @@ def _validate_source_plan_args(
         or (bool(local_ckpt) and raw_gran in (None, "expert"))
         or any(
             getattr(args, a, None) is not None
-            for a in ("target_bytes", "fixed_non_routed_bytes", "tie_mode", "max_k", "rare_prior")
+            for a in ("target_bytes", "fixed_non_routed_bytes", "tie_mode", "max_k", "rare_prior",
+                      "role_weights", "protect_early_layers", "traffic_power")
         )
     )
     n_budgets = sum(x is not None for x in (target_bytes, target_gib_raw, dev_mem_gib))
@@ -241,6 +243,8 @@ def _run_source_plan(
 
     rprof: dict[str, Any] | None = None
     rp_path = getattr(args, "router_profile", None)
+    from ..index._defaults import planner_options
+
     if rp_path:
         rprof = json.loads(pathlib.Path(rp_path).expanduser().read_text(encoding="utf-8"))
 
@@ -262,7 +266,7 @@ def _run_source_plan(
             auto_discover_donors=bool(getattr(args, "joint_dense", False)),
             fixed_non_routed_bytes=int(getattr(args, "fixed_non_routed_bytes", 0) or 0),
             tie_mode=str(getattr(args, "tie_mode", None) or "gu"),
-            max_k=int(getattr(args, "max_k", None) or 2),
+            **planner_options(args),
             max_rates=getattr(args, "max_rates", None),
             domain=domain,
             router_profile=rprof,
@@ -271,7 +275,6 @@ def _run_source_plan(
             max_rate_x2=max_rx2,
             kv_gib=kv_gib,
             fixed_overhead_gib=fixed_ov_gib,
-            rare_prior=float(getattr(args, "rare_prior", 0.0) or 0.0),
             allow_cross_author=allow_cross,
             allow_local=not is_remote,
             on_progress=on_progress,
@@ -295,7 +298,7 @@ def _run_source_plan(
             target_gib=target_gib,
             fixed_non_routed_bytes=int(getattr(args, "fixed_non_routed_bytes", 0) or 0),
             tie_mode=str(getattr(args, "tie_mode", None) or "gu"),
-            max_k=int(getattr(args, "max_k", None) or 2),
+            **planner_options(args),
             domain=domain,
             router_profile=rprof,
             components=comp_ov or None,
@@ -303,7 +306,6 @@ def _run_source_plan(
             max_rate_x2=max_rx2,
             kv_gib=kv_gib,
             fixed_overhead_gib=fixed_ov_gib,
-            rare_prior=float(getattr(args, "rare_prior", 0.0) or 0.0),
             allow_cross_author=allow_cross,
             allow_local=not is_remote,
             dense_carrier_dir=getattr(args, "dense_carrier", None),
@@ -432,7 +434,8 @@ def _cmd_mix(args: argparse.Namespace) -> int:
                 ("--tensor-parallel-size", "tensor_parallel_size"), ("--kv-cache-dtype", "kv_cache_dtype"),
                 ("--gpu-memory-utilization", "gpu_memory_utilization"), ("--reserve-gib", "reserve_gib"),
                 ("--fixed-non-routed-bytes", "fixed_non_routed_bytes"), ("--tie-mode", "tie_mode"),
-                ("--max-k", "max_k"), ("--rare-prior", "rare_prior"), ("--kv-gib", "kv_gib"),
+                ("--role-weights", "role_weights"), ("--protect-early-layers", "protect_early_layers"),
+                ("--traffic-power", "traffic_power"), ("--max-k", "max_k"), ("--rare-prior", "rare_prior"), ("--kv-gib", "kv_gib"),
                 ("--fixed-overhead-gib", "fixed_overhead_gib"), ("--granularity", "granularity"),
                 ("--domain", "domain"), ("--router-profile", "router_profile"),
                 ("--min-bpw", "min_bpw"), ("--max-bpw", "max_bpw"), ("--max-rates", "max_rates"),
@@ -581,6 +584,7 @@ __all__ = [
     "_cmd_index_plan",
     "_cmd_index_stats",
     "_cmd_index_verify",
+    "_cmd_index_tune",
     "_cmd_mix",
     "_cmd_plan_source",
     "_cmd_search",

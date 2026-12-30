@@ -9,10 +9,12 @@ from typing import Any, Iterable
 
 from .._core.discovery import config_num_hidden_layers, discover_layer_prefix, has_moe_layer
 from .._core.model_specs import (
+    LAYER_PREFIX_PATTERNS,
     LM_HEAD_PREFIXES,
     read_config_tie_word_embeddings,
     resolve_tied_word_embeddings,
 )
+from .._core.nemochonk import is_nemochonk_model_dir, nemochonk_prefixes
 from .._core.overlay import base_manifest_sha256
 from .._core.paths import (
     assert_contained_file,
@@ -25,11 +27,19 @@ from .._core.shard import (
     layer_weight_content_fingerprint,
     tensor_weight_content_fingerprint,
 )
+from .._core.target_coverage import (
+    has_source,
+    read_source_index,
+    require_exact,
+    select_unindexed_safetensors,
+    selected_targets,
+)
 from .constants import (
     canonical_equivalent_encoder_tag,
     default_codebook_for_bpw_x2,
     encoder_tags_equivalent,
 )
+from .index_schemas import validate_recipe_doc
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -75,6 +85,8 @@ def _cleanup_stale_ple_artifacts(
 _CORE_CONSISTENCY_KEYS: tuple[str, ...] = ("model_dir_name", "model_fingerprint", "encoder_tag")
 _LAYER_CONSISTENCY_KEYS: tuple[str, ...] = (
     "scope",
+    "exclude_proj",
+    "quant_mode",
     "block_ldl",
     "damp",
     "shrink_alpha",
@@ -122,6 +134,8 @@ def _scan_finalize_shards(
 
 def _enforce_shard_metadata_consistency(
     utq_shard_records: list[tuple[str, dict[str, Any], int | None]],
+    *,
+    is_mix: bool = False,
 ) -> dict[str, Any]:
     """Verify cross-shard metadata consistency and return `inferred_meta`."""
     inferred_meta: dict[str, Any] = {}
@@ -152,14 +166,19 @@ def _enforce_shard_metadata_consistency(
                 if v != first_v:
                     raise ValueError(
                         f"Inconsistent shard metadata for {mk!r}: {first_sn} has {first_v!r}, "
-                        f"but {sn} has {v!r}"
+                        f"but {sn} has {v!r}. Regenerate the affected shards with one encoder build."
                     )
             inferred_meta[mk] = first_v
 
     all_group = [(sn, m) for sn, m, _ in utq_shard_records]
     layer_group = [(sn, m) for sn, m, lid in utq_shard_records if lid is not None]
     _check(all_group, _CORE_CONSISTENCY_KEYS)
-    _check(layer_group if layer_group else all_group, _LAYER_CONSISTENCY_KEYS)
+    layer_keys = (
+        tuple(k for k in _LAYER_CONSISTENCY_KEYS if k not in ("exclude_proj", "quant_mode"))
+        if is_mix
+        else _LAYER_CONSISTENCY_KEYS
+    )
+    _check(layer_group if layer_group else all_group, layer_keys)
     return inferred_meta
 
 
@@ -291,6 +310,56 @@ def _validate_base_identity(
     return base_hdr_sha
 
 
+def _source_prefixes(root, plan, metadata, layers, mode):
+    """Only reconstruct a selection when the plan or layer shards identify the conversion settings."""
+    params = plan.get("convert_params") or {}
+    scope = metadata.get("scope") or plan.get("scope")
+    if not ({"exclude_proj", "mode"} & params.keys() or {"exclude_proj", "quant_mode"} & metadata.keys()):
+        return None
+    if not scope or not has_source(root):
+        return None
+    excluded = json.loads(metadata.get("exclude_proj", "[]"))
+    if not isinstance(excluded, list) or not all(isinstance(p, str) for p in excluded):
+        raise ValueError("Invalid exclude_proj shard metadata")
+    quant_mode = params.get("mode") or metadata.get("quant_mode") or mode or "standard"
+    if quant_mode not in ("standard", "sequential") or metadata.get("quant_mode", quant_mode) != quant_mode:
+        raise ValueError(f"Invalid or conflicting quant_mode {quant_mode!r}")
+    if "exclude_proj" in params:
+        planned = params["exclude_proj"] or []
+        if isinstance(planned, str):
+            planned = [p.strip() for p in planned.split(",") if p.strip()]
+        if not isinstance(planned, list) or not all(isinstance(p, str) for p in planned):
+            raise ValueError("Invalid plan exclude_proj")
+        defaults = {"linear_attn.out_proj"} if quant_mode == "sequential" else set()
+        if "exclude_proj" in metadata and set(planned) - defaults != set(excluded) - defaults:
+            raise ValueError("Plan exclude_proj conflicts with shard metadata")
+        excluded = planned
+    if is_nemochonk_model_dir(root):
+        owners, shards = read_source_index(root, consolidated=True)
+
+        def meta(key):
+            info = shards[owners[key]][key]
+            return info["dtype"], info["shape"]
+
+        return nemochonk_prefixes(owners, meta, scope, excluded, layers)
+    rows = selected_targets(root, scope, layers, excluded, mode=quant_mode)
+    return {lid: [t.prefix for t in ts] for lid, ts in rows.items()}
+
+
+def _is_valid_mix_finalize(odir: pathlib.Path, extra_config: dict[str, Any] | None) -> bool:
+    """True only for mix runs with explicit recipe_sha256 or a contained valid utq_recipe.json."""
+    if bool((extra_config or {}).get("recipe_sha256")):
+        return True
+    rec_p = assert_contained_file(odir, "utq_recipe.json", "finalize_utq_dir")
+    if rec_p is None:
+        return False
+    try:
+        validate_recipe_doc(json.loads(rec_p.read_text(encoding="utf-8")), allow_local=True, allow_redacted=True)
+    except Exception:
+        return False
+    return True
+
+
 def _validate_completeness_and_plan(
     *,
     odir: pathlib.Path,
@@ -301,15 +370,53 @@ def _validate_completeness_and_plan(
     found_layer_ids: set[int],
     inferred_meta: dict[str, Any],
     layer_manifest: dict[str, Any],
+    expected_prefixes: dict[int, list[str]] | None = None,
+    emitted: dict[str, Any] | None = None,
+    shard_layers: dict[str, int | None] | None = None,
+    mode: str | None = None,
+    is_mix: bool = False,
+    shard_records: list[tuple[str, dict[str, Any], int | None]] | None = None,
 ) -> None:
     """Enforce layer completeness and plan rate/codebook match (fail closed)."""
+    mix_group_expected: dict[int, list[str]] = {}
+    mix_required_layers: set[int] | None = None
+    if is_mix and expected_prefixes is None and base_src_dir is not None and shard_records:
+        groups: dict[tuple[Any, Any, Any], list[int]] = {}
+        for _sn, meta, lid in shard_records:
+            if lid is None or not ({"exclude_proj", "quant_mode"} & meta.keys()):
+                continue
+            key = (meta.get("scope") or inferred_meta.get("scope"), meta.get("exclude_proj"), meta.get("quant_mode"))
+            groups.setdefault(key, []).append(lid)
+        full_sets: list[set[int]] = []
+        for (sc, ex_j, qm), lids in groups.items():
+            gmeta = {k: v for k, v in (("scope", sc), ("exclude_proj", ex_j), ("quant_mode", qm)) if v is not None}
+            gexp = _source_prefixes(base_src_dir, {}, gmeta, sorted(set(lids)), mode)
+            if gexp is not None:
+                mix_group_expected.update(gexp)
+            if expected_layers is None and not allow_partial and plan is None:
+                full = _source_prefixes(base_src_dir, {}, gmeta, None, mode)
+                if full is not None:
+                    full_sets.append(set(full))
+        if full_sets:
+            mix_required_layers = set.intersection(*full_sets)
+    elif not is_mix and expected_prefixes is None and base_src_dir is not None:
+        ids = sorted(found_layer_ids) if allow_partial else expected_layers
+        expected_prefixes = _source_prefixes(base_src_dir, plan or {}, inferred_meta, ids, mode)
+
     if expected_layers is not None:
         missing_exp = sorted(set(int(x) for x in expected_layers) - found_layer_ids)
         if missing_exp:
             raise ValueError(
                 f"Incomplete UTQ directory {odir}: missing {len(missing_exp)} expected layer shard(s): {missing_exp[:12]}"
             )
-    elif plan is None and not allow_partial and found_layer_ids:
+    elif mix_required_layers is not None:
+        missing_mix = sorted(mix_required_layers - found_layer_ids)
+        if missing_mix:
+            raise ValueError(
+                f"Incomplete UTQ directory {odir}: missing {len(missing_mix)} expected layer shard(s): "
+                f"{missing_mix[:12]} (pass --expected-layers or --allow-partial to override)"
+            )
+    elif expected_prefixes is None and plan is None and not allow_partial and found_layer_ids:
         lo_l, hi_l = min(found_layer_ids), max(found_layer_ids)
         gaps = sorted(set(range(lo_l, hi_l + 1)) - found_layer_ids)
         if gaps:
@@ -317,41 +424,56 @@ def _validate_completeness_and_plan(
                 f"Incomplete UTQ directory {odir}: missing interior layer shard(s) {gaps[:12]} "
                 f"within L{lo_l}..L{hi_l} (pass --expected-layers or --allow-partial to override)"
             )
-        if base_src_dir is not None:
+        # Dense exclusions can leave whole layers in source precision. Routed experts cannot be excluded.
+        if base_src_dir is not None and inferred_meta.get("scope") == "experts":
             cfg_p = assert_contained_file(base_src_dir, "config.json", "finalize_utq_dir")
-            mcfg: dict[str, Any] | None = None
-            if cfg_p is not None:
-                try:
-                    parsed_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-                    if isinstance(parsed_cfg, dict):
-                        mcfg = parsed_cfg
-                except Exception:
-                    mcfg = None
-            if inferred_meta.get("scope") == "experts":
-                shard_map = _scan_checkpoint_shard_keys(base_src_dir)
-                all_base_keys = {k for keys in shard_map.values() for k in keys}
-                if all_base_keys:
-                    lp, disc_lids = discover_layer_prefix(all_base_keys, max_layers=config_num_hidden_layers(mcfg))
-                    exp_moe_layers = {lid for lid in disc_lids if has_moe_layer(lp, lid, all_base_keys)}
-                    missing_moe = sorted(exp_moe_layers - found_layer_ids)
-                    if missing_moe:
-                        raise ValueError(
-                            f"Incomplete UTQ directory {odir} vs {base_src_dir.name} "
-                            f"({len(exp_moe_layers)} MoE layers): missing {len(missing_moe)} layer(s) "
-                            f"{missing_moe[:12]} (pass --expected-layers or --allow-partial to override)"
-                        )
-            elif mcfg is not None:
-                n_hl = mcfg.get("num_hidden_layers")
-                if n_hl is None and isinstance(mcfg.get("text_config"), dict):
-                    n_hl = mcfg["text_config"].get("num_hidden_layers")
-                if isinstance(n_hl, int) and n_hl > 0:
-                    missing_m = sorted(set(range(n_hl)) - found_layer_ids)
-                    if missing_m:
-                        raise ValueError(
-                            f"Incomplete UTQ directory {odir} vs config.json ({n_hl} layers): "
-                            f"missing {len(missing_m)} layer(s) {missing_m[:12]} "
-                            "(pass --expected-layers or --allow-partial to override)"
-                        )
+            mcfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p else {}
+            shard_map = _scan_checkpoint_shard_keys(base_src_dir)
+            keys = {k for group in shard_map.values() for k in group}
+            lp, lids = discover_layer_prefix(keys, max_layers=config_num_hidden_layers(mcfg))
+            moe = {lid for lid in lids if has_moe_layer(lp, lid, keys)}
+            missing = sorted(moe - found_layer_ids)
+            if missing:
+                raise ValueError(
+                    f"Incomplete UTQ directory {odir} vs {base_src_dir.name} "
+                    f"({len(moe)} MoE layers): missing {len(missing)} layer(s) "
+                    f"{missing[:12]} (pass --expected-layers or --allow-partial to override)"
+                )
+        elif base_src_dir is not None:
+            cfg_p = assert_contained_file(base_src_dir, "config.json", "finalize_utq_dir")
+            mcfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p else None
+            n_hl = mcfg.get("num_hidden_layers") if isinstance(mcfg, dict) else None
+            if n_hl is None and isinstance(mcfg, dict) and isinstance(mcfg.get("text_config"), dict):
+                n_hl = mcfg["text_config"].get("num_hidden_layers")
+            if isinstance(n_hl, int) and n_hl > 0:
+                missing_m = sorted(set(range(n_hl)) - found_layer_ids)
+                if missing_m:
+                    raise ValueError(
+                        f"Incomplete UTQ directory {odir} vs config.json ({n_hl} layers): "
+                        f"missing {len(missing_m)} layer(s) {missing_m[:12]} "
+                        "(pass --expected-layers or --allow-partial to override)"
+                    )
+
+    if expected_prefixes is not None or mix_group_expected:
+        checked = expected_prefixes if expected_prefixes is not None else mix_group_expected
+        if expected_prefixes is not None:
+            require_exact(list(expected_prefixes), list(found_layer_ids), "finalized layers")
+        by_layer = {lid: [] for lid in checked}
+        if emitted is not None and shard_layers is not None:
+            for prefix, rec in emitted.items():
+                owner = shard_layers[rec["shard"]]
+                if owner is not None:
+                    if owner in by_layer:
+                        by_layer[owner].append(prefix)
+                elif expected_prefixes is not None and any(
+                    pattern.match(prefix) for _, pattern in LAYER_PREFIX_PATTERNS
+                ):
+                    raise ValueError(f"Decoder projection {prefix} in a shard without a layer index")
+        else:
+            for lid in by_layer:
+                by_layer[lid] = list(layer_manifest[str(lid)].get("projection_bpw_x2", {}))
+        for lid, names in checked.items():
+            require_exact(names, by_layer[lid], f"finalized layer {lid}")
 
     if plan is not None:
         plan_layers = plan.get("layers") or {}
@@ -375,6 +497,7 @@ def _validate_completeness_and_plan(
             got_pr = lm.get("projection_bpw_x2", {})
             got_pc = lm.get("projection_codebooks", {})
             if isinstance(linfo.get("projections"), dict):
+                require_exact(list(linfo["projections"]), list(got_pr), f"finalized plan layer {lstr}")
                 for pfx, pinfo in linfo["projections"].items():
                     if pfx not in got_pr:
                         raise ValueError(f"Plan projection {pfx!r} missing from finalized shard {lm['shard']}")
@@ -424,8 +547,8 @@ def _infer_embedding_tied_weights(
             except Exception:
                 pass
         else:
-            for bsp in sorted(base_src_dir.glob("*.safetensors")):
-                safe_bsp = require_safe_rel_path(base_src_dir, bsp.name, "finalize_utq_dir")
+            for sname in select_unindexed_safetensors(base_src_dir):
+                safe_bsp = require_safe_rel_path(base_src_dir, sname, "finalize_utq_dir")
                 try:
                     bhdr, _, _ = read_safetensors_header(safe_bsp)
                     if any(f"{hp}.weight" in bhdr for hp in LM_HEAD_PREFIXES):

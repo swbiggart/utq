@@ -18,11 +18,14 @@ from .publish import publish_recipe_to_hf
 from .search import format_search_table, search_utq_models
 from .stats import compute_source_stats, emit_shard_stats
 from .trace import collect_router_stats_from_tensors, trace_router_profile
+from .tune import TuneConfig, TuneUsageError, tune_index
 
 __all__ = [
     "AuxDonorSpec",
     "DenseDonorSpec",
     "MixHorizonTUI",
+    "TuneConfig",
+    "TuneUsageError",
     "build_utq_index",
     "collect_router_stats_from_tensors",
     "compute_recipe_rate_histogram",
@@ -42,6 +45,7 @@ __all__ = [
     "publish_recipe_to_hf",
     "search_utq_models",
     "trace_router_profile",
+    "tune_index",
     "valid_mix_bpw_codebook",
     "verify_recipe_can_fuse_gu",
     "verify_utq_index",

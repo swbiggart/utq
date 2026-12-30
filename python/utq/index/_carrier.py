@@ -8,7 +8,7 @@ import pathlib
 import tempfile
 from typing import Any
 
-from .._core.compat import check_sources_compatible, shard_compat_fingerprint_from_header
+from .._core.compat import check_sources_compatible, is_moe_shard_header, shard_compat_fingerprint_from_header
 from .._core.paths import (
     assert_safe_output_file,
     read_safetensors_header,
@@ -40,6 +40,47 @@ def _local_source_live_sha(source: dict[str, Any], lkey: str) -> str | None:
     return _sha256_file(p)
 
 
+def _check_carrier_compatibility(carrier: dict, donor: dict, path: str, layer: str) -> None:
+    from ..pack.constants import encoder_tags_equivalent
+
+    cm = dict(carrier.get("__metadata__") or {})
+    dm = dict(donor.get("__metadata__") or {})
+    label = f"moe_donor:L{layer}"
+    split = cm.get("scope") == "dense" and dm.get("scope") == "experts"
+    if split:
+        if is_moe_shard_header(carrier) or not is_moe_shard_header(donor):
+            raise ValueError(f"{path}: incompatible dense/expert geometry")
+        if not any(k.endswith(".trellis") and len(v["shape"]) == 3 for k, v in carrier.items()):
+            raise ValueError(f"{path}: no dense projections")
+        for header in (carrier, donor):
+            for key, tensor in header.items():
+                suffix = key.rsplit(".", 1)[-1]
+                expected = {"trellis": "U32", "trellis_flat": "U32", "scales": "F32", "signs": "U32"}.get(suffix)
+                if expected and tensor.get("dtype") != expected:
+                    raise ValueError(f"{path}: incompatible tensor dtype for {key}, expected {expected}")
+        # Their projection sets are disjoint. Compare only the common model
+        # identity through the same fingerprint function, then check layer provenance.
+        carrier, donor = {"__metadata__": cm}, {"__metadata__": dm}
+    c_fp = shard_compat_fingerprint_from_header(carrier, ctx=path)
+    r_fp = shard_compat_fingerprint_from_header(donor, ctx=label)
+    if c_fp != r_fp:
+        raise ValueError(f"Dense carrier {path} compat_fingerprint={c_fp!r} disagrees with MoE donor {r_fp!r}")
+    if cm.get("scope") in ("all", "dense") and dm.get("scope") == "experts":
+        dm["scope"] = cm["scope"]
+    check_sources_compatible([(path, cm), (label, dm)], require_weight_fp=split)
+    for key in ("format", "format_version", "mul_const", "bit_order", "dtype", "weight_dtype",
+                "signs_dtype", "layout", "trellis_layout", "tile_shape", "scale_factor", "hadamard_block",
+                "rot_out", "tail_bite", "source_dtype", "torch_dtype", "utq_layout", "utq_abi_version"):
+        c_val, d_val = cm.get(key), dm.get(key)
+        if key == "scale_factor":
+            c_val = "128.0" if c_val is None else c_val
+            d_val = "128.0" if d_val is None else d_val
+        if c_val != d_val:
+            raise ValueError(f"{path}: incompatible {key} for {label}")
+    if split and not encoder_tags_equivalent([cm.get("encoder_tag"), dm.get("encoder_tag")]):
+        raise ValueError(f"{path}: incompatible encoder_tag for {label}")
+
+
 def _append_dense_carrier_layer(
     dense_carrier_dir: pathlib.Path,
     shard_name: str,
@@ -68,17 +109,7 @@ def _append_dense_carrier_layer(
     c_hdr, c_dstart, _ = read_safetensors_header(c_path)
     c_meta = dict(c_hdr.get("__metadata__", {}) or {})
     if ref_hdr is not None:
-        c_fp = shard_compat_fingerprint_from_header(c_hdr, ctx=str(c_path))
-        r_fp = shard_compat_fingerprint_from_header(ref_hdr, ctx=f"moe_donor:L{lkey}")
-        if not c_fp or not r_fp or c_fp != r_fp:
-            raise ValueError(
-                f"Dense carrier {c_path} compat_fingerprint={c_fp!r} disagrees with MoE donor {r_fp!r}"
-            )
-        r_meta = dict(ref_hdr.get("__metadata__", {}) or {})
-        c_check = dict(c_meta)
-        if c_check.get("scope") == "all" and r_meta.get("scope") == "experts":
-            r_meta["scope"] = "all"
-        check_sources_compatible([(str(c_path), c_check), (f"moe_donor:L{lkey}", r_meta)], require_weight_fp=False)
+        _check_carrier_compatibility(c_hdr, ref_hdr, str(c_path), lkey)
     c_cb_map = json.loads(c_meta.get("codebook_map_json", "{}"))
     c_rate_map = json.loads(c_meta.get("bpw_x2_map_json", "{}"))
     c_su_al = json.loads(c_meta.get("signs_alias_json", "{}"))

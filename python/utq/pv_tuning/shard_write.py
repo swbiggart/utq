@@ -97,7 +97,7 @@ def copy_non_layer_checkpoint_files(src_dir: pathlib.Path, dst_dir: pathlib.Path
     copied: list[str] = []
     dst_dir.mkdir(parents=True, exist_ok=True)
     for item in sorted(src_dir.iterdir()):
-        if item.is_file() and not _LAYER_SHARD_RE.fullmatch(item.name):
+        if item.is_file() and not _LAYER_SHARD_RE.fullmatch(item.name) and item.name != "utq_stats.json":
             dst_p = dst_dir / item.name
             if item.name.startswith("ple-donor-") and item.name.endswith(".safetensors"):
                 try:

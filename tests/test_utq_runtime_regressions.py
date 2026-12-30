@@ -145,8 +145,8 @@ class TestQuantizePipelineCodebookResolution(unittest.TestCase):
         write_aligned_safetensors_streaming(
             model_dir / "model.safetensors",
             [
-                TensorWriteSpec("model.layers.0.self_attn.q_proj.weight", "F32", (32, 128), q_raw),
-                TensorWriteSpec("model.layers.0.mlp.gate_proj.weight", "F32", (64, 128), g_raw),
+                TensorWriteSpec("model.layers.0.self_attn.o_proj.weight", "F32", (32, 128), q_raw),
+                TensorWriteSpec("model.layers.0.mlp.down_proj.weight", "F32", (64, 128), g_raw),
             ],
             metadata={"format": "pt"},
         )
@@ -243,8 +243,8 @@ class TestQuantizePipelineCodebookResolution(unittest.TestCase):
             mdir = root / "tiny_dense"
             self._build_tiny_dense_model(mdir)
 
-            q_pfx = "model.layers.0.self_attn.q_proj"
-            g_pfx = "model.layers.0.mlp.gate_proj"
+            q_pfx = "model.layers.0.self_attn.o_proj"
+            g_pfx = "model.layers.0.mlp.down_proj"
 
             plan_default = {
                 "schema_version": "utq.plan.v1",
@@ -284,8 +284,8 @@ class TestQuantizePipelineCodebookResolution(unittest.TestCase):
             mdir = root / "tiny_dense"
             self._build_tiny_dense_model(mdir)
 
-            q_pfx = "model.layers.0.self_attn.q_proj"
-            g_pfx = "model.layers.0.mlp.gate_proj"
+            q_pfx = "model.layers.0.self_attn.o_proj"
+            g_pfx = "model.layers.0.mlp.down_proj"
 
             calls_none, meta_none = self._run_mocked_quantize(
                 mdir,
@@ -385,8 +385,9 @@ class TestHfLoadTrustRemoteCodeForwarding(unittest.TestCase):
             prefer_causal_lm: bool = False,
             trust_remote_code: bool = False,
             local_files_only: bool = False,
+            text_only: bool | None = None,
         ) -> Any:
-            del prefer_causal_lm
+            del prefer_causal_lm, text_only
             recorded.append((bool(trust_remote_code), bool(local_files_only)))
             raise _SentinelStop("captured")
 

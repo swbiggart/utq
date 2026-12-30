@@ -15,6 +15,7 @@ if str(UTQ_PY) not in sys.path:
     sys.path.insert(0, str(UTQ_PY))
 
 from utq._native_mlx import load_mlx_shader  # noqa: E402
+from utq_mlx_fixtures import HAS_MLX  # noqa: E402
 
 
 def _shared_gu_src(cb_id: int, rate_x2: int, sk: int) -> str:
@@ -26,7 +27,7 @@ def _shared_gu_src(cb_id: int, rate_x2: int, sk: int) -> str:
         args.append(f"uint {n} [[{n}]]")
     return (
         f"kernel void sh_gu_{cb_id}_{rate_x2}_{sk}({', '.join(args)}) {{\n"
-        f"constexpr int CB_ID={cb_id}, RATE_X2={rate_x2}, SK={sk};\n"
+        f"constexpr int CB_ID={cb_id}, RATE_X2={rate_x2}, SK={sk}, H=2048, I=512;\n"
         + load_mlx_shader("_UTQ_MLX_SHARED_GU_SRC")
         + "\n}\n"
     )
@@ -41,7 +42,7 @@ def _shared_dn_src(cb_id: int, rate_x2: int, sk: int) -> str:
         args.append(f"uint {n} [[{n}]]")
     return (
         f"kernel void sh_dn_{cb_id}_{rate_x2}_{sk}({', '.join(args)}) {{\n"
-        f"constexpr int CB_ID={cb_id}, RATE_X2={rate_x2}, SK={sk};\n"
+        f"constexpr int CB_ID={cb_id}, RATE_X2={rate_x2}, SK={sk}, H=2048, I=512, TOPK=8;\n"
         + load_mlx_shader("_UTQ_MLX_SHARED_DN_COMBINE_SRC")
         + "\n}\n"
     )
@@ -72,6 +73,41 @@ class TestSharedExpertCompile(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("mlx") is not None, "requires mlx")
 class TestSharedExpertLiveParity(unittest.TestCase):
+    @unittest.skipUnless(HAS_MLX, "requires opt-in MLX Metal")
+    def test_shared_activation_probe_across_scales(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from utq.mlx import UTQMLXLinear
+        from utq.mlx.layout import transcode_to_lane_major
+        from utq.mlx.shared_expert import SharedExpertPlan, _probe_matches
+
+        mx.random.seed(37)
+        signs = mx.zeros((8,), dtype=mx.uint32)
+
+        def linear(scale):
+            tr = mx.random.randint(0, 1 << 30, (8, 32, 24), dtype=mx.uint32)
+            return UTQMLXLinear(transcode_to_lane_major(tr), mx.full((256,), scale), signs, 0, layout="lane_major")
+
+        class Shared(nn.Module):
+            def __call__(self, x):
+                return self.down_proj(self.activation(self.gate_proj(x)) * self.up_proj(x))
+
+        for scale in (0.001, 0.01, 0.1):
+            block = nn.Module()
+            block.shared_expert = sh = Shared()
+            sh.gate_proj, sh.up_proj, sh.down_proj = (linear(scale) for _ in range(3))
+            block.shared_expert_gate = nn.Linear(256, 1, bias=False)
+            block.shared_expert_gate.weight = mx.zeros((1, 256), dtype=mx.bfloat16)
+            plan = SharedExpertPlan(block, UTQMLXLinear, nn.Linear)
+            sh.activation = nn.silu
+            plan.verify(block)
+            ref = mx.full((256,), scale)
+            self.assertFalse(_probe_matches(mx, ref * 1.05, ref))
+            for activation in (nn.gelu, nn.relu):
+                sh.activation = activation
+                with self.subTest(scale=scale, fn=activation), self.assertRaisesRegex(ValueError, "shared term"):
+                    plan.verify(block)
+
     def test_fused_shared_expert_verify_and_row_invariance(self) -> None:
         import mlx.core as mx
         import mlx.nn as nn
@@ -117,6 +153,36 @@ class TestSharedExpertLiveParity(unittest.TestCase):
         plan = SharedExpertPlan(blk, UTQMLXLinear, nn.Linear)
         self.assertTrue(plan.matches(blk))
         plan.verify(blk)
+
+        other = _Block()
+        other.top_k = 3
+        other.shared_expert_gate = nn.Linear(384, 1, bias=False)
+        other.shared_expert_gate.weight = mx.full((1, 384), 0.001, dtype=mx.bfloat16)
+        other.shared_expert.gate_proj = _mk_lin(256, 384, su_in[:12])
+        other.shared_expert.up_proj = _mk_lin(256, 384, other.shared_expert.gate_proj.s_u)
+        other.shared_expert.down_proj = _mk_lin(384, 256, su_dn[:8])
+        alternate = SharedExpertPlan(other, UTQMLXLinear, nn.Linear)
+        self.assertNotEqual(plan.template, alternate.template)
+        alternate.verify(other)
+        other.top_k = 4
+        self.assertFalse(alternate.matches(other))
+
+        if importlib.util.find_spec("mlx_lm") is not None:
+            from types import SimpleNamespace
+            from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
+            from utq.mlx.shared_expert import install_shared_experts
+
+            args = SimpleNamespace(hidden_size=384, moe_intermediate_size=256, shared_expert_intermediate_size=256,
+                                   num_experts=4, num_experts_per_tok=3, norm_topk_prob=True)
+            block = Qwen3NextSparseMoeBlock(args)
+            block.set_dtype(mx.bfloat16)
+            block.shared_expert, block.shared_expert_gate = other.shared_expert, other.shared_expert_gate
+            block.eval()
+            model = SimpleNamespace(layers=[SimpleNamespace(mlp=block)])
+            x = mx.random.normal((1, 1, 384), dtype=mx.bfloat16)
+            expected = block(x)
+            self.assertEqual(install_shared_experts(model, UTQMLXLinear, nn.Linear), 1)
+            self.assertTrue(mx.allclose(block(x), expected, rtol=2e-2, atol=2e-2).item())
 
         # Reject padded physical K != 2048 and shortened s_row
         tw_pad = transcode_to_lane_major(

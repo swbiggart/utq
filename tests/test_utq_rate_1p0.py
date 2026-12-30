@@ -504,7 +504,7 @@ class TestUtqRate1p0(unittest.TestCase):
             metal_encoder_source_tag,
         )
         from utq._core.env import temporary_env
-        from utq.pack.constants import UTQ_EQUIVALENT_ENCODER_TAG_GROUPS
+        from utq.pack.constants import UTQ_EQUIVALENT_ENCODER_TAG_GROUPS, encoder_tags_equivalent
 
         pkg_dir = UTQ_ROOT / "python" / "utq"
         reg_path = (pkg_dir / "pack" / "equivalent_encoder_tags.json").resolve()
@@ -514,8 +514,16 @@ class TestUtqRate1p0(unittest.TestCase):
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
             c_tag = cuda_encoder_source_tag(pkg_dir, UTQ_ROOT)
             m_tag = metal_encoder_source_tag(pkg_dir, UTQ_ROOT)
-        self.assertIn(c_tag, UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0])
-        self.assertIn(m_tag, UTQ_EQUIVALENT_ENCODER_TAG_GROUPS[0])
+        groups = UTQ_EQUIVALENT_ENCODER_TAG_GROUPS
+        self.assertEqual((c_tag, m_tag), ("185d710a87e2", "metal_5f0a3ee9b97a"))
+        self.assertEqual(len(groups), 3)
+        for group, prior, previous, last, release, current in (
+            (groups[1], "06690f57d415", "3b6aa7e69e72", "ed55de902003", "7ee658cfb9d0", c_tag),
+            (groups[2], "metal_9c4152df5267", "metal_70f617b78418", "metal_8aac8fe2d36d", "metal_e7fff7fd1eb8", m_tag),
+        ):
+            self.assertNotIn(current, groups[0])
+            self.assertEqual(group[:5], (prior, previous, last, release, current))
+        self.assertFalse(encoder_tags_equivalent([c_tag, m_tag]))
 
     def test_empirical_1p0_custom_curve_and_per_backend_canonical_tag(self) -> None:
         from utq.allocate.planner import plan_allocation_from_headers
@@ -530,7 +538,7 @@ class TestUtqRate1p0(unittest.TestCase):
             resolve_distortion_curve(custom_curve=legacy_curve, min_rx2=2)
 
         hdrs = {
-            "model.layers.0.mlp.gate_proj.weight": ("BF16", [128, 256], 128 * 256 * 2),
+            "model.layers.0.mlp.gate_up_proj.weight": ("BF16", [128, 256], 128 * 256 * 2),
             "model.layers.0.mlp.down_proj.weight": ("BF16", [256, 128], 256 * 128 * 2),
         }
         plan = plan_allocation_from_headers(

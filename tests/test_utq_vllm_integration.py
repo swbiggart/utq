@@ -220,7 +220,7 @@ class TestUtqVllmIntegration(unittest.TestCase):
                 vemb_hf_tied = VocabParallelEmbedding(64, 128, disable_tp=True, params_dtype=torch.bfloat16)
             self.assertIsInstance(vemb_hf_tied.quant_method, UnquantizedEmbeddingMethod)
 
-            # Verify UTQLinearMethod create_weights rejects TP > 1
+            # Reject row partitions narrower than a Hadamard block.
             lm = UTQLinearMethod(
                 cfg,
                 "model.layers.0.linear_attn.out_proj",

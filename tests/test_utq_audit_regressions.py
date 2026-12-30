@@ -149,6 +149,23 @@ class TestUtq020AuditRegressions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_texts_from_path(p_wrap, strict_records=True)
 
+    def test_snapshot_jsonl_uses_link_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            blob = root / "blob"
+            blob.write_text('{"text":"first"}\n{"text":"second"}\n', encoding="utf-8")
+            link = blob.with_name("corpus.jsonl")
+            link.symlink_to(blob)
+            self.assertEqual(load_texts_from_path(link, strict_records=True), ["first", "second"])
+            real_jl = root / "real.jsonl"
+            real_jl.write_text('{"text":"third"}\n{"text":"fourth"}\n', encoding="utf-8")
+            extless_link = root / "noext_link"
+            extless_link.symlink_to(real_jl)
+            self.assertEqual(load_texts_from_path(extless_link, strict_records=True), ["third", "fourth"])
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"splits": {"s": {"path": "corpus.jsonl"}}}), encoding="utf-8")
+            self.assertEqual(load_texts_from_path(manifest, strict_records=True), ["first", "second"])
+
     def test_teacher_cache_full_digest_and_malformed_index_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

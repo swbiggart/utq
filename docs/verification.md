@@ -1,6 +1,6 @@
 # Verification and hardware matrix
 
-What was verified for UTQ 0.2.0 (`utq.v1`, building on UTQ 0.1.0 / 0.1.1): the 39-vector CPU conformance suite, compiler targets and zero-spill native gates, release wheel digests, live serving hardware across five NVIDIA architectures (sm_80, sm_86, sm_89, sm_90, sm_120) and Apple Silicon, and Qwen4-35B-A3B `8/12/16 GB` PV-Tuning certifications.
+This page covers UTQ 0.3.0 (`utq.v1`): the 39-vector CPU conformance suite, compiler targets, encoder tags, and multi-family conversion checks. It also records the 0.2.0 native and Qwen4-35B-A3B 8/12/16 GB PV-Tuning results, and the 0.1.0 / 0.1.1 live serving matrix.
 
 ---
 
@@ -24,13 +24,17 @@ All native code compiles under `-Wall -Wextra -Werror` in `bash scripts/lint.sh 
 
 | Target | Toolchain and flags | Verified artifacts and guarantees |
 |---|---|---|
-| **NVIDIA CUDA runtime** (`kernels/cuda/`) | `nvcc -O3 -std=c++17 -Xcompiler -Wall,-Wextra,-Werror -Xptxas -v` | Multi-arch fatbin (sm_80, sm_86, sm_89, sm_90, sm_100, sm_120 + `compute_80` / `compute_120` PTX) bundled in `manylinux_2_28_x86_64` wheels (`libutq_cuda_runtime.so`), supporting uniform + `per_expert_bpw` MoE, single-grid K=2 MoE decode, `B_TOK=1/2/4/8` dense decode with exact-solo-order option, VRAM-adaptive chunked MoE prefill (`UTQ_CUDA_PRE_CHUNK_SLOTS`), and chunked BF16 MoE dequant + dynamic `dlopen` `cublasGemmGroupedBatchedEx` long prefill (`UTQ_CUDA_MOE_PREFILL_CUBLAS`, zero hard `libcublas` `DT_NEEDED`); **0 warnings, 0 bytes stack frame, 0 bytes register spills** gated at build time across all 6 shipped architectures (sm_80/86/89/90/100/120, GLIBC ≤ 2.17 verified compatible with `manylinux_2_28_x86_64`). sm_103 reuses the binary-compatible sm_100 cubin; sm_121 compiles from source via `utq._native`. |
-| **NVIDIA CUDA selector & aux ops** (`kernels/vllm/selector2.cu`, `aux_quant_ops.cu`) | `nvcc -O3 -std=c++17 -Xcompiler -Wall,-Wextra,-Werror -Xptxas -v` | Bundled `libutq_selector2.so` (GLIBC ≤ 2.17, exports 5 symbols: `utq_qsa_select512`, `utq_aux_linear`, `utq_aux_nf4`, `utq_hc_down_silu_int8`, `utq_hc_up_gate_mix_int8`) with 0 warnings and 0 B spills across all 6 architectures. |
-| **NVIDIA CUDA encoder** (`quantizer/utq_trellis_enc.cu`) | `nvcc -O3 -std=c++17 -Xcompiler -Wall,-Wextra,-Werror,-fPIC --shared` | Bundled source compiled on demand via `utq._native` / `utq build-encoder` (UTQ 0.2.0 tags: `cuda_encoder_source_tag = 5c606fa222bd`, `metal_encoder_source_tag = metal_d471c8442241`; equivalent earlier 0.2.0 tags including `e638ad2e2aa5` / `metal_d53208c42628`, `e006d5b231b6` / `metal_e4d86893c880`, `c71ae8e72619` / `metal_ff2741e34ce0`, `692bc2f7981b` / `metal_86db15daf1e8`, `545b740d5cdf` / `metal_6e11d629bb00`, and `c82de46bd64d` / `metal_54866f221b0c`; historical 0.1.1 tags with default `UTQ_SCALE_REFIT=1`: `180aba4c4653`, `metal_bbc4873f7c48`, local macOS wheel `metal_7f6ecabe7b0f`; shipped 0.1.0 tags: `ee1f8ecd311a` / `metal_552a6ed66e88`, prebuilt 0.1.0 macOS wheels `metal_a4b3fdc5e2e1` on `macos-26` and `metal_ca398fdde7a3` on local macOS 27.2; Qwen4 0.1.0 scale-refit benchmark checkpoints recorded `9a943af0416e`; historical pre-refit uniform source-bank checkpoints recorded `c9ec9cbe07c6`). |
+| **CUDA runtime** (`kernels/cuda/`) | `nvcc -O3 -std=c++17 -Xptxas -v` | `libutq_cuda_runtime.so` targets SM 80, 86, 89, 90, 100, 120 and 121 on x86_64 with `compute_80` and `compute_120` PTX. On aarch64 it targets SM 90 and 121 with `compute_80`, `compute_89` and `compute_90` PTX. Builds reject missing cubins, warnings, stack frames and register spills. |
+| **CUDA selector and auxiliary operations** (`kernels/vllm/`) | `nvcc -O3 -std=c++17 -Xptxas -v` | Both Linux wheels bundle `libutq_selector2.so` with the runtime cubins and baseline PTX. Only the aarch64 runtime adds `compute_89` and `compute_90` PTX. |
+| **CUDA encoder** (`quantizer/utq_trellis_enc.cu`) | `nvcc -O3 -std=c++17 -Xcompiler -Wall,-Wextra,-Werror,-fPIC --shared` | Both Linux wheels bundle `libutq_trellis_enc.so` with the selector targets by default. The optional `--encoder-sm80-ptx` build uses an SM 80 cubin and `compute_80` PTX. Source installs compile on demand. |
 | **Apple Silicon Metal 3.2** (`kernels/metal/utq_kernels.metal`) | `xcrun -sdk macosx metal -std=metal3.2 -mmacosx-version-min=15.0 -O3 -Wall -Wextra -Werror` | 0 warnings; MTLB header `osver <= 15.0` verified (compatible with M1–M4 on macOS 15+). |
 | **Apple Silicon Metal 4.0** (`kernels/metal/utq_kernels.metal`) | `xcrun -sdk macosx metal -std=metal4.0 -mmacosx-version-min=26.0 -O3 -Wall -Wextra -Werror` | 0 warnings; MTLB header `osver <= 26.0` verified (NAX matmul on M5 / macOS 26+). |
 | **Apple Silicon ObjC++ runtime** (`kernels/metal/utq_metal_runtime.mm`) | `clang++ -ObjC++ -std=c++17 -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=15.0` | 0 warnings; 16 KiB zero-copy `mmap` (`newBufferWithBytesNoCopy`) with buffered fallback for unaligned shards, plus fused `gate_up` `per_expert_bpw` bucketing. |
 | **Python core & plugins** (`python/utq/`) | `python3 -m py_compile`, `unittest`, `ruff check --config pyproject.toml`, `shellcheck` | Zero mandatory dependencies in `pyproject.toml`; every Python file under `python/utq/` ≤ 600 LOC; lazy imports enforced for all optional ML extras. |
+
+The Build Wheels workflow passes `--encoder-sm80-ptx` only on x86_64 when either the `UTQ_ENCODER_SM80_PTX`
+repository variable or the `encoder_sm80_ptx` input to `workflow_dispatch` is `true`. The runtime and selector
+retain the targets listed above.
 
 ---
 
@@ -61,15 +65,72 @@ Legend:
 
 ## 4. Release wheel provenance and live verification
 
-All release artifacts are built by `scripts/build_wheels.sh` (with normalized `root:root` ownership, 0644/0755 permissions, uniform deterministic timestamps, and frozen `utq.v1` wire/LUT contracts intact: 39/39 conformance vectors, 0 warnings, 0 B spills across all 6 CUDA architectures and Metal 3.2/4.0). Canonical SHA-256 digests for published artifacts live in the GitHub Release `SHA256SUMS.txt` (identical wheels and sdist are uploaded to GitHub Releases and PyPI).
+`scripts/build_wheels.sh` builds two Linux wheels, one macOS wheel and a source distribution.
+The source archive uses root ownership, normalized permissions and a uniform timestamp. Release checks
+verify ELF architecture, the CUDA tag group, wheel metadata and `RECORD` hashes. Published digests appear
+in `SHA256SUMS.txt` on the GitHub release.
 
-### UTQ 0.2.0 native, conformance, and quality verification
+### UTQ 0.3.0 encoder tags and multi-family verification
 
-Canonical release wheel SHA-256 digests live in the GitHub Release `SHA256SUMS.txt` once release wheels are built and published.
+- **CPU conformance:** 39/39 vectors pass on the stdlib, numpy, and torch backends (`luts.bin=OK`, 21/21 positive L1+L2 including additive 1.0 bpw `bpw_x2=2`, `cb=0`, and 18/18 negative L3 fail-closed rejections including invalid 1.0 bpw `cb1`/`cb2` pairs).
+- **Native sources** change BF16 CUDA decode preparation and prefill scheduling. The encoder sources, `include/utq_v1.h` and frozen wire vectors remain unchanged. Historical serving results below refer to their listed builds.
 
-- **CPU conformance suite (`conformance/run.py`):** 39/39 vectors PASS (`luts.bin=OK`, 21/21 positive L1+L2 including additive 1.0 bpw `bpw_x2=2`, `cb=0`, and 18/18 negative L3 fail-closed rejections including invalid 1.0 bpw `cb1`/`cb2` pairs across `stdlib`, `numpy`, and `torch(utq.decode)`).
-- **Updated encoder source tags:** `cuda_encoder_source_tag = 5c606fa222bd`, `metal_encoder_source_tag = metal_d471c8442241` (adding 1.0 bpw `bpw_x2=2`, `cb=0` with `DEFAULT_CB_SCALE[2] = 0.90` and optional `--deterministic` mode; non-circular equivalence registry in `python/utq/pack/equivalent_encoder_tags.json` including earlier 0.2.0 tags such as `e638ad2e2aa5` / `metal_d53208c42628` and `e006d5b231b6` / `metal_e4d86893c880`; cross-backend CUDA/Metal equivalence is intentional for verified identical-math encoders).
-- **NVIDIA CUDA compile & runtime verification (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120a`, `-Wall -Wextra -Werror`):**
+| Build | CUDA tag | Metal tag |
+|---|---|---|
+| Current source tree, compatible with 0.3.0 source builds by backend | `185d710a87e2` | `metal_5f0a3ee9b97a` |
+| 0.3.0 source tree | `7ee658cfb9d0` | `metal_e7fff7fd1eb8` |
+| Earlier 0.3.0 sources in the same backend groups | `06690f57d415`, `3b6aa7e69e72`, `ed55de902003` | `metal_9c4152df5267`, `metal_70f617b78418`, `metal_8aac8fe2d36d` |
+| Earlier validation checkpoints | `0a854a541a89` | `metal_22ff14744ddd` |
+| Earlier local macOS validation wheel | — | `metal_269be8cf8cd6` |
+| 0.2.0 source tree (and equivalent earlier tags in `equivalent_encoder_tags.json`) | `5c606fa222bd` | `metal_d471c8442241` |
+| 0.1.1 release (`UTQ_SCALE_REFIT=1`; local macOS wheel `metal_7f6ecabe7b0f`) | `180aba4c4653` | `metal_bbc4873f7c48` |
+| 0.1.0 release (prebuilt macOS wheels `metal_a4b3fdc5e2e1`, `metal_ca398fdde7a3`) | `ee1f8ecd311a` | `metal_552a6ed66e88` |
+
+Earlier 0.2.0-era equivalent tags (`e638ad2e2aa5` / `metal_d53208c42628`, `e006d5b231b6` / `metal_e4d86893c880`, `c71ae8e72619` / `metal_ff2741e34ce0`, `692bc2f7981b` / `metal_86db15daf1e8`, `545b740d5cdf` / `metal_6e11d629bb00`, `c82de46bd64d` / `metal_54866f221b0c`, `a0aa7f9dfa69` / `metal_6b79057c1f5a`, `520f0f836785` / `metal_ed8e13288bd9`, `237a5d4de1e0` / `metal_ce31ca634f6a`) remain in the legacy group in `python/utq/pack/equivalent_encoder_tags.json`; Qwen4 0.1.0 scale-refit checkpoints recorded `9a943af0416e` and historical pre-refit checkpoints recorded `c9ec9cbe07c6`.
+
+The checkout records source tags in `python/utq/pack/equivalent_encoder_tags.json`.
+Each release wheel and the source distribution add the two Linux binary tags to the CUDA group.
+The macOS wheel also adds its Metal tag to the Metal group. Binary tags depend on the encoder library
+bytes and, for Metal, the encoder metallib. A local build can produce a different tag.
+
+Local resume requires an exact encoder tag match. The shard pool tries the exact tag first, then checks
+other tags in the same single-backend group. The checksum and remaining provenance must match.
+`utq finalize` and `utq mix` accept different tags in the same registered group. Use a release
+artifact to resolve wheel tags. CUDA and Metal remain separate in 0.3.0.
+
+The table below lists internal architecture and runtime validation checkpoints encoded at `0a854a541a89` (not `0.3.0` model drops). CUDA serving checks ran on a single NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GB, sm_120) with full CUDA Graphs, C=1 single-prompt greedy decode, and `max_model_len=2048`. Apple Silicon checks ran on an M5 Ultra (512 GB) with `mlx-lm` 0.32.2 and 0 MB added swap.
+
+| Model | Architecture | Target | Size (GiB) | KL | Top-1 | vLLM decode (tok/s) | Also verified |
+|---|---|---|---:|---:|---:|---:|---|
+| Qwen3-8B | Split dense | 4.0 bpw | 5.57 | 0.0305 | 93.20% | 164.2 (vLLM 0.15.1) | MLX, `utq.hf` |
+| Phi-4 | Fused dense | 4.0 bpw | 8.28 | 0.0363 | 91.70% | 82.3 (vLLM 0.15.1) | MLX, `utq.hf` |
+| Qwen3-Coder-30B-A3B | Three-matrix MoE | 4.0 bpw | 15.20 | 0.0245 | 93.77% | 214.3 (vLLM 0.15.1) | MLX, `utq.hf` |
+| Muse-Glimmer-1.5-30B | Dense | 5.0 bpw | 23.28 | 0.006647 | 96.872% | 51.34 (vLLM 0.35.0 nightly) | MLX |
+| Muse-Glimmer-1.5-30B | Dense | 4.75 bpw | 22.55 | 0.010188 | 96.200% | n/a | n/a |
+
+KL is WikiText-2 IEEE-754 FP64 unclamped. Live `vllm/vllm-openai:nightly-x86_64` (`v0.35.0rc1.dev1031+g5443de9e9`,
+full CUDA Graphs, `max_model_len=4096`, `temperature=0`, 64-token greedy completions, 0 NaNs) was also
+checked on the `7d7684ce` Linux CUDA wheel (`c05597651ee3` / source `185d710a87e2`) on NVIDIA RTX PRO 6000
+Blackwell Max-Q: `Qwen4-35B-A3B` 4.0 bpw `TP=1` (`--language-model-only`, 241.96 / 266.99 tok/s, 7s graph
+capture, 618,496 KV tokens), `Qwen3-8B` 4.0 bpw split dense `TP=2` (229.14 / 242.15 tok/s, 15s graph capture,
+1,014,784 KV tokens), and `Qwen3-Coder-30B-A3B` 4.0 bpw three-matrix MoE `TP=2` (162.58 / 248.62 tok/s, 16s
+graph capture, 1,386,496 KV tokens). Unit and kernel tests cover aligned MoE slices; live `TP >= 2` serving
+of large MLA/hybrid MoE models (such as GLM-5.3-Flash) remains pending dedicated checkpoints.
+
+The current vLLM plugin loads packed projections per rank without requantization.
+Column-parallel outputs require multiples of 32 rows per projection. Row-parallel inputs require
+multiples of 128 columns per rank. The split axis must be unpadded. Vocabulary embeddings and
+`lm_head` allow final padding and require 32-row boundaries with no added tokens.
+Sharded shared experts on a separate scratch lane require `utq_cuda_load_dense_proj_slice_lane`.
+Group-64 INT8 projections remain unsharded.
+
+---
+
+### UTQ 0.2.0 native and quality verification
+
+Canonical 0.2.0 wheel SHA-256 digests are in the GitHub Release `SHA256SUMS.txt`.
+
+- **NVIDIA CUDA compile & runtime verification (sm_80, sm_86, sm_89, sm_90, sm_100, sm_120a, `-Wall -Wextra -Werror`):**
   - Full 6-SM runtime (`utq_cuda_verify.cu` + `utq_cuda_runtime.cu`, `dequant_canonical=16`), trellis encoder (`utq_trellis_enc.cu`), and `test_per_expert_cuda` passed 0 warnings, 0 bytes stack frame, and 0 bytes register spill stores/loads across sm_80, sm_86, sm_89, sm_90, sm_100, and sm_120a.
   - `utq_cuda_verify --skip-bench` (sm_120a, RTX PRO 6000 Blackwell Max-Q, 188 SMs): all 16 `(cb, bpw)` pairs PASS, including `gauss128_i8` 1.0 bpw golden `0x2bc750e308c66693`. Live `utq_cuda_load_moe_shard` + `utq_cuda_moe_forward_f32` smoke on a synthetic `rate_1p0` shard PASS (0-ULP repeat exact). Large-K forced Split-K `{1,2,3,5,7} × M={1..33}` (`B2==B1` 0-ULP) and native UTQ embedding lookup (`i32_eq=1`, `cg_eq=1`, `oob_qnan_bad=0`) PASS across 1.0–6.0 bpw.
   - `test_per_expert_cuda --self-test`: ALL PASS, including 3-rate and 4-rate (1.0/1.5/2.0/2.5 bpw) single-launch Graph node checks (`dec=3`, `pre=8`), FP8 0-ULP parity, CUDA Graph replay (`CG_eq_Eager` 256/256), and negative fail-closed rejection of invalid 1.0 bpw `cb1` (`rc=-5`). The multirate FP8 relative-error tolerance in `utq_cuda_verify.cu` is set to 0.10 (up from 0.06) to accommodate mixed 1.0–2.5 bpw E4M3 quantization noise on small-norm outputs, while FP8 0-ULP repeat parity and all 16 golden digests remain bit-exact.
@@ -80,9 +141,9 @@ Canonical release wheel SHA-256 digests live in the GitHub Release `SHA256SUMS.t
   - Metal 4 NAX `t64-vs-t32` parity (`cb0` 2.5 bpw, `cb2` 4.0 bpw, `M=373, N=288`): `max_abs=0.00e+00`, `bit_diff=0`, `non_fin=0`.
   - SwiGLU / Clamped SwiGLU / GPT-OSS / SiTU-GLU (`bf16_diff>1ulp=0`) and mixed-projection MoE (2.5 bpw `cb0` + 3.0 bpw `cb0` + 4.0 bpw `cb2`: `dec=3.07e-03`, `pre_I8=1.15e-02`) PASS.
 - **Qwen4-35B-A3B 8/12/16 GB 3-way gate (`fast_core` / blind `X_ood` / WikiText-2, `deployed_nf4_ple`):**
-  - 8 GB (7.825 GiB decoder, `{1.5, 2.0}` + Stage-2 PV-Tuning, 1,024 docs / 128 steps): `fast_core` macro 0.267258 (76.55%, micro 0.272240, −12.49%, 10/10 domains improved), `X_ood` 0.342905 (−10.65%), WikiText-2 0.322321 (−14.04%) — PROMOTE (`zero_overlap_verified = true`).
-  - 12 GB (11.833 GiB decoder, `{2.5, 3.0}` + Stage-2 PV-Tuning, 1,024 docs / 128 steps, best step 96): `fast_core` macro 0.097074 (90.75%, micro 0.098529, −4.79%, 10/10 domains improved), `X_ood` 0.124348 (−3.90%), WikiText-2 0.124517 (−4.56%) — PROMOTE (`zero_overlap_verified = true`).
-  - 16 GB (15.853 GiB decoder, `{3.0..5.0}` joint mix, pre-PV retained): `fast_core` macro 0.051792 (94.95%, micro 0.050485), `X_ood` 0.059339, WikiText-2 0.059701 (Stage-2 candidate improved `X_ood` −1.52% and WikiText-2 −0.90%, rejected by the strict 3-way gate on `fast_core` micro +0.000115).
+  - 8 GB (7.825 GiB decoder, 1.5/2.0 bpw + Stage-2 PV-Tuning, 1,024 docs / 128 steps): `fast_core` macro 0.267258 (76.55%, micro 0.272240, −12.49%, 10/10 domains improved), `X_ood` 0.342905 (−10.65%), WikiText-2 0.322321 (−14.04%) — PROMOTE (`zero_overlap_verified = true`).
+  - 12 GB (11.833 GiB decoder, 2.5/3.0 bpw + Stage-2 PV-Tuning, 1,024 docs / 128 steps, best step 96): `fast_core` macro 0.097074 (90.75%, micro 0.098529, −4.79%, 10/10 domains improved), `X_ood` 0.124348 (−3.90%), WikiText-2 0.124517 (−4.56%) — PROMOTE (`zero_overlap_verified = true`).
+  - 16 GB (15.853 GiB decoder, 3.0–5.0 bpw joint mix, pre-PV retained): `fast_core` macro 0.051792 (94.95%, micro 0.050485), `X_ood` 0.059339, WikiText-2 0.059701 (Stage-2 candidate improved `X_ood` −1.52% and WikiText-2 −0.90%, rejected by the strict 3-way gate on `fast_core` micro +0.000115).
   - M5 Ultra dense linear speed (N=5120, K=5120, 2-pass deterministic SK=8 + NAX-I8):
 
 | Format | Weight size | `v1` decode | Lane-major decode (LM) | Gain vs `v1` | NAX-32 | NAX-64 |
@@ -108,7 +169,7 @@ Final `0.1.1` release artifacts (`GitHub Release SHA256SUMS.txt`) are rebuilt cl
 
 - **UTQ 0.1.1 multi-arch NVIDIA live wheel verification (`vllm/vllm-openai:nightly-x86_64`, default `UTQ_CUDA_MOE_PREFILL_CUBLAS=auto`, `UTQ_VLLM_INT8_HC=1`, `UTQ_VLLM_INT8_GDN=0`; short/long cold prefill prompts = 2,916 / 11,556 tokens):**
   - **H100 PCIe (80 GB, sm_90, Full VLM, gpu_util=0.90, 16K):** Qwen4-35B-A3B-UTQ-4.0bpw-19G reaches **163.05 tok/s** undrafted C=1, **217.50 tok/s** MTP-1 (85.3% accept 354/415), **410.0 C=4 / 429.5 C=8**, **11,769 (2,916 tok) / 17,392 (11,556 tok) PF** (**+20.0%** vs 14,496 tok/s fused TC baseline on the same pod), **1,756,988 KV (48.40 GiB)**, **15.24 GiB host RSS**, VLM smoke **PASS** (0.572s), 3.0s CUDA Graph capture, 0 NaN log events.
-  - **A100 SXM4 (40 GB, sm_80, Full VLM, gpu_util=0.90, 16K):** Qwen4-35B-A3B-UTQ-4.0bpw-19G reaches **133.10 tok/s** undrafted C=1, **186.80 tok/s** MTP-1 (91.5% accept 366/400), **339.6 C=4 / 447.6 C=8**, **8,361 (2,916 tok) / 9,082 (11,556 tok) PF** (parity with 9,111 tok/s fused TC on Ampere BF16 roofline), **493,080 KV (13.77 GiB)**, **15.18 GiB host RSS**, VLM smoke **PASS** (0.521s), 2.0s CUDA Graph capture, 0 NaN log events.
+  - **A100 SXM4 (40 GB, sm_80, Full VLM, gpu_util=0.90, 16K):** Qwen4-35B-A3B-UTQ-4.0bpw-19G reaches **133.10 tok/s** undrafted C=1, **186.80 tok/s** MTP-1 (91.5% accept 366/400), **339.6 C=4 / 447.6 C=8**, **8,361 (2,916 tok) / 9,082 (11,556 tok) PF** (9,111 tok/s with the fused kernel), **493,080 KV (13.77 GiB)**, **15.18 GiB host RSS**, VLM smoke **PASS** (0.521s), 2.0s CUDA Graph capture, 0 NaN log events.
   - **RTX 3090 (24 GB, sm_86, Full VLM, gpu_util=0.94, 16K):**
     - Qwen4-35B-A3B-UTQ-3.6bpw-18G (K=2): **131.43 tok/s** undrafted C=1, **328.1 C=4 / 450.7 C=8**, **5,016 (2,916 tok) / 5,259 (11,556 tok) PF**, **44,470 KV (1.94 GiB)**, **15.06 GiB host RSS**, VLM smoke **PASS** (0.687s), 3.0s CUDA Graph capture, 0 NaN log events.
     - Qwen4-35B-A3B-UTQ-3.0bpw-16G (K=1): **141.95 tok/s** undrafted C=1, **349.5 C=4 / 437.1 C=8**, **5,144 (2,916 tok) / 5,358 (11,556 tok) PF**, **129,511 KV (4.26 GiB)**, **14.71 GiB host RSS**, VLM smoke **PASS** (0.524s), 3.0s CUDA Graph capture, 0 NaN log events.
@@ -122,14 +183,14 @@ Final `0.1.1` release artifacts (`GitHub Release SHA256SUMS.txt`) are rebuilt cl
 | `utq-0.1.0-py3-none-macosx_15_0_arm64.whl` | GitHub Release `SHA256SUMS.txt` | Local bench (2,825,712 B, `metal_ca398fdde7a3`): `fc8576d984256891b27374f731a809869633e0dec84941d948163d1f97a5decb` · CI smoke (2,824,286 B, `metal_a4b3fdc5e2e1`): `a8adb21d016a49316c824a0586214f3df40c4375b8b9108bbf5c4ad3b2d3c076` | `libutq_metal_runtime.dylib`, `libutq_metal_enc.dylib`, `utq_metal32.metallib` (`osver 15.0`), `utq_metal4.metallib` (`osver 26.0`), `utq_trellis_enc_m32.metallib` (`osver 15.0`), `dual_rate.metal`, `dual_prefill.metal`, `aux_quant.metal` — **0 warnings** under `-Wall -Wextra -Werror` on Metal 3.2 and Metal 4.0. |
 | `utq-0.1.0.tar.gz` | GitHub Release `SHA256SUMS.txt` | Reproducible local & CI sdist (1,593,150 B): `dbbd9315ef52a0d2fb914cfae394f712334d7471a1eae6fb8f992a86bc05d7a1` | Pure-Python source distribution (`root:root` normalized, zero-dependency core CLI/verifier). |
 
-**Measurement definitions:** pk = peak tok/s, PF = cold prefill tok/s, and KV = aggregate allocated KV-cache tokens across concurrent requests (configured `--max-model-len` is 16K on 24–96 GB GPUs and 12K on 16 GB GPUs). CUDA vLLM C=1 throughput is a 3-trial single-prompt median that includes TTFT; Apple Silicon `utq omlx serve` C=1 throughput is a 7-prompt pooled decode rate excluding TTFT. Mac RSS is a process RSS snapshot (Metal GPU buffer allocations live outside process RSS). On 24 GB GPUs, 4.0bpw-19G LM-only is a capacity estimate until directly measured on physical 24 GB hardware (3.6bpw-18G and 3.0bpw-16G Full VLM are measured on physical RTX 4090 and RTX 3090). Cloud RTX 5090 host/driver configurations vary (an earlier Vast.ai RTX 5090 host/driver measured 190.14 tok/s vs 248.02 tok/s on the selected host below).
+**Measurement definitions:** pk = peak tok/s, PF = cold prefill tok/s, and KV = aggregate allocated KV-cache tokens across concurrent requests (configured `--max-model-len` is 16K on 24–96 GB GPUs and 12K on 16 GB GPUs). CUDA vLLM C=1 throughput is a 3-trial single-prompt median that includes TTFT; Apple Silicon `utq omlx serve` C=1 throughput is a 7-prompt pooled decode rate excluding TTFT. Mac RSS is a process RSS snapshot (Metal GPU buffer allocations live outside process RSS). On 24 GB GPUs, 4.0bpw-19G LM-only is a capacity estimate until directly measured on physical 24 GB hardware (3.6bpw-18G and 3.0bpw-16G Full VLM are measured on physical RTX 4090 and RTX 3090). Cloud RTX 5090 host/driver configurations vary (an earlier cloud RTX 5090 host measured 190.14 tok/s vs 248.02 tok/s on the selected host below).
 
 - **NVIDIA live wheel verification (no env flags → default `UTQ_VLLM_INT8_HC=1` fused INT8 CUDA decode kernels + `UTQ_VLLM_INT8_GDN=0` load-time BF16 promotion, deployed `nf4_ple_gs64` + `int8_gs64` + `nf4_mtp_gs64`; short/long cold prefill prompts = 2,916 / 11,556 tokens):**
   - **RTX 5090 (32 GB, sm_120) (`vllm/vllm-openai:nightly-x86_64`, Full VLM, gpu_util=0.93, 16K):**
     - Qwen4-35B-A3B-UTQ-4.0bpw-19G: **248.02 tok/s** undrafted C=1 (248.56 pk), **342.59 tok/s** MTP-1 (84.0% accept 351/418), **663.3 C=4 / 911.5 C=8**, **10,579 (2,916 tok) / 14,399 (11,556 tok) PF**, **259,803 KV (7.42 GiB)** OFF / **137,625 KV (5.78 GiB)** MTP-1, **15.52 GiB host RSS**, VLM smoke **PASS** (0.449s), clean CUDA Graph capture, 0 NaN log events.
     - Qwen4-35B-A3B-UTQ-4.7bpw-22G: **246.41 tok/s** undrafted C=1 (248.74 pk), **346.43 tok/s** MTP-1 (87.5% accept 358/409), **632.0 C=4 / 882.6 C=8**, **10,812 (2,916 tok) / 14,756 (11,556 tok) PF**, **158,378 KV (4.63 GiB)** OFF / **74,055 KV (2.99 GiB)** MTP-1, **15.21 GiB host RSS**, VLM smoke **PASS** (0.377s), clean CUDA Graph capture, 0 NaN log events.
   - **RTX 4090 (24 GB, sm_89) (`vllm/vllm-openai:nightly-x86_64`, Full VLM, gpu_util=0.94, 16K):**
-    - Qwen4-35B-A3B-UTQ-3.6bpw-18G: **196.43 tok/s** undrafted C=1 (196.85 pk), **531.1 C=4 / 761.8 C=8**, **11,103 (2,916 tok) / 11,656 (11,556 tok) PF**, **38,229 KV (1.90 GiB)**, **14.82 GiB host RSS**, VLM smoke **PASS** (0.448s), clean CUDA Graph capture, 0 NaN log events. *(Physical 24,564 MiB RTX 4090 confirms 3.6bpw-18G as the recommended 24 GB Full-VLM SKU; 4.0bpw-19G LM-only on 24 GB is an estimate and Full VLM runs on 32 GB.)*
+    - Qwen4-35B-A3B-UTQ-3.6bpw-18G: **196.43 tok/s** undrafted C=1 (196.85 pk), **531.1 C=4 / 761.8 C=8**, **11,103 (2,916 tok) / 11,656 (11,556 tok) PF**, **38,229 KV (1.90 GiB)**, **14.82 GiB host RSS**, VLM smoke **PASS** (0.448s), clean CUDA Graph capture, 0 NaN log events. *(Physical 24,564 MiB RTX 4090 confirms 3.6bpw-18G as the recommended 24 GB Full-VLM checkpoint; 4.0bpw-19G LM-only on 24 GB is an estimate and Full VLM runs on 32 GB.)*
   - **RTX 5080 (16 GB, sm_120) (`vllm/vllm-openai:nightly-x86_64`, `--language-model-only`, gpu_util=0.95, 12K, seqs=8):**
     - Qwen4-35B-A3B-UTQ-2.0bpw-12G: **208.48 tok/s** undrafted C=1 (208.68 pk), **561.5 C=4 / 696.0 C=8**, **8,515 (2,916 tok) / 8,643 (11,556 tok) PF**, **48,429 KV (2.91 GiB)**, **14.95 GiB host RSS**, clean CUDA Graph capture, 0 NaN log events.
   - **RTX PRO 6000 (96 GB, sm_120):**

@@ -130,7 +130,7 @@ def _make_base_checkpoint(
     (base_dir / "config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
 
     embed_pfx = "model.language_model.embed_tokens" if vlm_prefix else "model.embed_tokens"
-    layer_pfx = "model.language_model.layers.0.self_attn.q_proj" if vlm_prefix else "model.layers.0.self_attn.q_proj"
+    layer_pfx = "model.language_model.layers.0.self_attn.o_proj" if vlm_prefix else "model.layers.0.self_attn.o_proj"
     norm_key = "model.language_model.norm.weight" if vlm_prefix else "model.norm.weight"
 
     specs = [
@@ -156,7 +156,7 @@ def _write_layer0_shard(
     adapter: str = "hf_generic",
     used_hessian: bool = True,
     hessian_fingerprint: str = "none",
-    shrink_alpha: str = "200",
+    shrink_alpha: str = "50",
 ) -> None:
     n_rows, k_cols = 32, 128
     tw = array.array("I", [0x11223344] * ((n_rows // 32) * (k_cols // 8) * (4 * rate_x2))).tobytes()
@@ -174,15 +174,21 @@ def _write_layer0_shard(
         "codebook_id": str(cb_id),
         "bpw_x2_map_json": json.dumps({layer_pfx: rate_x2}, separators=(",", ":")),
         "codebook_map_json": json.dumps({layer_pfx: cb_id}, separators=(",", ":")),
+        "targets_json": json.dumps([{
+            "prefix": layer_pfx, "orig_shape": [n_rows, k_cols], "padded_shape": [n_rows, k_cols],
+            "bpw_x2": rate_x2, "codebook_id": cb_id, "used_hessian": used_hessian,
+        }]),
         "model_dir_name": model_dir.name,
         "model_fingerprint": checkpoint_fingerprint(model_dir),
         "weight_content_fp": layer_weight_content_fingerprint(model_dir, 0),
         "scope": scope,
+        "quant_mode": "standard",
+        "exclude_proj": "[]",
         "adapter": adapter,
         "block_ldl": "8",
         "damp": "0.001",
         "shrink_alpha": shrink_alpha,
-        "warm_steps": "64",
+        "warm_steps": "128",
         "seed": "0x55545131",
         "used_hessian": "true" if used_hessian else "false",
         "hessian_fingerprint": hessian_fingerprint,

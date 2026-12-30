@@ -2,13 +2,16 @@
 """Option B terminal renderer (ANSI-16 memory bar + layer sparkline) for `utq plan` (stdlib-only)."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .._cli_util import GIB, sgr, terminal_width, use_color
 from .._core.encode_tui import _build_layer_ruler
+from ._active_bytes import active_summary
 
 _RICH_MIN_WIDTH = 80
 _SPARK_CHUNK = 64
+_ACTIVE_LABEL = "Active/token (modeled):"
 
 # Restrained height-graded bpw visual grammar using standard 16 ANSI colors.
 _RATE_STYLE: dict[int, tuple[str, str]] = {
@@ -110,9 +113,6 @@ def _render_plan_single_plain(
     off_g = bb["offloaded_bytes"] / GIB
     res_g = bb["total_resident_bytes"] / GIB
     avg_bpw = float(plan["avg_quant_bpw"])
-    kl_cut = float(plan["predicted_kl_reduction_vs_uniform_pct"])
-    rec = str(plan["recommendation"])
-
     entries = _extract_layer_entries(plan)
     n_layers = len(entries)
     if plan.get("target_gib") is not None:
@@ -142,6 +142,7 @@ def _render_plan_single_plain(
         f"Model:      {plan['model_dir_name']}",
         f"Target:     {target_str}",
         f"Resident:   {res_g:.2f} GiB ({', '.join(parts)})",
+        *([f"{_ACTIVE_LABEL} {active_summary(plan)}"] if "active_bytes_per_token" in plan else []),
         f"Weighted avg bpw: {avg_bpw:.2f} bpw ({n_layers} layers{dist_note})",
     ]
     if isinstance(plan.get("memory_budget"), dict):
@@ -155,44 +156,26 @@ def _render_plan_single_plain(
     spec_lines = _wrap_rate_spec(str(plan["rate_spec"]), max(32, min(width, 96) - 12), " " * 12)
     lines.append(f"Rates:      {spec_lines[0]}")
     lines.extend(spec_lines[1:])
-    lines.append(f"Advice:     {_format_rec_plain(rec, kl_cut)}")
+    if "recommendation" in plan:
+        advice = _format_rec_plain(plan["recommendation"], float(plan["predicted_kl_reduction_vs_uniform_pct"]))
+        lines.append(f"Advice:     {advice}")
 
     if verbose:
         for lid, rx2, is_mixed, (lo, hi) in entries:
             linfo = plan["layers"][str(lid)]
+            codebook = linfo.get("codebook_id", linfo.get("cb_id"))
             rate_lbl = f"mixed {lo / 2:.1f}-{hi / 2:.1f} bpw" if is_mixed else f"{rx2 / 2:.1f} bpw"
-            lines.append(f"  L{lid:03d}: {rate_lbl} (cb={linfo['cb_id']}, {linfo['bytes'] / GIB:.3f} GiB)")
+            lines.append(f"  L{lid:03d}: {rate_lbl} (cb={codebook}, {linfo['bytes'] / GIB:.3f} GiB)")
     if saved_path:
         lines.append(f"Saved:      {saved_path}")
     return "\n".join(lines)
 
 
-def _render_plan_single_rich(
-    plan: dict[str, Any], *, saved_path: str | None, verbose: bool, width: int
-) -> str:
-    eff_w = min(max(width, _RICH_MIN_WIDTH), 96)
-    bb = plan["budget_breakdown_bytes"]
-    fixed_g = bb["fixed_resident_bytes"] / GIB
-    quant_g = bb["quantized_bytes"] / GIB
-    kv_g = bb["kv_reserve_bytes"] / GIB
-    off_g = bb["offloaded_bytes"] / GIB
-    res_g = bb["total_resident_bytes"] / GIB
-    target_gib = plan.get("target_gib")
-    target_g = float(target_gib) if target_gib is not None else res_g
-    avg_bpw = float(plan["avg_quant_bpw"])
+def _rich_advice(plan: dict[str, Any], eff_w: int) -> str:
+    if "recommendation" not in plan:
+        return ""
     kl_cut = float(plan["predicted_kl_reduction_vs_uniform_pct"])
     rec = str(plan["recommendation"])
-
-    entries = _extract_layer_entries(plan)
-    n_layers = len(entries)
-
-    def _kv(label: str, val: str) -> str:
-        return "  " + sgr(f"{label:<17}", "dim", enabled=True) + val
-
-    title_l = str(plan["model_dir_name"])
-    title_r = f"{plan['granularity']} plan · {n_layers} layers"
-    pad = max(2, eff_w - len(title_l) - len(title_r))
-
     if eff_w < 92:
         rec_str = (
             sgr("● mixed", "green_bold", enabled=True)
@@ -210,14 +193,57 @@ def _render_plan_single_rich(
         if kl_cut > 0.0
         else sgr("0.0% vs uniform", "dim", enabled=True)
     )
+    return sgr("   KL ", "dim", enabled=True) + kl_str + "   " + rec_str
 
-    bar_w = min(54, max(28, eff_w - 36))
-    bar = _render_memory_bar(fixed_g, quant_g, kv_g, target_g, bar_w)
+
+def _render_plan_single_rich(
+    plan: dict[str, Any], *, saved_path: str | None, verbose: bool, width: int
+) -> str:
+    eff_w = min(max(width, _RICH_MIN_WIDTH), 96)
+    bb = plan["budget_breakdown_bytes"]
+    fixed_g = bb["fixed_resident_bytes"] / GIB
+    quant_g = bb["quantized_bytes"] / GIB
+    kv_g = bb["kv_reserve_bytes"] / GIB
+    off_g = bb["offloaded_bytes"] / GIB
+    res_g = bb["total_resident_bytes"] / GIB
+    target_gib = plan.get("target_gib")
+    target_g = float(target_gib) if target_gib is not None else res_g
+    avg_bpw = float(plan["avg_quant_bpw"])
+    entries = _extract_layer_entries(plan)
+    n_layers = len(entries)
+
+    indent = " " * 19
+    content_w = eff_w - len(indent)
+
+    def _kv(label: str, val: str) -> str:
+        return "  " + sgr(f"{label:<{len(indent) - 2}}", "dim", enabled=True) + val
+
+    def _visible(text: str) -> int:
+        return len(re.sub(r"\x1b\[[0-9;]*m", "", text))
+
+    def _wrap_items(items: list[str], sep: str = "   ") -> list[str]:
+        rows: list[str] = []
+        for item in items:
+            if rows and _visible(rows[-1] + sep + item) <= content_w:
+                rows[-1] += sep + item
+            else:
+                rows.append(item)
+        return rows
+
+    title_l = str(plan["model_dir_name"])
+    title_r = f"{plan['granularity']} plan · {n_layers} layers"
+    title_w = eff_w - len(title_r) - 2
+    if len(title_l) > title_w:
+        title_l = title_l[:title_w - 1] + "…"
+    pad = eff_w - len(title_l) - len(title_r)
+
     if target_gib is not None:
         mem_tail = sgr(f"{res_g:.2f}", "bold", enabled=True) + sgr(f" / {target_g:.2f} GiB", "dim", enabled=True)
     else:
         mem_tail = sgr(f"{res_g:.2f} GiB", "bold", enabled=True)
 
+    bar_w = min(54, content_w - 2 - _visible(mem_tail))
+    bar = _render_memory_bar(fixed_g, quant_g, kv_g, target_g, bar_w)
     legend_mem_parts = [
         sgr("■", "yellow", enabled=True) + f" fixed {fixed_g:.2f}G",
         sgr("■", "green", enabled=True) + f" quant {quant_g:.2f}G",
@@ -231,29 +257,21 @@ def _render_plan_single_rich(
         "",
         _kv(
             "Weighted avg bpw",
-            sgr(f"{avg_bpw:.3f} bpw", "bold", enabled=True)
-            + sgr("   KL ", "dim", enabled=True)
-            + kl_str
-            + "   "
-            + rec_str,
+            sgr(f"{avg_bpw:.3f} bpw", "bold", enabled=True) + _rich_advice(plan, eff_w),
         ),
-        _kv("Memory", f"{bar}  {mem_tail}"),
-        " " * 19 + "   ".join(legend_mem_parts),
+        _kv("Resident:", f"{bar}  {mem_tail}"),
+        *(indent + row for row in _wrap_items(legend_mem_parts)),
+        *([_kv(_ACTIVE_LABEL + " ", active_summary(plan))] if "active_bytes_per_token" in plan else []),
     ]
     if isinstance(plan.get("memory_budget"), dict):
         mb = plan["memory_budget"]
-        lines.append(
-            _kv(
-                "Hardware",
-                f"TP={mb['tensor_parallel_size']} x {mb['device_memory_bytes'] / GIB:.1f} GiB"
-                + sgr(
-                    f"  max_len={mb['max_model_len']} kv={mb['kv_cache_dtype']} "
-                    f"margin={mb['fits_margin_bytes'] / GIB:.2f} GiB",
-                    "dim",
-                    enabled=True,
-                ),
-            )
-        )
+        hardware = _wrap_items([
+            f"TP={mb['tensor_parallel_size']} x {mb['device_memory_bytes'] / GIB:.1f} GiB",
+            sgr(f"max_len={mb['max_model_len']} kv={mb['kv_cache_dtype']}", "dim", enabled=True),
+            sgr(f"margin={mb['fits_margin_bytes'] / GIB:.2f} GiB", "dim", enabled=True),
+        ], sep="  ")
+        lines.append(_kv("Hardware", hardware[0]))
+        lines.extend(indent + row for row in hardware[1:])
 
     # Print layer sparkline ONLY when rates vary or any layer has mixed projections!
     uniform_counts: dict[int, int] = {}
@@ -267,7 +285,7 @@ def _render_plan_single_rich(
 
     if entries and rates_vary:
         lines.append("")
-        chunk_sz = min(_SPARK_CHUNK, max(32, eff_w - 18))
+        chunk_sz = min(_SPARK_CHUNK, content_w)
         for start in range(0, n_layers, chunk_sz):
             chunk = entries[start : start + chunk_sz]
             cells: list[str] = []
@@ -281,45 +299,26 @@ def _render_plan_single_rich(
             if start == 0:
                 lines.append(_kv(f"Layers ({n_layers})", strip))
             else:
-                lines.append(" " * 16 + strip)
+                lines.append(indent + strip)
             ruler = _build_layer_ruler([lid for lid, _, _, _ in chunk])
             if ruler:
-                lines.append(" " * 16 + sgr(ruler, "dim", enabled=True))
+                lines.append(indent + sgr(ruler, "dim", enabled=True))
 
-        legend_items: list[tuple[str, int]] = []
+        legend_items = []
         for rx2 in sorted(uniform_counts):
             st, ch = _RATE_STYLE.get(rx2, ("dim", "▃"))
-            vis_len = 1 + len(f" {rx2 / 2:.1f}b ({uniform_counts[rx2]})")
-            legend_items.append((
-                sgr(ch, st, enabled=True)
-                + f" {rx2 / 2:.1f}b"
-                + sgr(f" ({uniform_counts[rx2]})", "dim", enabled=True),
-                vis_len,
-            ))
+            legend_items.append(
+                sgr(ch, st, enabled=True) + f" {rx2 / 2:.1f}b"
+                + sgr(f" ({uniform_counts[rx2]})", "dim", enabled=True)
+            )
         if mixed_count:
-            vis_len = 1 + len(f" mixed ({mixed_count})")
-            legend_items.append((
-                sgr("◈", "magenta_bold", enabled=True)
-                + " mixed"
-                + sgr(f" ({mixed_count})", "dim", enabled=True),
-                vis_len,
-            ))
-        cur_parts: list[str] = []
-        cur_w = 16
-        for part, pw in legend_items:
-            sep_w = 3 if cur_parts else 0
-            if cur_parts and cur_w + sep_w + pw > eff_w:
-                lines.append(" " * 16 + "   ".join(cur_parts))
-                cur_parts = [part]
-                cur_w = 16 + pw
-            else:
-                cur_parts.append(part)
-                cur_w += sep_w + pw
-        if cur_parts:
-            lines.append(" " * 16 + "   ".join(cur_parts))
+            legend_items.append(
+                sgr("◈", "magenta_bold", enabled=True) + " mixed" + sgr(f" ({mixed_count})", "dim", enabled=True)
+            )
+        lines.extend(indent + row for row in _wrap_items(legend_items))
 
     lines.append("")
-    spec_lines = _wrap_rate_spec(str(plan["rate_spec"]), max(30, eff_w - 16), " " * 16)
+    spec_lines = _wrap_rate_spec(str(plan["rate_spec"]), content_w, indent)
     lines.append(_kv("Rate spec", sgr(spec_lines[0], "dim", enabled=True)))
     for sl in spec_lines[1:]:
         lines.append(sgr(sl, "dim", enabled=True))
@@ -328,15 +327,39 @@ def _render_plan_single_rich(
         lines.append("")
         for lid, rx2, is_mixed, (lo, hi) in entries:
             linfo = plan["layers"][str(lid)]
+            codebook = linfo.get("codebook_id", linfo.get("cb_id"))
             rate_lbl = f"mixed {lo / 2:.1f}-{hi / 2:.1f} bpw" if is_mixed else f"{rx2 / 2:.1f} bpw"
             lines.append(
                 "  "
                 + sgr(f"L{lid:03d}", "dim", enabled=True)
-                + f"  {rate_lbl} (cb={linfo['cb_id']}, {linfo['bytes'] / GIB:.3f} GiB)"
+                + f"  {rate_lbl} (cb={codebook}, {linfo['bytes'] / GIB:.3f} GiB)"
             )
     if saved_path:
-        lines.append(_kv("Saved", saved_path))
+        path = str(saved_path)
+        lines.append(_kv("Saved", path[:content_w]))
+        lines.extend(indent + path[i:i + content_w] for i in range(content_w, len(path), content_w))
     return "\n".join(lines)
+
+
+def _multi_heading(plan: dict[str, Any], *, color: bool) -> str:
+    header = f"{'Target':<9} {'Avg bpw':>8}  {'Resident:':>9}  {'Quant':>7}  {'Fixed':>6}"
+    if any("recommendation" in p for p in plan["plans"].values()):
+        header += f"  {'KL cut':>7}  " + (" " if color else "") + "Recommendation"
+    return header
+
+
+def _multi_advice(plan: dict[str, Any], *, color: bool) -> str:
+    if "recommendation" not in plan:
+        return ""
+    gain = float(plan["predicted_kl_reduction_vs_uniform_pct"])
+    mixed = plan["recommendation"] == "mixed_recommended"
+    if color:
+        label = sgr("● mixed", "green", enabled=True) if mixed else sgr("○ uniform", "dim", enabled=True)
+        delta = sgr(f"{min(0.0, -gain):>6.1f}%", "magenta" if gain > 0 else "dim", enabled=True)
+        return f"  {delta}   {label}"
+    label = "Mixed precision recommended." if mixed else "Uniform precision is sufficient."
+    delta = f"-{gain:.1f}%" if gain > 0 else "0.0%"
+    return f"  {delta:>7}  {label}"
 
 
 def _render_plan_multi_plain(plan: dict[str, Any], *, saved_path: str | None) -> str:
@@ -350,24 +373,19 @@ def _render_plan_multi_plain(plan: dict[str, Any], *, saved_path: str | None) ->
         f"Model:      {plan['model_dir_name']} (multi-target: {', '.join(plan['targets'])})",
         f"Shard pool: {uniq} / {tot} unique layer shards ({reused} reused, {sav:.1f}% encode savings)",
         "",
-        f"{'Target':<9} {'Avg bpw':>8}  {'Resident':>8}  {'Quant':>7}  {'Fixed':>6}  {'KL cut':>7}  Recommendation",
+        _multi_heading(plan, color=False),
     ]
     for tkey, p in plan["plans"].items():
         bb = p["budget_breakdown_bytes"]
         res_g = bb["total_resident_bytes"] / GIB
         q_g = bb["quantized_bytes"] / GIB
         f_g = bb["fixed_resident_bytes"] / GIB
-        kl_c = float(p["predicted_kl_reduction_vs_uniform_pct"])
-        kl_str = f"-{kl_c:.1f}%" if kl_c > 0 else "0.0%"
-        rec_label = (
-            "Mixed precision recommended."
-            if p["recommendation"] == "mixed_recommended"
-            else "Uniform precision is sufficient."
-        )
         lines.append(
-            f"{tkey:<9} {p['avg_quant_bpw']:>8.3f}  {res_g:>6.2f} G  {q_g:>5.2f} G  "
-            f"{f_g:>4.2f} G  {kl_str:>7}  {rec_label}"
+            f"{tkey:<9} {p['avg_quant_bpw']:>8.3f}  {res_g:>7.2f} G  {q_g:>5.2f} G  "
+            f"{f_g:>4.2f} G" + _multi_advice(p, color=False)
         )
+        if "active_bytes_per_token" in p:
+            lines.append(f"  {_ACTIVE_LABEL} {active_summary(p)}")
     if saved_path:
         lines.append(f"Saved:      {saved_path}")
     return "\n".join(lines)
@@ -412,12 +430,7 @@ def _render_plan_multi_rich(plan: dict[str, Any], *, saved_path: str | None, wid
             + pool_tail,
         ),
         "",
-        "  "
-        + sgr(
-            f"{'Target':<9} {'Avg bpw':>8}  {'Resident':>8}  {'Quant':>7}  {'Fixed':>6}  {'KL cut':>7}   Recommendation",
-            "dim",
-            enabled=True,
-        ),
+        "  " + sgr(_multi_heading(plan, color=True), "dim", enabled=True),
         "  " + sgr("─" * min(78, eff_w - 4), "dim", enabled=True),
     ]
     for tkey, p in plan["plans"].items():
@@ -425,27 +438,17 @@ def _render_plan_multi_rich(plan: dict[str, Any], *, saved_path: str | None, wid
         res_g = bb["total_resident_bytes"] / GIB
         q_g = bb["quantized_bytes"] / GIB
         f_g = bb["fixed_resident_bytes"] / GIB
-        kl_c = float(p["predicted_kl_reduction_vs_uniform_pct"])
-        is_mix = p["recommendation"] == "mixed_recommended"
-        rec_s = (
-            sgr("● mixed", "green", enabled=True)
-            if is_mix
-            else sgr("○ uniform", "dim", enabled=True)
-        )
-        kl_s = (
-            sgr(f"{-kl_c:>6.1f}%", "magenta", enabled=True)
-            if kl_c > 0.0
-            else sgr(f"{0.0:>6.1f}%", "dim", enabled=True)
-        )
         lines.append(
             "  "
             + sgr(f"{tkey:<9}", "bold", enabled=True)
             + f" {p['avg_quant_bpw']:>8.3f}"
-            + f"  {res_g:>6.2f} G"
+            + f"  {res_g:>7.2f} G"
             + sgr(f"  {q_g:>5.2f} G", "green", enabled=True)
             + sgr(f"  {f_g:>4.2f} G", "yellow", enabled=True)
-            + f"  {kl_s}   {rec_s}"
+            + _multi_advice(p, color=True)
         )
+        if "active_bytes_per_token" in p:
+            lines.append(_kv(_ACTIVE_LABEL + " ", active_summary(p)))
     if saved_path:
         lines.append("")
         lines.append(_kv("Saved", saved_path))
@@ -462,17 +465,19 @@ def render_plan(
     stream: Any = None,
 ) -> str:
     """Render single-target or multi-target `utq plan` output (Option B on rich TTY, clean plain text otherwise)."""
-    eff_width = terminal_width() if width is None else int(width)
+    eff_width = terminal_width(stream=stream) if width is None else int(width)
     want_color = use_color(stream) if color is None else bool(color)
     rich = want_color and eff_width >= _RICH_MIN_WIDTH
     is_multi = "plans" in plan and isinstance(plan.get("plans"), dict)
+    profile = plan.get("experimental_profile")
+    prefix = f"Plan profile: {profile} [experimental]\n" if profile else ""
     if is_multi:
         if rich:
-            return _render_plan_multi_rich(plan, saved_path=saved_path, width=eff_width)
-        return _render_plan_multi_plain(plan, saved_path=saved_path)
+            return prefix + _render_plan_multi_rich(plan, saved_path=saved_path, width=eff_width)
+        return prefix + _render_plan_multi_plain(plan, saved_path=saved_path)
     if rich:
-        return _render_plan_single_rich(plan, saved_path=saved_path, verbose=verbose, width=eff_width)
-    return _render_plan_single_plain(plan, saved_path=saved_path, verbose=verbose, width=eff_width)
+        return prefix + _render_plan_single_rich(plan, saved_path=saved_path, verbose=verbose, width=eff_width)
+    return prefix + _render_plan_single_plain(plan, saved_path=saved_path, verbose=verbose, width=eff_width)
 
 
 __all__ = [

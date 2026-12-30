@@ -2,11 +2,18 @@
 """UTQ vLLM CUDA tests."""
 from __future__ import annotations
 
+import ctypes
 import json
+import math
+import os
 import pathlib
+import random
+import struct
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from unittest.mock import patch
 
 from test_utq_vllm import (
     HAS_CUDA,
@@ -14,6 +21,90 @@ from test_utq_vllm import (
     UTQ_ROOT,
     torch,
 )
+
+# Decode execution modes from utq_cuda_runtime.h.
+UTQ_EXEC_DECODE = 0
+UTQ_CUDA_MOE_DECODE_EXACT = 3
+
+
+def _write_moe128_shard(path: pathlib.Path, rates: tuple[int, ...], *, extra_cb1: bool = False) -> None:
+    from utq.pack import UTQ_BIT_ORDER, UTQ_MUL_CONST, TensorWriteSpec, write_aligned_safetensors_streaming
+
+    prefix = "model.layers.0.mlp.experts"
+    experts, hidden, intermediate = 8 + int(extra_cb1), 2048, 512
+    specs = []
+    metadata = {
+        "format": "utq.v1", "min_reader_version": "1", "bit_order": UTQ_BIT_ORDER,
+        "mul_const": f"0x{UTQ_MUL_CONST:08X}",
+        "signs_alias_json": json.dumps({f"{prefix}.up_proj": f"{prefix}.gate_proj.signs"}),
+    }
+    if len(rates) == 1:
+        metadata.update(bpw_x2=str(rates[0]), codebook_id="0" if rates[0] < 8 else "2")
+    else:
+        metadata["required_features_json"] = json.dumps(
+            ["lsb_ring", "packed_1bit_u32_signs", "per_expert_bpw"]
+        )
+    for proj in ("gate", "up", "down"):
+        key = f"{prefix}.{proj}_proj"
+        n, k = (hidden, intermediate) if proj == "down" else (intermediate, hidden)
+        if len(rates) == 1:
+            shape = [experts, n // 32, k // 8, 4 * rates[0]]
+            field = "trellis"
+        else:
+            codes = bytes(0 if r < 8 else 2 for r in rates)
+            # The unrouted ninth expert uses codebook 1 at 4 bpw (bpw_x2=8).
+            table = rates + (8,) if extra_cb1 else rates
+            if extra_cb1:
+                codes += bytes([1])
+            specs.append(TensorWriteSpec(f"{key}.expert_bpw_x2", "U8", [experts], bytes(table)))
+            specs.append(TensorWriteSpec(f"{key}.expert_codebook_id", "U8", [experts], codes))
+            shape = [n * k // 64 * sum(table)]
+            field = "trellis_flat"
+        # Independent streams keep every routed byte identical when appending an expert.
+        rng = random.Random(key)
+        words = math.prod(shape)
+        specs.append(TensorWriteSpec(f"{key}.{field}", "U32", shape, rng.randbytes(words * 4)))
+        scale_rng = random.Random(key + ".scales")
+        scales = struct.pack(f"<{experts * n}f", *(scale_rng.uniform(0.02, 0.05) for _ in range(experts * n)))
+        specs.append(TensorWriteSpec(f"{key}.scales", "F32", [experts, n], scales))
+        if proj != "up":
+            signs = random.Random(key + ".signs").randbytes(k // 8)
+            specs.append(TensorWriteSpec(f"{key}.signs", "U32", [k // 32], signs))
+    write_aligned_safetensors_streaming(path, specs, metadata=metadata)
+
+
+class TestMoe128Shards(unittest.TestCase):
+    def test_per_expert_tables_and_routed_payloads(self) -> None:
+        from utq.index._local_reuse import read_local_projection_layouts
+        from utq.pack import verify_utq_safetensors
+
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "experts.safetensors"
+            for rates in ((6,) * 8, (8,) * 8, (7, 8) * 4):
+                _write_moe128_shard(path, rates)
+                verify_utq_safetensors(path, strict_utq=True)
+                _, _, layouts, _ = read_local_projection_layouts(path, "0")
+                self.assertEqual(len(layouts), 3)
+                for layout in layouts.values():
+                    self.assertTrue(layout.is_flat)
+                    self.assertEqual(layout.rates, rates)
+                    self.assertEqual(layout.codebooks, tuple(0 if r < 8 else 2 for r in rates))
+            other = pathlib.Path(td) / "extra.safetensors"
+            _write_moe128_shard(other, (7, 8) * 4, extra_cb1=True)
+            verify_utq_safetensors(other, strict_utq=True)
+            _, _, extended, _ = read_local_projection_layouts(other, "0")
+            with path.open("rb") as a, other.open("rb") as b:
+                for key, base in layouts.items():
+                    extra = extended[key]
+                    self.assertEqual(extra.rates, base.rates + (8,))
+                    self.assertEqual(extra.codebooks, base.codebooks + (1,))
+                    self.assertEqual(extra.signs_bytes, base.signs_bytes)
+                    for field, size in (
+                        ("trellis_base", base.trellis_offsets[-1]), ("scales_base", 8 * base.n_dim * 4),
+                    ):
+                        a.seek(getattr(base, field))
+                        b.seek(getattr(extra, field))
+                        self.assertEqual(a.read(size), b.read(size))
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_CUDA, "CUDA GPU required for live UTQ roofline kernel & graph parity tests")
@@ -205,8 +296,9 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
                     static_x = torch.randn((m_graph, 190), generator=g, dtype=torch.float32).to(
                         device="cuda:0", dtype=torch.bfloat16
                     )
-                    # Warmup once on side stream before capture
+                    # Warm up on a different stream from capture and replay.
                     s = torch.cuda.Stream()
+                    s.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(s):
                         y_eager = fused_op(static_x, 0, f_handles, f_cols, f_pads, f_origs, f_sugs, 256, exp_out, 48, 4)
                     torch.cuda.current_stream().wait_stream(s)
@@ -339,6 +431,103 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
                     _CUDA_RUNTIMES[0] = prev_rt
                 rt.close()
 
+    def test_moe128_exact_decode(self) -> None:
+        """Compare each single-token BF16 launch with general decode before output rounding."""
+        from utq.hf import UtqCudaRuntime
+
+        experts, hidden, intermediate, topk = 8, 2048, 512, 8
+        stream = torch.cuda.current_stream(0).cuda_stream
+        gen = torch.Generator().manual_seed(2048512)
+        x = torch.randn((8, hidden), generator=gen).to("cuda:0", torch.bfloat16)
+        weights = torch.rand((8, topk), generator=gen, dtype=torch.float32).to("cuda:0")
+        ids = torch.stack([torch.randperm(experts, generator=gen) for _ in range(8)]).to("cuda:0", torch.int32)
+        ids[1, 0], ids[1, 4], ids[2, :] = experts, -1, -1
+
+        def forward(rt: UtqCudaRuntime, start: int, count: int, mode: int) -> torch.Tensor:
+            y = torch.full((count, hidden), float("nan"), device="cuda:0", dtype=torch.float32)
+            rt.moe_forward_dev_bf16(
+                stream, 0, x[start:].data_ptr(), ids[start:].data_ptr(), weights[start:].data_ptr(),
+                count, topk, mode, 0, 0.0, 0.0, y.data_ptr(),
+            )
+            return y
+
+        cases = [(r,) for r in range(5, 11)] + [
+            (6,) * 8, (8,) * 8, (7, 8) * 4, (2, 3, 4, 5, 6, 7, 5, 7), (8, 9, 10, 11, 12, 9, 8, 10),
+        ]
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ):
+            os.environ.pop("UTQ_CUDA_DECODE_SPLIT_K", None)
+            for rates in cases:
+                with self.subTest(rates=rates), closing(UtqCudaRuntime(device_id=0)) as rt:
+                    path = pathlib.Path(td) / "decode.safetensors"
+                    _write_moe128_shard(path, rates)
+                    self.assertEqual(rt.load_moe_shard(0, path), (experts, hidden, intermediate))
+                    single = torch.cat([forward(rt, i, 1, UTQ_EXEC_DECODE) for i in range(8)])
+                    self.assertTrue(torch.isfinite(single).all().item())
+                    self.assertGreater(single[0].abs().max().item(), 0.0)
+                    self.assertEqual(single[2].abs().max().item(), 0.0)
+                    for m in range(1, 9):
+                        batch = forward(rt, 0, m, UTQ_CUDA_MOE_DECODE_EXACT)
+                        self.assertTrue(torch.equal(batch.view(torch.int32), single[:m].view(torch.int32)), f"M={m}")
+
+    def test_moe_mask5_matches_mask7(self) -> None:
+        """Compare specialized and general dispatch with identical routed experts."""
+        from utq._core.cuda_fp8 import UTQ_CUDA_MOE_PREFILL_BF16, UTQ_CUDA_MOE_PREFILL_FP8, UTQ_CUDA_MOE_PREFILL_INT8
+        from utq.hf import UtqCudaRuntime
+
+        hidden, topk, tokens = 2048, 8, 64
+        stream = torch.cuda.current_stream(0).cuda_stream
+        gen = torch.Generator().manual_seed(578)
+        x = torch.randn((tokens, hidden), generator=gen).to("cuda:0", torch.bfloat16)
+        ids = torch.stack([torch.randperm(topk, generator=gen) for _ in range(tokens)]).to("cuda:0", torch.int32)
+        weights = torch.rand((tokens, topk), generator=gen).to("cuda:0", torch.float32)
+        ptrs = (stream, 0, x.data_ptr(), ids.data_ptr(), weights.data_ptr())
+
+        def run(path, experts, m, mode, dequant):
+            with closing(UtqCudaRuntime(device_id=0)) as rt:
+                self.assertEqual(rt.load_moe_shard(0, path), (experts, hidden, 512))
+                dtype = torch.bfloat16 if dequant else torch.float32
+                y = torch.full((m, hidden), float("nan"), device="cuda:0", dtype=dtype)
+                if dequant:
+                    # Only the BF16 I/O entry point enables grouped MoE dequantization.
+                    count = rt._lib.utq_cuda_moe_cublas_proj_count
+                    count.argtypes, count.restype = [ctypes.c_void_p], ctypes.c_uint64
+                    before = count(rt._ctx)
+                    rt.moe_forward_dev_bf16_io(*ptrs, m, topk, mode, 0, 0.0, 0.0, hidden, y.data_ptr())
+                    self.assertEqual(count(rt._ctx) - before, 3, "Expected grouped gate, up and down projections")
+                else:
+                    rt.moe_forward_dev_bf16(*ptrs, m, topk, mode, 0, 0.0, 0.0, y.data_ptr())
+                self.assertTrue(torch.isfinite(y).all().item())
+                self.assertGreater(y.abs().max().item(), 0.0)
+                return y.view(torch.int16 if dequant else torch.int32)
+
+        cases = [
+            ("exact", 1, UTQ_CUDA_MOE_DECODE_EXACT), ("exact", 4, UTQ_CUDA_MOE_DECODE_EXACT),
+            ("split-k", 1, UTQ_EXEC_DECODE), ("bf16", tokens, UTQ_CUDA_MOE_PREFILL_BF16),
+            ("int8", tokens, UTQ_CUDA_MOE_PREFILL_INT8), ("fp8", tokens, UTQ_CUDA_MOE_PREFILL_FP8),
+            ("dequant", tokens, UTQ_CUDA_MOE_PREFILL_BF16),
+        ]
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, UTQ_CUDA_MOE_PREFILL_CUBLAS="1"):
+            for var in ("UTQ_VLLM_DETERMINISTIC_BATCH", "VLLM_BATCH_INVARIANT", "UTQ_CUDA_PRE_CHUNK_SLOTS"):
+                os.environ.pop(var, None)
+            mask5, mask7 = pathlib.Path(td) / "mask5.safetensors", pathlib.Path(td) / "mask7.safetensors"
+            _write_moe128_shard(mask5, (7, 8) * 4)
+            _write_moe128_shard(mask7, (7, 8) * 4, extra_cb1=True)
+            bf16_output = None
+            for name, m, mode in cases:
+                with self.subTest(path=name, m=m):
+                    if name == "fp8" and torch.cuda.get_device_capability(0) < (8, 9):
+                        self.skipTest("FP8 MMA requires SM89 or newer")
+                    os.environ.pop("UTQ_CUDA_DECODE_SPLIT_K", None)
+                    if name == "split-k":
+                        os.environ["UTQ_CUDA_DECODE_SPLIT_K"] = "2"
+                    actual = run(mask5, 8, m, mode, name == "dequant")
+                    expected = run(mask7, 9, m, mode, name == "dequant")
+                    self.assertTrue(torch.equal(actual, expected), "Mask 5 and mask 7 differ")
+                    if name == "bf16":
+                        bf16_output = actual
+                    if name == "fp8" and bf16_output is not None:
+                        self.assertFalse(torch.equal(actual, bf16_output), "FP8 runtime fell back to BF16")
+
     def test_native_cuda_moe_forward_parity_and_cuda_graph(self) -> None:
         import torch.nn.functional as F
 
@@ -450,22 +639,29 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
                 y_pad = moe_op(x_pad, ids_pad, wts_pad, 0, 0, e_cnt, h_dim, h_dim, 0, 0.0, 0.0, 8, 2)
                 self.assertEqual(float(y_pad.abs().max().item()), 0.0)
 
-                # Real CUDA Graph capture + bit-exact replay across decode (M=2) and prefill (M=12)!
-                for m_graph in (2, 12):
+                # Capture BF16 decode and prefill, including the clamped activation.
+                for m_graph, mode, limit in ((1, 1, 10.0), (2, 0, 0.0), (12, 1, 2.0)):
                     sx = torch.randn((m_graph, h_dim), generator=g, dtype=torch.float32).to(
                         device="cuda:0", dtype=torch.bfloat16
                     )
+                    if limit == 10.0:
+                        sx.mul_(64.0)
                     sids = torch.randint(0, e_cnt, (m_graph, 2), generator=g, dtype=torch.int32).to("cuda:0")
                     swts = torch.softmax(torch.randn((m_graph, 2), generator=g, dtype=torch.float32), dim=-1).to("cuda:0")
                     s = torch.cuda.Stream()
+                    s.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(s):
-                        eager_y = moe_op(sx, sids, swts, 0, 0, e_cnt, h_dim, h_dim, 0, 0.0, 0.0, 8, 2)
+                        eager_y = moe_op(sx, sids, swts, 0, 0, e_cnt, h_dim, h_dim, mode, limit, 0.0, 8, 2)
                     torch.cuda.current_stream().wait_stream(s)
                     cg = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(cg):
-                        graph_y = moe_op(sx, sids, swts, 0, 0, e_cnt, h_dim, h_dim, 0, 0.0, 0.0, 8, 2)
+                        graph_y = moe_op(sx, sids, swts, 0, 0, e_cnt, h_dim, h_dim, mode, limit, 0.0, 8, 2)
                     cg.replay()
                     torch.cuda.synchronize()
+                    before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                    cg.replay()
+                    torch.cuda.synchronize()
+                    self.assertEqual(torch.cuda.memory_stats()["allocation.all.allocated"], before)
                     self.assertTrue(torch.equal(graph_y, eager_y), f"MoE CUDAGraph M={m_graph} mismatch vs eager!")
             finally:
                 if prev_rt is None:
@@ -536,16 +732,22 @@ class TestUtqVllmCudaRooflineParity(unittest.TestCase):
             prev_rt = _CUDA_RUNTIMES.get(0)
             try:
                 self.assertEqual(rt_full.load_moe_shard(0, shard_p), (e_cnt, h_dim, i_dim))
+                with self.assertRaisesRegex(RuntimeError, r"TP MoE slice requires I % .*128.*tp_world"):
+                    rt_r0.load_moe_shard_tp(0, shard_p, tp_rank=0, tp_world=3)
                 self.assertEqual(rt_r0.load_moe_shard_tp(0, shard_p, tp_rank=0, tp_world=2), (e_cnt, h_dim, i_dim // 2))
                 self.assertEqual(rt_r1.load_moe_shard_tp(0, shard_p, tp_rank=1, tp_world=2), (e_cnt, h_dim, i_dim // 2))
 
-                for m_tok, act_mode, slim in ((1, 0, 0.0), (4, 1, 2.0), (8, 0, 0.0), (16, 1, 2.0)):
+                for m_tok, act_mode, slim in (
+                    (1, 0, 0.0), (4, 1, 2.0), (8, 0, 0.0), (16, 1, 2.0), (1, 1, 10.0),
+                ):
                     x_bf16 = torch.randn((m_tok, h_dim), generator=g, dtype=torch.float32).to(
                         device="cuda:0", dtype=torch.bfloat16
                     )
                     ids = torch.randint(0, e_cnt, (m_tok, 2), generator=g, dtype=torch.int32).to("cuda:0")
                     wts = torch.softmax(torch.randn((m_tok, 2), generator=g, dtype=torch.float32), dim=-1).to("cuda:0")
 
+                    if slim == 10.0:
+                        x_bf16.mul_(64.0)
                     _CUDA_RUNTIMES[0] = rt_full
                     y_full = moe_op(x_bf16, ids, wts, 0, 0, e_cnt, h_dim, h_dim, act_mode, slim, 0.0, 8, 2).float()
                     _CUDA_RUNTIMES[0] = rt_r0

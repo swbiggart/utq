@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import json
 import math
@@ -13,6 +14,7 @@ import time
 from typing import Any, Iterable, Mapping, Sequence
 
 from .term import (
+    _LiveDisplay, _build_layer_ruler, _clip, _fmt_clock, _fmt_short_eta,
     _HIDE_CURSOR, _RESET, _SGR_CODES, _SHOW_CURSOR, is_quiet, open_safe_progress_handle,
     register_hidden_cursor, sanitize_json_value, sgr, supports_live_tui, supports_unicode,
     terminal_width, unregister_hidden_cursor, use_color,
@@ -43,27 +45,6 @@ _PHASE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
 _TERM_STATES = frozenset({"done", "resumed", "pooled"})
 
 
-def _build_layer_ruler(layer_ids: list[int]) -> str:
-    """Build a compact column-aligned ruler (`0, 16, 32, 48, last`) for up to 64 layers."""
-    n = len(layer_ids)
-    if n == 0:
-        return ""
-    buf, placed_until = [" "] * n, -1
-
-    def _place(pos: int, label: str) -> None:
-        nonlocal placed_until
-        if pos < 0 or pos + len(label) > n or pos <= placed_until:
-            return
-        buf[pos : pos + len(label)] = list(label)
-        placed_until = pos + len(label)
-
-    for offset in range(0, n, 16):
-        _place(offset, str(layer_ids[offset]))
-    if n > 1 and (last_pos := n - len(last_lbl := str(layer_ids[-1]))) > placed_until:
-        _place(last_pos, last_lbl)
-    return "".join(buf).rstrip()
-
-
 @dataclasses.dataclass
 class StageSpec:
     """Mutable stage descriptor rendered in the Horizon TUI stage table."""
@@ -76,27 +57,6 @@ class StageSpec:
     detail: str = ""
     started_at: float | None = None
     finished_at: float | None = None
-
-
-def _clip(text: str, max_len: int, *, ascii_only: bool = False) -> str:
-    if max_len <= 0:
-        return ""
-    if len(text) <= max_len:
-        return text
-    if ascii_only:
-        return text[:max_len] if max_len <= 3 else text[: max_len - 3] + "..."
-    return "…" if max_len == 1 else text[: max_len - 1] + "…"
-
-
-def _fmt_clock(seconds: float) -> str:
-    h, rem = divmod(max(0, int(round(seconds))), 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
-
-
-def _fmt_short_eta(seconds: float) -> str:
-    sec = max(0, int(round(seconds)))
-    return f"{sec // 60:02d}:{sec % 60:02d}" if sec < 3600 else f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
 
 
 def _extract_phase_timings(timings: Mapping[str, float] | None) -> dict[str, float]:
@@ -120,20 +80,23 @@ class EncodeProgressTUI:
         self._lock = threading.Lock()
         self._title, self._subtitle, self._backend = str(title), str(subtitle or ""), str(backend or "")
         self._stream = sys.stderr if stream is None else stream
+        if isinstance(self._stream, _LiveDisplay):
+            self._stream = self._stream.stream
+        self._display: _LiveDisplay | None = None
+        self._closing = False
         self._progress_jsonl = pathlib.Path(progress_jsonl) if progress_jsonl else None
         self._min_interval_s = max(0.0, float(min_interval_s))
         self._explicit_width = int(width) if width is not None else None
         self._started_at, self._closed, self._ok = time.monotonic(), False, True
         self.quiet = bool(quiet) or is_quiet()
         self._unicode = supports_unicode(self._stream)
-        eff_w = self._explicit_width if self._explicit_width is not None else terminal_width()
-        self.live = (
-            supports_live_tui(self._stream, no_tui=bool(no_tui), quiet=self.quiet)
-            and eff_w >= _MIN_LIVE_WIDTH
-        )
+        eff_w = self._effective_width()
+        self.live = eff_w >= _MIN_LIVE_WIDTH and supports_live_tui(self._stream, no_tui=no_tui, quiet=self.quiet)
         self._stages: dict[str, StageSpec] = {st.key: dataclasses.replace(st) for st in stages}
         self._stage_order: list[str] = [st.key for st in stages]
         self._layer_ids: list[int] = [int(lid) for lid in layer_ids]
+        self._fixed_layers = bool(self._layer_ids)
+        self._peak_workers = 1
         self._layer_state: dict[int, str] = {lid: "pending" for lid in self._layer_ids}
         self._layer_start_ts: dict[int, float] = {}
         self._active_workers: dict[str, int] = {}
@@ -143,17 +106,14 @@ class EncodeProgressTUI:
         self._phase_counts: dict[str, int] = {}
         self._recent: collections.deque[str] = collections.deque(maxlen=2)
         self._rendered_lines, self._cursor_hidden, self._last_draw_ts = 0, False, 0.0
-        self._last_stage_jsonl_ts: dict[str, float] = {}
+        self._last_stage_update_ts: dict[str, float] = {}
         self._progress_fh: Any | None = (
             open_safe_progress_handle(self._progress_jsonl) if self._progress_jsonl is not None else None
         )
         if self._progress_fh is not None:
             self._append_jsonl_locked({
-                "event": "run_start",
-                "schema_version": PROGRESS_JSONL_SCHEMA,
-                "title": self._title,
-                "subtitle": self._subtitle,
-                "backend": self._backend,
+                "event": "run_start", "schema_version": PROGRESS_JSONL_SCHEMA,
+                "title": self._title, "subtitle": self._subtitle, "backend": self._backend,
                 "stages": [
                     {"key": self._stages[k].key, "label": self._stages[k].label, "total": self._stages[k].total}
                     for k in self._stage_order
@@ -162,7 +122,24 @@ class EncodeProgressTUI:
             })
 
     def __enter__(self) -> EncodeProgressTUI:
+        with self._lock:
+            self._ensure_display_locked()
         return self
+
+    def _ensure_display_locked(self) -> None:
+        if self.live and not self._closing and self._display is None:
+            display = _LiveDisplay(self._stream, self.log, self._refresh)
+            display.start()
+            self._display = display
+
+    def _refresh(self) -> None:
+        with self._lock:
+            if self._display is sys.stderr:
+                self._redraw_locked(force=True)
+            elif self._rendered_lines:  # A nested display is taking over the same terminal.
+                self._write_locked(f"\x1b[{self._rendered_lines}A\r\x1b[J" + _SHOW_CURSOR)
+                self._rendered_lines, self._cursor_hidden = 0, False
+                unregister_hidden_cursor(self._stream)
 
     def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> bool:
         self.close(ok=(exc_type is None))
@@ -170,7 +147,7 @@ class EncodeProgressTUI:
 
     def _effective_width(self, width: int | None = None) -> int:
         raw = width if width is not None else (
-            self._explicit_width if self._explicit_width is not None else terminal_width()
+            self._explicit_width if self._explicit_width is not None else terminal_width(stream=self._stream)
         )
         return min(max(1, int(raw)), _MAX_FRAME_WIDTH)
 
@@ -204,6 +181,7 @@ class EncodeProgressTUI:
     def _redraw_locked(self, *, force: bool = False) -> None:
         if not self.live or self._closed:
             return
+        self._ensure_display_locked()  # Some callers manage the display with close() directly.
         now = time.monotonic()
         if not force and self._rendered_lines > 0 and (now - self._last_draw_ts) < self._min_interval_s:
             return
@@ -221,6 +199,12 @@ class EncodeProgressTUI:
         if not self.quiet and not self.live and line:
             self._write_locked(line.rstrip("\n") + "\n")
 
+    def _stage_line_locked(self, st: StageSpec, action: str, plain_line: str | None) -> None:
+        if plain_line is None:
+            count = f" {st.done}/{st.total} {st.unit}" if st.total else ""
+            plain_line = f"utq: {st.label} {action}{count} {st.detail}".rstrip()
+        self._emit_plain_locked(plain_line)
+
     def start_stage(self, key: str, *, total: int | None = None, detail: str | None = None, plain_line: str | None = None) -> None:
         with self._lock:
             st = self._ensure_stage_locked(key)
@@ -228,7 +212,7 @@ class EncodeProgressTUI:
             st.total = max(0, int(total)) if total is not None else st.total
             st.detail = str(detail) if detail is not None else st.detail
             self._append_jsonl_locked({"event": "stage_start", "stage": key, "total": st.total, "detail": st.detail})
-            self._emit_plain_locked(plain_line)
+            self._stage_line_locked(st, "start", plain_line)
             self._redraw_locked(force=True)
 
     def update_stage(
@@ -244,15 +228,15 @@ class EncodeProgressTUI:
             st.status = str(status) if status is not None else st.status
             now = time.monotonic()
             status_changed = st.status != prev
-            last_ts = self._last_stage_jsonl_ts.get(key)
+            last_ts = self._last_stage_update_ts.get(key)
             should_emit = (
                 status_changed
                 or (st.total > 0 and st.done >= st.total)
                 or last_ts is None
                 or (now - last_ts) >= self._min_interval_s
             )
-            if self._progress_jsonl is not None and should_emit:
-                self._last_stage_jsonl_ts[key] = now
+            if should_emit:
+                self._last_stage_update_ts[key] = now
                 self._append_jsonl_locked({
                     "event": "stage_progress",
                     "stage": key,
@@ -261,7 +245,8 @@ class EncodeProgressTUI:
                     "total": st.total,
                     "detail": st.detail,
                 })
-            self._emit_plain_locked(plain_line)
+            if should_emit or plain_line is not None:
+                self._stage_line_locked(st, "progress", plain_line)
             self._redraw_locked(force=status_changed)
 
     def finish_stage(
@@ -281,8 +266,21 @@ class EncodeProgressTUI:
                 "event": "stage_done", "stage": key, "status": st.status, "done": st.done,
                 "total": st.total, "detail": st.detail, "elapsed_s": round(max(0.0, now - st.started_at), 3),
             })
-            self._emit_plain_locked(plain_line)
+            self._stage_line_locked(st, st.status, plain_line)
             self._redraw_locked(force=True)
+
+    def _accept_layer_locked(self, lid: int) -> bool:
+        if lid not in self._layer_state:
+            if self._fixed_layers:
+                return False
+            self._layer_ids.append(lid)
+            self._layer_state[lid] = "pending"
+        return True
+
+    def _release_layer_locked(self, lid: int) -> float | None:
+        for worker in [w for w, active in self._active_workers.items() if active == lid]:
+            del self._active_workers[worker]
+        return self._layer_start_ts.pop(lid, None)
 
     def mark_layers(self, layer_ids: Iterable[int], state: str, *, stage_key: str | None = None) -> None:
         st_name = state if state in _LAYER_GLYPH else "pending"
@@ -290,8 +288,10 @@ class EncodeProgressTUI:
             newly = 0
             for raw_id in layer_ids:
                 lid = int(raw_id)
-                if lid not in self._layer_state:
-                    self._layer_ids.append(lid)
+                if not self._accept_layer_locked(lid):
+                    continue
+                self._release_layer_locked(lid)
+                self._append_jsonl_locked({"event": f"layer_{st_name}", "layer_id": lid, "state": st_name})
                 prev, self._layer_state[lid] = self._layer_state.get(lid, "pending"), st_name
                 newly += int(st_name in _TERM_STATES and prev not in _TERM_STATES)
             if newly > 0 and (stg := self._infer_layer_stage_locked(stage_key)) is not None:
@@ -301,13 +301,16 @@ class EncodeProgressTUI:
     def layer_start(self, layer_id: int, *, worker: str = "", stage_key: str | None = None, detail: str = "") -> None:
         lid = int(layer_id)
         with self._lock:
-            if lid not in self._layer_state:
-                self._layer_ids.append(lid)
+            if not self._accept_layer_locked(lid):
+                return
             self._layer_state[lid], self._layer_start_ts[lid] = "active", time.monotonic()
-            self._active_workers[str(worker).strip() or f"L{lid:03d}"] = lid
+            label = str(worker).strip() or f"L{lid:03d}"
+            self._active_workers[label] = lid
+            self._peak_workers = max(self._peak_workers, len(self._active_workers))
+            self._append_jsonl_locked({"event": "layer_start", "layer_id": lid, "worker": label, "detail": detail})
             if detail and stage_key is not None and stage_key in self._stages:
                 self._stages[stage_key].detail = str(detail)
-            self._redraw_locked(force=False)
+            self._redraw_locked(force=True)
 
     def layer_done(
         self, layer_id: int, *, worker: str = "", elapsed_s: float | None = None,
@@ -317,17 +320,12 @@ class EncodeProgressTUI:
     ) -> None:
         lid, st_name = int(layer_id), (state if state in _LAYER_GLYPH else "done")
         with self._lock:
-            if lid not in self._layer_state:
-                self._layer_ids.append(lid)
+            if not self._accept_layer_locked(lid):
+                return
             prev, self._layer_state[lid] = self._layer_state.get(lid, "pending"), st_name
-            t0 = self._layer_start_ts.pop(lid, None)
+            t0 = self._release_layer_locked(lid)
             dt = float(elapsed_s) if elapsed_s is not None else (max(0.0, time.monotonic() - t0) if t0 is not None else 0.0)
             w_lbl = str(worker).strip()
-            if w_lbl and self._active_workers.get(w_lbl) == lid:
-                self._active_workers.pop(w_lbl, None)
-            else:
-                for wk in [k for k, v in self._active_workers.items() if v == lid]:
-                    self._active_workers.pop(wk, None)
             if st_name == "done":
                 for mk, mv in (("snr", snr_db), ("herr", h_err_pct), ("fb", fb_pct), ("dt", dt if dt > 0 else None)):
                     if mv is not None and math.isfinite(float(mv)):
@@ -362,22 +360,21 @@ class EncodeProgressTUI:
 
     def log(self, message: str) -> None:
         with self._lock:
-            if self.quiet:
+            if self.quiet or self._closed:
                 return
-            msg = str(message).rstrip("\n")
-            if self.live and not self._closed:
-                if self._rendered_lines > 0:
-                    self._write_locked(f"\x1b[{self._rendered_lines}A\r\x1b[J")
-                    self._rendered_lines = 0
-                self._write_locked(msg + "\n")
-                self._redraw_locked(force=True)
-            else:
-                self._write_locked(msg + "\n")
+            if self.live and self._rendered_lines:
+                self._write_locked(f"\x1b[{self._rendered_lines}A\r\x1b[J")
+                self._rendered_lines = 0
+            self._write_locked(str(message).rstrip("\n") + "\n")
+            self._redraw_locked(force=True)
 
     def close(self, ok: bool = True) -> None:
         with self._lock:
-            if self._closed:
+            if self._closing:
                 return
+            self._closing, display = True, self._display
+        with display.finishing() if display else contextlib.nullcontext(), self._lock:
+            self._display = None
             self._ok, now = bool(ok), time.monotonic()
             if not ok:
                 for k in self._stage_order:
@@ -415,8 +412,14 @@ class EncodeProgressTUI:
             rem = sum(1 for lid in self._layer_ids if self._layer_state.get(lid) in ("pending", "active"))
             if rem <= 0:
                 return 0.0
-            if self._metric_counts["dt"] > 0:
-                return (self._metric_sums["dt"] / self._metric_counts["dt"]) * rem / max(1, len(self._active_workers))
+            if samples := self._metric_counts["dt"]:
+                rate = self._metric_sums["dt"] / samples / self._peak_workers
+                # Serial inline calibration measures encode only. Include capture time,
+                # excluding reused layers from the observed rate.
+                st = self._infer_layer_stage_locked(None)
+                if self._peak_workers == 1 and st and st.status == "running" and st.started_at is not None:
+                    rate = max(rate, (time.monotonic() - st.started_at) / samples)
+                return rate * rem
         for k in self._stage_order:
             st = self._stages[k]
             if st.status == "running" and st.total > 0 and st.done > 0 and st.started_at is not None:
@@ -428,7 +431,7 @@ class EncodeProgressTUI:
         dash = "-" if asc else "—"
         fill_ch, empty_ch = ("#", ".") if asc else ("█", "░")
         badge_txt, badge_sty = _STATUS_STYLE.get(st.status, (st.status.upper()[:7], "dim"))
-        lbl, prog_w = _clip(st.label, 16, ascii_only=asc), max(16, eff_w - 46)
+        lbl, prog_w = _clip(st.label, 16, ascii_only=asc), max(16, eff_w - 51)
         if st.started_at is None:
             t_col = dash
         else:
@@ -458,10 +461,10 @@ class EncodeProgressTUI:
                 enabled=col,
             )
         t_sty = "dim" if st.status in ("queued", "skip") else ""
-        t_txt = _clip(t_col, 15, ascii_only=asc)
+        t_txt = _clip(t_col, 20, ascii_only=asc)
         return (
             f"  {sgr(f'{lbl:<16}', 'bold' if st.status == 'running' else '', enabled=col)}"
-            f"  {sgr(f'{badge_txt:<7}', badge_sty, enabled=col)}  {prog_s}  {sgr(f'{t_txt:>15}', t_sty, enabled=col)}"
+            f"  {sgr(f'{badge_txt:<7}', badge_sty, enabled=col)}  {prog_s}  {sgr(f'{t_txt:>20}', t_sty, enabled=col)}"
         )
 
     def _layer_counts_locked(self) -> tuple[int, dict[str, int], int, float | None, str]:
@@ -530,8 +533,9 @@ class EncodeProgressTUI:
             + (" " * max(2, eff_w - len(title) - len(sub) - len(right))) + sgr(right, r_sty, enabled=color)
         ]
         if self._stage_order:
-            prog_w = max(16, eff_w - 46)
-            lines.extend(["", sgr(f"  {'Stage':<16}  {'Status':<7}  {'Progress':<{prog_w}}  {'Elapsed / ETA':>15}", "dim", enabled=color)])
+            prog_w = max(16, eff_w - 51)
+            header = f"  {'Stage':<16}  {'Status':<7}  {'Progress':<{prog_w}}  {'Elapsed / ETA':>20}"
+            lines.extend(["", sgr(header, "dim", enabled=color)])
             lines.extend(self._render_stage_row_locked(self._stages[k], eff_w, color) for k in self._stage_order[:5])
         if self._layer_ids:
             n_l, cnt, pend, _eta, tail = self._layer_counts_locked()

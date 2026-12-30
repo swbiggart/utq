@@ -309,6 +309,26 @@ def _docs_have_keys(docs: list[dict[str, Any]], keys: tuple[str, ...]) -> bool:
     return bool(docs) and all(all(k in d for k in keys) for d in docs)
 
 
+def _report_vision(report: dict, *, check_identity: bool) -> dict:
+    identity = report.get("evaluation_identity")
+    bound = identity.get("vision_quantization") if isinstance(identity, dict) else None
+    vision = report.get("vision_quantization")
+    if vision is None:
+        vision = bound
+    if check_identity and bound is not None and vision != bound:
+        raise ValueError("Contradictory vision_quantization and evaluation_identity")
+    if vision is None:
+        return {"vision_quantized": False}  # Earlier reports predate visual quantization.
+    if not isinstance(vision, dict) or not isinstance(vision.get("vision_quantized"), bool):
+        raise ValueError("Invalid vision_quantization in evaluation report")
+    if check_identity:
+        scope = "text_only_vision_untested" if vision["vision_quantized"] else "text_only"
+        for source in (report, identity, vision):
+            if isinstance(source, dict) and source.get("eval_scope", scope) != scope:
+                raise ValueError("Contradictory eval_scope and vision_quantization")
+    return vision
+
+
 def compare_reports(
     report_a: dict[str, Any],
     report_b: dict[str, Any],
@@ -321,6 +341,7 @@ def compare_reports(
     min_docs: int = DEFAULT_MIN_DOCS,
     allow_panel_mismatch: bool = False,
     allow_teacher_mismatch: bool = False,
+    allow_vision_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Compare two `utq.eval_report.v1` JSON reports with deterministic paired-document bootstrap."""
     if metric not in _METRIC_SPECS:
@@ -356,6 +377,16 @@ def compare_reports(
     arm_b_name = str(report_b.get("arm_name") or "arm_b")
     spec = _METRIC_SPECS[metric]
 
+    va, vb = (_report_vision(r, check_identity=not allow_teacher_mismatch) for r in (report_a, report_b))
+    keys = ("vision_tensor_count", "vision_params", "vision_bpw_x2_set", "vision_avg_bpw")
+    mismatch = va["vision_quantized"] != vb["vision_quantized"] or (
+        va["vision_quantized"] and any(va.get(k) != vb.get(k) for k in keys)
+    )
+    if mismatch and not (allow_vision_mismatch or allow_teacher_mismatch):
+        raise ValueError(
+            "Vision quantization differs. Text-only KL/PPL does not evaluate quantized vision weights, "
+            "and the footprints are not directly comparable. Pass --allow-vision-mismatch to compare anyway."
+        )
     if not allow_teacher_mismatch:
         from ._identity import validate_eval_identity_compat
 
@@ -500,6 +531,7 @@ def compare_reports(
 
     out: dict[str, Any] = {
         "schema": SCHEMA_COMPARE,
+        "vision_quantization": {"arm_a": va, "arm_b": vb, "mismatch": mismatch},
         "created_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "arm_a_name": arm_a_name,
         "arm_b_name": arm_b_name,

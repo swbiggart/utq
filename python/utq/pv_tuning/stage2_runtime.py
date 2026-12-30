@@ -140,6 +140,7 @@ class _LayerMajorCaptureFallback(RuntimeError):
 _SAFE_LAYER_TENSOR_KWARGS: frozenset[str] = frozenset({
     "attention_mask", "position_ids", "position_embeddings", "cache_position", "past_key_value",
     "past_key_values", "padding_mask", "cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "alibi",
+    "ple_input_ids", "conv_mask",
 })
 
 

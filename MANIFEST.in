@@ -2,6 +2,7 @@
 include LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md AGENTS.md SPEC.md INTEGRATING.md CITATION.cff CONTRIBUTING.md CHANGELOG.md pyproject.toml
 include scripts/lint.sh scripts/build_wheels.sh
 include tools/build_public_panel_v1.py tools/repack_wire_names.py tools/build_reuse_hashes.py
+recursive-include docker *
 recursive-include docs *.md *.svg *.csv
 recursive-include examples *.cpp *.c *.h *.md
 recursive-include include *.h
@@ -16,4 +17,5 @@ recursive-include conformance *
 recursive-include python *.py *.md
 recursive-include reference *.py
 recursive-include tests *.py *.cpp *.cu
+exclude tests/bench_cuda_reconstruction.cu
 global-exclude __pycache__ *.py[cod] .DS_Store *.so *.dylib *.metallib
