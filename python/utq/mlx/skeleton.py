@@ -572,12 +572,12 @@ def _resolve_vlm_model_class(
     if cfg.get("model_file"):
         raise ValueError("Legacy mlx-vlm resolver requires a built-in model without model_file")
     normalize = getattr(vlm_utils, "get_model_type", None)
-    name = normalize(cfg) if callable(normalize) else cfg.get("model_type")
-    if name == "qwen4_moe":
-        name = "qwen4_exp"
-    if not isinstance(name, str) or not name.isidentifier():
-        raise ValueError(f"Invalid built-in mlx-vlm model type {name!r}")
+    raw_name = normalize(cfg) if callable(normalize) else cfg.get("model_type")
+    if not isinstance(raw_name, str) or not raw_name.isidentifier():
+        raise ValueError(f"Invalid built-in mlx-vlm model type {raw_name!r}")
+    # oMLX wraps modern resolvers with the legacy signature. Both built-in names are valid.
+    name = "qwen4_exp" if raw_name == "qwen4_moe" else raw_name
     model_class, _ = resolve(config=cfg, model_path=None)
-    if getattr(model_class, "__name__", None) != f"mlx_vlm.models.{name}":
+    if getattr(model_class, "__name__", None) not in {f"mlx_vlm.models.{raw_name}", f"mlx_vlm.models.{name}"}:
         raise ValueError(f"Expected registered mlx_vlm.models.{name} model")
     return model_class

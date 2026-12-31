@@ -23,6 +23,51 @@ from test_utq_hf import (
 
 @unittest.skipUnless(HAS_HF, "PyTorch + transformers not installed; skipping utq.hf tests")
 class TestUtqHfDispatch(unittest.TestCase):
+    def test_moe_bf16_output_and_fp32_fallback(self) -> None:
+        from utq.hf import UTQMoE
+
+        for dtype, capability, hidden, rows, direct in (
+            (torch.bfloat16, "has_moe_bf16_io_api", 128, 32, True),
+            (torch.bfloat16, "has_moe_bf16_io_api", 123, 33, True),
+            (torch.bfloat16, "has_moe_bf16_io_api", 123, 0, False),
+            (torch.bfloat16, None, 123, 2, False),
+            (torch.float32, "has_moe_bf16_io_api", 123, 2, False),
+        ):
+            with self.subTest(dtype=dtype, capability=capability, hidden=hidden, rows=rows):
+                rt = mock.Mock(spec=["device_id", "moe_forward_dev_bf16", "moe_forward_dev_bf16_io"], device_id=0)
+                if capability:
+                    setattr(rt, capability, True)
+                with mock.patch.object(torch, "device", return_value=torch.device("cpu")):
+                    moe = UTQMoE(3, 8, hidden, 64, runtime=rt, padded_hidden=128, prefill_threshold=33, prefill_mode=2)
+                x = torch.ones((1, rows, hidden), dtype=dtype)
+                ids = torch.zeros((rows, 2), dtype=torch.long)
+                weights = torch.ones((rows, 2))
+                with mock.patch.object(torch.cuda, "current_stream") as stream, mock.patch.object(
+                    torch, "empty", side_effect=torch.zeros
+                ) as alloc:
+                    stream.return_value.cuda_stream = 42
+                    y = moe(x, ids, weights)
+                self.assertEqual((y.shape, y.dtype), (x.shape, dtype))
+                if not rows:
+                    stream.assert_not_called()
+                    rt.moe_forward_dev_bf16_io.assert_not_called()
+                    rt.moe_forward_dev_bf16.assert_not_called()
+                    continue
+                width, out_dtype = (hidden, torch.bfloat16) if direct else (128, torch.float32)
+                alloc.assert_called_once_with((rows, width), dtype=out_dtype, device=x.device)
+                if direct:
+                    rt.moe_forward_dev_bf16.assert_not_called()
+                    rt.moe_forward_dev_bf16_io.assert_called_once()
+                    args = rt.moe_forward_dev_bf16_io.call_args.args
+                    self.assertEqual(args[-2:], (hidden, y.data_ptr()))
+                else:
+                    rt.moe_forward_dev_bf16_io.assert_not_called()
+                    rt.moe_forward_dev_bf16.assert_called_once()
+                    args = rt.moe_forward_dev_bf16.call_args.args
+                    self.assertEqual(len(args), 12)
+                self.assertEqual(args[:2], (42, 3))
+                self.assertEqual(args[5:11], (rows, 2, 2 if rows >= 33 else 0, 0, 0.0, 0.0))
+
     def test_utq_embedding_capture_safe_fixed_shape_parity(self) -> None:
         from utq.hf import UTQEmbedding
 

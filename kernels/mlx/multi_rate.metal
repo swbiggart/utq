@@ -111,6 +111,75 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
         utq_mr_store8<CB_ID, RATE_X2, 7u>(w, lut, dst, lane);
     }
 };
+
+// Both prefill kernels use the same packed LUT and expert word offsets.
+template <int K_ACT, int C0, int R0, int C1, int R1, int C2, int R2, int C3, int R3,
+          int C4, int R4, int C5, int R5, int C6, int R6, int C7, int R7>
+struct UtqMrPreBuckets {
+    static inline bool load(uint rcb, const device half* lut_all, threadgroup half* s_lut, uint tid) {
+        if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
+            UtqMrPreLutSlot<(0 < K_ACT), uint(C0)>::run(lut_all, s_lut, tid);
+        } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
+            UtqMrPreLutSlot<(1 < K_ACT), uint(C1)>::run(lut_all, s_lut, tid);
+        } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
+            UtqMrPreLutSlot<(2 < K_ACT), uint(C2)>::run(lut_all, s_lut, tid);
+        } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
+            UtqMrPreLutSlot<(3 < K_ACT), uint(C3)>::run(lut_all, s_lut, tid);
+        } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
+            UtqMrPreLutSlot<(4 < K_ACT), uint(C4)>::run(lut_all, s_lut, tid);
+        } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
+            UtqMrPreLutSlot<(5 < K_ACT), uint(C5)>::run(lut_all, s_lut, tid);
+        } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
+            UtqMrPreLutSlot<(6 < K_ACT), uint(C6)>::run(lut_all, s_lut, tid);
+        } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
+            UtqMrPreLutSlot<(7 < K_ACT), uint(C7)>::run(lut_all, s_lut, tid);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    static inline void unpack(uint rcb, const device uint* w_exp, ulong gi, const threadgroup half* s_lut,
+                              threadgroup half* dst, uint lane) {
+        if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
+            UtqMrPreUnpackSlot<(0 < K_ACT), uint(C0), uint(R0)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
+            UtqMrPreUnpackSlot<(1 < K_ACT), uint(C1), uint(R1)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
+            UtqMrPreUnpackSlot<(2 < K_ACT), uint(C2), uint(R2)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
+            UtqMrPreUnpackSlot<(3 < K_ACT), uint(C3), uint(R3)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
+            UtqMrPreUnpackSlot<(4 < K_ACT), uint(C4), uint(R4)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
+            UtqMrPreUnpackSlot<(5 < K_ACT), uint(C5), uint(R5)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
+            UtqMrPreUnpackSlot<(6 < K_ACT), uint(C6), uint(R6)>::run(w_exp, gi, s_lut, dst, lane);
+        } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
+            UtqMrPreUnpackSlot<(7 < K_ACT), uint(C7), uint(R7)>::run(w_exp, gi, s_lut, dst, lane);
+        }
+    }
+};
+
+template <uint LIVE, uint LD>
+inline void utq_mr_mma(const threadgroup half* a, const threadgroup half* weights, uint sg,
+                       thread simdgroup_float8x8 (&sums)[4][4]) {
+    #pragma unroll
+    for (uint p = 0u; p < 64u; p += 8u) {
+        simdgroup_half8x8 ws[4];
+        #pragma unroll
+        for (uint n = 0u; n < 4u; ++n) {
+            simdgroup_load(ws[n], weights + (sg * 32u + n * 8u) * LD + p, LD, ulong2(0), true);
+        }
+        #pragma unroll
+        for (uint m = 0u; m < LIVE; ++m) {
+            simdgroup_half8x8 xs;
+            simdgroup_load(xs, a + m * 8u * LD + p, LD);
+            #pragma unroll
+            for (uint n = 0u; n < 4u; ++n) simdgroup_multiply_accumulate(sums[m][n], xs, ws[n], sums[m][n]);
+        }
+    }
+}
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_MULTI_RATE_HEADER ===
 
 // === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_MULTI_DEC_GU_ACT_SRC ===
@@ -337,26 +406,8 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
     alignas(16) threadgroup half weights[128u * LD];
     alignas(16) threadgroup half a[BM * LD];
 
-    bool matched = true;
-    if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
-        UtqMrPreLutSlot<(0 < K_ACT), uint(C0)>::run(lut_all, s_lut, tid);
-    } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
-        UtqMrPreLutSlot<(1 < K_ACT), uint(C1)>::run(lut_all, s_lut, tid);
-    } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
-        UtqMrPreLutSlot<(2 < K_ACT), uint(C2)>::run(lut_all, s_lut, tid);
-    } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
-        UtqMrPreLutSlot<(3 < K_ACT), uint(C3)>::run(lut_all, s_lut, tid);
-    } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
-        UtqMrPreLutSlot<(4 < K_ACT), uint(C4)>::run(lut_all, s_lut, tid);
-    } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
-        UtqMrPreLutSlot<(5 < K_ACT), uint(C5)>::run(lut_all, s_lut, tid);
-    } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
-        UtqMrPreLutSlot<(6 < K_ACT), uint(C6)>::run(lut_all, s_lut, tid);
-    } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
-        UtqMrPreLutSlot<(7 < K_ACT), uint(C7)>::run(lut_all, s_lut, tid);
-    } else {
-        matched = false;
-    }
+    using Buckets = UtqMrPreBuckets<K_ACT, C0, R0, C1, R1, C2, R2, C3, R3, C4, R4, C5, R5, C6, R6, C7, R7>;
+    const bool matched = Buckets::load(rcb, lut_all, s_lut, tid);
     if (!matched) {
         for (uint j = tid; j < rows * BN; j += 128u) {
             const uint n = n0 + (j % BN);
@@ -370,9 +421,11 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const uint live = (rows + 7u) / 8u;
     simdgroup_float8x8 sums[4][4];
     #pragma unroll
     for (uint m = 0u; m < 4u; ++m) {
+        if (m * 8u >= rows) continue;
         #pragma unroll
         for (uint n = 0u; n < 4u; ++n) sums[m][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
@@ -381,29 +434,14 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
         threadgroup half* dst = weights + tid * LD;
         if (rt_ok) {
             const ulong gi = rt_grp_base + ulong(k);
-            if (0 < K_ACT && rcb == ((uint(C0) << 5u) | uint(R0))) {
-                UtqMrPreUnpackSlot<(0 < K_ACT), uint(C0), uint(R0)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (1 < K_ACT && rcb == ((uint(C1) << 5u) | uint(R1))) {
-                UtqMrPreUnpackSlot<(1 < K_ACT), uint(C1), uint(R1)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (2 < K_ACT && rcb == ((uint(C2) << 5u) | uint(R2))) {
-                UtqMrPreUnpackSlot<(2 < K_ACT), uint(C2), uint(R2)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (3 < K_ACT && rcb == ((uint(C3) << 5u) | uint(R3))) {
-                UtqMrPreUnpackSlot<(3 < K_ACT), uint(C3), uint(R3)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (4 < K_ACT && rcb == ((uint(C4) << 5u) | uint(R4))) {
-                UtqMrPreUnpackSlot<(4 < K_ACT), uint(C4), uint(R4)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (5 < K_ACT && rcb == ((uint(C5) << 5u) | uint(R5))) {
-                UtqMrPreUnpackSlot<(5 < K_ACT), uint(C5), uint(R5)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (6 < K_ACT && rcb == ((uint(C6) << 5u) | uint(R6))) {
-                UtqMrPreUnpackSlot<(6 < K_ACT), uint(C6), uint(R6)>::run(w_exp, gi, s_lut, dst, lane);
-            } else if (7 < K_ACT && rcb == ((uint(C7) << 5u) | uint(R7))) {
-                UtqMrPreUnpackSlot<(7 < K_ACT), uint(C7), uint(R7)>::run(w_exp, gi, s_lut, dst, lane);
-            }
+            Buckets::unpack(rcb, w_exp, gi, s_lut, dst, lane);
         } else {
             #pragma unroll
             for (uint j = 0u; j < 64u; j += 4u) *reinterpret_cast<threadgroup half4*>(dst + j) = half4(0.0h);
         }
         #pragma unroll
         for (uint r = tid >> 3; r < BM; r += 16u) {
+            if (r >= live * 8u) continue;
             const uint c = (tid & 7u) * 8u;
             const uint src = (r < rows) ? ((USE_TOK_ORDER != 0) ? tok_order[start + r] : (start + r)) : 0u;
             *reinterpret_cast<threadgroup uint4*>(a + r * LD + c) = (r < rows)
@@ -412,26 +450,18 @@ struct UtqMrPreUnpackSlot<true, CB_ID, RATE_X2> {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma unroll
-        for (uint p = 0u; p < 64u; p += 8u) {
-            simdgroup_half8x8 xs[4], ws[4];
-            #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                simdgroup_load(xs[i], a + i * 8u * LD + p, LD);
-                simdgroup_load(ws[i], weights + (sg * 32u + i * 8u) * LD + p, LD, ulong2(0), true);
-            }
-            #pragma unroll
-            for (uint m = 0u; m < 4u; ++m) {
-                #pragma unroll
-                for (uint n = 0u; n < 4u; ++n) simdgroup_multiply_accumulate(sums[m][n], xs[m], ws[n], sums[m][n]);
-            }
-        }
+        // One uniform branch per K group keeps the inner MMA loops fully unrolled.
+        if (live == 1u) utq_mr_mma<1, LD>(a, weights, sg, sums);
+        else if (live == 2u) utq_mr_mma<2, LD>(a, weights, sg, sums);
+        else if (live == 3u) utq_mr_mma<3, LD>(a, weights, sg, sums);
+        else utq_mr_mma<4, LD>(a, weights, sg, sums);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     threadgroup float* tmp = reinterpret_cast<threadgroup float*>(weights);
     #pragma unroll
     for (uint m = 0u; m < 4u; ++m) {
+        if (m * 8u >= rows) continue;
         #pragma unroll
         for (uint n = 0u; n < 4u; ++n) simdgroup_store(sums[m][n], tmp + m * 8u * 128u + sg * 32u + n * 8u, 128u);
     }

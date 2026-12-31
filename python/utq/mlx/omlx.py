@@ -194,9 +194,12 @@ def _install(model: Any) -> Any:
     from . import UTQMLXLinear, UTQMLXPerExpertSwitchGLU, UTQMLXSwitchGLU
     from .dual_rate import DualRate
     from .exact_verify import _prefill_aware_model
+    from .multi_rate import MultiRate
+    from .omlx_route import ExactSharedExpertPlan, routed_plan, verifier_topk
     from .shared_expert import SharedExpertPlan, _probe_matches
 
-    _check_runtime(lang, router)
+    verifier = _check_runtime(lang, router)
+    legacy_residual = hasattr(lang, "_VERIFIER")
     lm = model.language_model
     if type(lm) is not lang.LanguageModel:
         raise ValueError("unexpected Qwen4 language model")
@@ -210,21 +213,24 @@ def _install(model: Any) -> Any:
     linears = [m for _, m in lm.named_modules() if type(m) is UTQMLXLinear]
     if len(linears) != 221:
         raise ValueError("unexpected Qwen4 UTQ projection inventory")
-    block_type = lang.Qwen3_5MoeSparseMoeBlock
+    block_types = (lang.Qwen3_5MoeSparseMoeBlock, getattr(lang, "Qwen4ExpSparseMoeBlock", None))
+    block_type = type(layers[0].mlp)
+    if block_type not in block_types:
+        raise ValueError("unexpected Qwen4 sparse block")
     composed = block_type.__call__
+    shared_type = SharedExpertPlan if legacy_residual else ExactSharedExpertPlan
 
     class Routed(nn.Module):
         # No projection handles: oMLX's affine gather path cannot consume UTQ shards.
         def __init__(self, switch, top_k):
             super().__init__()
             self.original = switch
-            self.plan = (DualRate(switch, top_k=top_k) if type(switch) is UTQMLXPerExpertSwitchGLU
-                         and env_bool("UTQ_MLX_DUAL_RATE", True) else None)
+            self.plan = routed_plan(switch, top_k) if type(switch) is UTQMLXPerExpertSwitchGLU else None
 
         def __call__(self, x, indices):
             plan = self.plan
             if plan is not None and plan.matches(self.original):
-                return plan.run(self.original, x, indices)
+                return plan.run(self.original, x, indices, exact_rows=exact_rows.get() and x.shape[1] <= 8)
             return self.original(x, indices)
 
     class UTQTrellisMoE(block_type, _VerifyMoE):
@@ -239,7 +245,7 @@ def _install(model: Any) -> Any:
             self.shared_expert_gate = block.shared_expert_gate
             self.switch_mlp = Routed(block.switch_mlp, block.top_k)
             self._shared_plan = (
-                SharedExpertPlan.try_create(block, UTQMLXLinear, nn.Linear)
+                shared_type.try_create(block, UTQMLXLinear, nn.Linear)
                 if self.switch_mlp.plan is not None and env_bool("UTQ_MLX_SHARED_FUSED", True)
                 else None
             )
@@ -284,17 +290,20 @@ def _install(model: Any) -> Any:
             return run(x)
 
         def _route(self, x, shared_w):
-            routing = router.softmax_topk_rows(self._router(x), 8)
-            if routing is None:
-                return composed(self, x)
-            indices, scores = routing
+            if legacy_residual:
+                routing = router.softmax_topk_rows(self._router(x), 8)
+                if routing is None:
+                    return composed(self, x)
+                indices, scores = routing
+            else:
+                indices, scores = verifier_topk(mx, self._router(x), self.top_k)
             routed = self["switch_mlp"](x, indices)
             if (shared_w is not None and self._shared_plan is not None
                     and scores.dtype == routed.dtype == mx.bfloat16):
                 return self._shared_plan.run(x, routed, scores, shared_w)
             shared = self["shared_expert"](x)
             gate = (self["shared_expert_gate"](x) if x.shape[1] == 1
-                    else lang._VERIFIER._linear(self["shared_expert_gate"], x))
+                    else verifier._linear(self["shared_expert_gate"], x))
             result = router.fused_moe_combine(routed, scores, shared, gate)
             if result is not None:
                 return result
@@ -304,21 +313,23 @@ def _install(model: Any) -> Any:
         """Trace the checked hyper-connection after its first eager kernel validation."""
 
         def __call__(self, hyper_input, target_verify=False, write=None):
+            extra = (target_verify, write) if legacy_residual else ()
             if (hyper_input.ndim != 3 or hyper_input.shape[0] != 1 or hyper_input.dtype != mx.bfloat16
                     or not 1 <= hyper_input.shape[1] <= (8 if target_verify else 1)
                     or not exact_rows.get()):
-                return super().__call__(hyper_input, target_verify, write)
+                return super().__call__(hyper_input, *extra)
             slot = "_utq_hc_verify" if target_verify else "_utq_hc_decode"
             cache = cached_per_module(self, slot, lambda _: {})
             pending = write is not None
             run = cache.get(pending)
             if run is None:
-                result = super().__call__(hyper_input, target_verify, write)
+                result = super().__call__(hyper_input, *extra)
                 ref = weakref.ref(self)
 
                 def step(x, *args):
                     with live_rows.paused():
-                        return lang.Qwen4ExpGatedResidual.__call__(ref(), x, target_verify, args or None)
+                        extra = (target_verify, args or None) if legacy_residual else ()
+                        return lang.Qwen4ExpGatedResidual.__call__(ref(), x, *extra)
 
                 cache[pending] = mx.compile(step)
                 return result
@@ -331,7 +342,7 @@ def _install(model: Any) -> Any:
     residuals = [
         module for module in residuals
         if _aux_bind.is_dense_bf16_residual(module, nn, mx)
-        and not _aux_bind.is_int8_linear(getattr(module, "input_mix_weight_down", None))
+        and not (legacy_residual and _aux_bind.is_int8_linear(getattr(module, "input_mix_weight_down", None)))
     ]
     replacements = []
     for layer in layers:
@@ -344,19 +355,18 @@ def _install(model: Any) -> Any:
             raise ValueError("unexpected Qwen4 router or expert layout")
         replacements.append((layer, block, UTQTrellisMoE(block).eval()))
 
-    # Force lazy Metal compilation and validate every dual-rate & shared-expert template before publishing.
-    tested = set()
+    # Validate each routed and shared template before publishing.
     tested_shared = set()
-    dual_layers = 0
+    dual_layers = multi_layers = 0
     shared_layers = 0
     for _, original, replacement in replacements:
         plan = replacement.switch_mlp.plan
         if plan is not None:
-            dual_layers += 1
-            key = tuple(plan.template)
-            if key not in tested:
-                tested.add(key)
-                plan.verify(original.switch_mlp)
+            if not plan.matches(original.switch_mlp):
+                raise ValueError("stale routed MoE plan")
+            plan.verify_once(original.switch_mlp)
+            dual_layers += isinstance(plan, DualRate)
+            multi_layers += isinstance(plan, MultiRate)
         splan = replacement._shared_plan
         if splan is not None:
             skey = splan.template
@@ -371,8 +381,8 @@ def _install(model: Any) -> Any:
     _, original, candidate = replacements[0]
     probe = ((mx.arange(2048) % 31 - 15) * 0.0625).astype(mx.bfloat16).reshape(1, 1, 2048)
     ref = original(probe)
-    got = candidate._route(probe, None)
-    if not _probe_matches(mx, got, ref):
+    got = candidate._small(probe)
+    if got is None or not _probe_matches(mx, got, ref):
         raise ValueError("oMLX routed MoE probe disagrees with the original block")
     plans = _gdn_plans(lang, layers, mx, UTQMLXLinear)
     resident = _resident_table(lang, layers, mx, nn)
@@ -380,7 +390,9 @@ def _install(model: Any) -> Any:
     # Nothing touches the original model until every layer passes validation.
     hc_swaps: list[tuple[Any, str, Any]] = []
     try:
-        hc_swaps = _aux_bind.promote_omlx_int8_hc(lm.model, mx, nn)
+        # Only the legacy fused residual consumes affine weights. Preserve native int8 rounding otherwise.
+        if legacy_residual:
+            hc_swaps = _aux_bind.promote_omlx_int8_hc(lm.model, mx, nn)
         for module in residuals:
             module.__class__ = UTQResidual
         for layer, _, replacement in replacements:
@@ -396,7 +408,7 @@ def _install(model: Any) -> Any:
         for module, decode, verify in plans:
             cached_per_module(module, "_omlx_qwen4_decode_plan", lambda _, plan=decode: plan)
             cached_per_module(module, "_omlx_qwen4_verify_plan", lambda _, plan=verify: plan)
-        restore = _hook_verifier(lang._VERIFIER) if dual_layers else None
+        restore = _hook_verifier(verifier) if dual_layers or multi_layers else None
     except Exception:
         for mod, attr, old in reversed(hc_swaps):
             mod[attr] = old
@@ -415,12 +427,13 @@ def _install(model: Any) -> Any:
         raise
     has_res = resident is not None or bool((getattr(model, "_utq_nf4_ple_stats", None) or {}).get("resident"))
     _set_install_stats(
-        fused_enabled=True, layers=len(layers), dual_layers=dual_layers, gdn_plans=len(plans),
+        fused_enabled=True, layers=len(layers), dual_layers=dual_layers, multi_layers=multi_layers,
+        gdn_plans=len(plans),
         exact_linears=len(linears), resident_ple=has_res, shared_fused=shared_layers == len(layers), skip_reason=None,
     )
     _LOG.info(
-        "UTQ Qwen4 oMLX fusion active on %d layers (%d dual-rate, %d GDN plans, %d exact linears, resident_ple=%s)",
-        len(layers), dual_layers, len(plans), len(linears), has_res,
+        "UTQ Qwen4 oMLX fusion active on %d layers (%d dual, %d multi, %d GDN, %d exact, resident_ple=%s)",
+        len(layers), dual_layers, multi_layers, len(plans), len(linears), has_res,
     )
     return restore
 
@@ -506,7 +519,7 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
                         except ContractError as exc2:
                             disable("DeepSeek-V4.1", exc2)
         from . import load
-        token = _STANDALONE_FAST_PATHS.set(False)
+        token = _STANDALONE_FAST_PATHS.set(not (is_vlm and enabled and "Qwen4" not in disabled))
         try:
             loaded = load(name, backend="mlx_vlm" if is_vlm else "mlx_lm", trust_remote_code=_is_trusted_dir(name))
         finally:
@@ -521,6 +534,7 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
                 restore = _install(loaded[0])
                 if restore is not None and hooks is not None:
                     hooks.callback(restore)
+                return loaded
             except ContractError as exc:
                 disable("Qwen4", exc)
             except Exception as exc:
@@ -528,6 +542,9 @@ def _adapter(version: str, original: Any, hooks: ExitStack | None = None) -> Any
                 _LOG.warning("UTQ oMLX fusion skipped for %s (%s). Using stock utq.mlx.", Path(name).name, exc)
         else:
             _set_install_stats(fused_enabled=False, skip_reason="non-VLM model" if not is_vlm else "stock loader")
+        if qwen4:
+            from .exact_verify import _preserve_qwen4_prefill
+            _preserve_qwen4_prefill(loaded[0])
         return loaded
 
     dispatch._utq_fused_enabled = enabled

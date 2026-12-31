@@ -230,15 +230,15 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             self.assertEqual(default_moe_prefill_mode(), 2)
             self.assertFalse(materialize_embedding_requested())
             vcfg = UTQConfig()
-            self.assertEqual((vcfg.prefill_threshold, vcfg.moe_prefill_threshold, vcfg.moe_prefill_mode), (64, 8, 2))
+            self.assertEqual((vcfg.prefill_threshold, vcfg.moe_prefill_threshold, vcfg.moe_prefill_mode), (64, 33, 2))
 
         with mock.patch.dict(
             os.environ,
-            {"UTQ_PREFILL_THRESHOLD": "32", "UTQ_MOE_PREFILL_THRESHOLD": "16", "UTQ_MOE_PREFILL_MODE": "int8"},
+            {"UTQ_PREFILL_THRESHOLD": "32", "UTQ_MOE_PREFILL_THRESHOLD": "24", "UTQ_MOE_PREFILL_MODE": "int8"},
             clear=False,
         ):
             vcfg = UTQConfig.from_config({"format": "utq.v1", "min_reader_version": 1, "packaging_mode": "complete"})
-            self.assertEqual((vcfg.prefill_threshold, vcfg.moe_prefill_threshold, vcfg.moe_prefill_mode), (32, 16, 1))
+            self.assertEqual((vcfg.prefill_threshold, vcfg.moe_prefill_threshold, vcfg.moe_prefill_mode), (32, 24, 1))
 
         with mock.patch.dict(os.environ, {"UTQ_MOE_PREFILL_MODE": "bf16"}, clear=False):
             self.assertEqual(default_moe_prefill_mode(), 2)

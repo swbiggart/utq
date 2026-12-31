@@ -5,10 +5,20 @@ from __future__ import annotations
 import pathlib
 from typing import Any
 
-from .._core.cuda_binders import default_moe_prefill_mode, default_moe_prefill_threshold
+from .._core.cuda_binders import default_moe_prefill_mode
 from .._core.cuda_fp8 import UTQ_CUDA_MOE_PREFILL_BF16, UTQ_CUDA_MOE_PREFILL_FP8, is_deterministic_batch_active
 from .._core.cuda_ops import UtqCudaRuntime
+from .._core.env import env_int
 from .linear import _torch_nn_module_base
+
+
+# Kept outside utq._core so changing the serving default does not perturb encoder_tag.
+def _default_hf_moe_prefill_threshold() -> int:
+    for env_name in ("UTQ_MOE_PREFILL_THRESHOLD", "UTQ_PREFILL_THRESHOLD"):
+        val = env_int(env_name, default=None, min_value=1, strict=False)
+        if val is not None:
+            return int(val)
+    return 33
 
 
 class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
@@ -49,7 +59,7 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
         self.act_mode = int(act_mode)
         self.swiglu_limit = float(swiglu_limit)
         self.linear_beta = float(linear_beta)
-        eff_thresh = default_moe_prefill_threshold() if prefill_threshold is None else int(prefill_threshold)
+        eff_thresh = _default_hf_moe_prefill_threshold() if prefill_threshold is None else int(prefill_threshold)
         eff_mode = default_moe_prefill_mode() if prefill_mode is None else int(prefill_mode)
         if eff_mode not in (1, 2, 4):
             raise ValueError(f"Unsupported prefill_mode={eff_mode} (expected 1, 2, or 4)")
@@ -202,11 +212,10 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
         valid_mask = (eids_raw >= 0) & (eids_raw < self.num_experts)
         eids_u32 = torch.where(valid_mask, eids_raw, torch.zeros_like(eids_raw))
         wts_f32 = torch.where(valid_mask, wts_raw, torch.zeros_like(wts_raw))
-        y_f32 = torch.empty((m, self.padded_hidden), dtype=torch.float32, device=hidden_states.device)
 
         stream_ptr = int(torch.cuda.current_stream(hidden_states.device).cuda_stream)
         is_prefill = self.prefill_mode if m >= self.prefill_threshold else 0
-        self._runtime.moe_forward_dev_bf16(
+        args = (
             stream_ptr,
             self.layer_idx,
             int(x_bf16.data_ptr()),
@@ -218,9 +227,14 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
             self.act_mode,
             self.swiglu_limit,
             self.linear_beta,
-            int(y_f32.data_ptr()),
         )
+        if hidden_states.dtype == torch.bfloat16 and getattr(self._runtime, "has_moe_bf16_io_api", False):
+            y_bf16 = torch.empty((m, self.hidden_dim), dtype=torch.bfloat16, device=hidden_states.device)
+            self._runtime.moe_forward_dev_bf16_io(*args, self.hidden_dim, int(y_bf16.data_ptr()))
+            return y_bf16.reshape(*lead_shape, self.hidden_dim)
 
+        y_f32 = torch.empty((m, self.padded_hidden), dtype=torch.float32, device=hidden_states.device)
+        self._runtime.moe_forward_dev_bf16(*args, int(y_f32.data_ptr()))
         y_out = y_f32[:, : self.hidden_dim] if self.hidden_dim < self.padded_hidden else y_f32
         return y_out.to(dtype=hidden_states.dtype).reshape(*lead_shape, self.hidden_dim)
 

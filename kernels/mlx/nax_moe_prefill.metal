@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Apple Silicon M5+ Metal 4 NAX (mpp::tensor_ops::matmul2d) grouped MoE prefill.
 // Zero-wire FP16-operand / FP32-accumulate grouped GEMM (BM=64, NSG=4, LD=68)
-// with direct device tA reads and 2D L2 tile swizzle for DualRate (K=2) and
-// generic single-rate lane-major UTQMLXSwitchGLU (K=1).
+// with direct device tA reads and 2D L2 tile swizzle for single-rate
+// UTQMLXSwitchGLU (K=1), DualRate (K=2), and MultiRate (K=2..8).
 // === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_NAX_MOE_HEADER ===
 template<uint C, uint R, uint T>
 inline void utq_nax_store8(thread const uint* w, const threadgroup half* lut, threadgroup half* dst, uint lane) {
@@ -402,3 +402,133 @@ inline void utq_nax_unpack64(const device uint* words, const threadgroup half* l
         }
     }
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_NAX_MOE_DN_SRC ===
+
+// === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_NAX_MULTI_PRE_SRC ===
+    // Rotated inputs are contiguous in expert order. Shared signs retain per-token scales.
+    static_assert(!((GU != 0) && (OUT_SCATTER != 0)), "GU fused NAX prefill does not support OUT_SCATTER");
+    constexpr uint BM = 64u, LD = 68u, BN = GU ? 64u : 128u;
+    const uint num_e = params[0], K = params[1], pad_N = params[2], orig_N = params[3], tm_tot = params[4];
+    const uint TN_TOT = pad_N / BN;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint lin_t = threadgroup_position_in_grid.y * TN_TOT + threadgroup_position_in_grid.x;
+    const uint grp_sz = min(8u, tm_tot);
+    const uint full_m = (tm_tot / grp_sz) * grp_sz * TN_TOT;
+    uint tile_idx, tn_idx;
+    if (lin_t < full_m) {
+        const uint tm_base = (lin_t / (grp_sz * TN_TOT)) * grp_sz;
+        const uint t_band = lin_t % (grp_sz * TN_TOT);
+        tile_idx = tm_base + (t_band % grp_sz);
+        tn_idx = t_band / grp_sz;
+    } else {
+        const uint tm_base = (tm_tot / grp_sz) * grp_sz;
+        const uint band_h = tm_tot - tm_base;
+        const uint t_band = lin_t - full_m;
+        tile_idx = tm_base + (t_band % band_h);
+        tn_idx = t_band / band_h;
+    }
+    const uint tile = tile_idx * 4u;
+    const uint rows = tiles[tile + 2u];
+    if (!rows) return;
+    const uint e = tiles[tile], start = tiles[tile + 1u];
+    const uint n0 = tn_idx * BN;
+    alignas(16) threadgroup half s_lut[1024];
+    alignas(16) threadgroup half weights[128u * LD];
+    const uint rcb = e < num_e ? uint(e_rate_cb[e]) : 0u;
+    using Buckets = UtqMrPreBuckets<K_ACT, C0, R0, C1, R1, C2, R2, C3, R3, C4, R4, C5, R5, C6, R6, C7, R7>;
+    const bool matched = e < num_e && Buckets::load(rcb, lut_all, s_lut, tid);
+    if (!matched) {
+        for (uint j = tid; j < rows * BN; j += 128u) {
+            const uint s = start + j / BN, n = n0 + j % BN;
+            const uint dst_row = OUT_SCATTER ? order[s] : s;
+            if (n < orig_N) out[ulong(dst_row) * orig_N + n] = OutT(e >= num_e ? 0.0f : NAN);
+        }
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool is_up = GU && sg >= 2u;
+    const uint rt = n0 / 32u + (GU ? sg % 2u : sg);
+    const ulong base = ulong(rt) * ulong(K / 64u);
+    const device uint* w_exp = (is_up ? wu_flat : wg_flat) + ulong(is_up ? u_word_off[e] : g_word_off[e]);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device half*>(x) + size_t(start) * size_t(K),
+        dextents<int32_t, 2>(int(K), int(rows)),
+        array<int32_t, 2>({1, int(K)}));
+    tensor<threadgroup half, extents<int, 64, 128>, tensor_inline> tW(
+        weights, extents<int, 64, 128>(), array<int, 2>({1, int(LD)}));
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a0 = tA.slice<64, int(BM)>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(tW), float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (uint k = 0; k < K / 64u; ++k) {
+        threadgroup half* dst = weights + tid * LD;
+        Buckets::unpack(rcb, w_exp, base + ulong(k), s_lut, dst, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice<64, int(BM)>(int(k * 64u), 0);
+        op.run(sA, tW, acc);
+        if (k + 1u < K / 64u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (GU) {
+        const float act_lim = as_type<float>(uint(ACT_LIM_U32));
+        const float act_lbeta = as_type<float>(uint(ACT_BETA_U32));
+        const int act_mode = ACT_MODE;
+        threadgroup float* sm_f = reinterpret_cast<threadgroup float*>(weights);
+        const device float* g_sr = gs_row + ulong(e) * ulong(pad_N) + n0;
+        const device float* u_sr = us_row + ulong(e) * ulong(pad_N) + n0;
+        const ulong bias_off = ulong(e) * ulong(orig_N) + n0;
+        for (uint half_r = 0; half_r < 2u; ++half_r) {
+            const uint r0 = half_r * 32u;
+            if (r0 >= rows) break;
+            const uint rlim = min(32u, rows - r0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    auto idx = acc.get_multidimensional_index(i);
+                    const uint nc = uint(idx[0]), mr = uint(idx[1]);
+                    if (mr >= r0 && mr < r0 + rlim && nc < 128u) {
+                        sm_f[(mr - r0) * 128u + nc] = acc[i];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = tid; j < rlim * BN; j += 128u) {
+                const uint dr = j / BN, nc = j % BN;
+                if (n0 + nc < orig_N) {
+                    const uint s = start + r0 + dr;
+                    const float xsc = x_scale[USE_TOK_ORDER ? tok_order[s] : s];
+                    float v = (sm_f[dr * 128u + nc] * xsc) * g_sr[nc];
+                    float u = (sm_f[dr * 128u + 64u + nc] * xsc) * u_sr[nc];
+                    if (HAS_BIAS) { v += g_bias[bias_off + nc]; u += u_bias[bias_off + nc]; }
+                    out[ulong(s) * orig_N + n0 + nc] = OutT(utq_apply_act(v, u, act_mode, act_lim, act_lbeta));
+                }
+            }
+        }
+    } else {
+        const device float* sr = gs_row + ulong(e) * ulong(pad_N) + n0;
+        const ulong bias_off = ulong(e) * ulong(orig_N) + n0;
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto idx = acc.get_multidimensional_index(i);
+                const uint nc = uint(idx[0]), mr = uint(idx[1]);
+                if (mr < rows && nc < BN && (n0 + nc < orig_N)) {
+                    const uint s = start + mr;
+                    float val = (acc[i] * x_scale[USE_TOK_ORDER ? tok_order[s] : s]) * sr[nc];
+                    if (HAS_BIAS) val += g_bias[bias_off + nc];
+                    const uint dst_row = OUT_SCATTER ? order[s] : s;
+                    out[ulong(dst_row) * orig_N + n0 + nc] = OutT(val);
+                }
+            }
+        }
+    }
+// === UTQ_MLX_SHADER_END: _UTQ_MLX_NAX_MULTI_PRE_SRC ===

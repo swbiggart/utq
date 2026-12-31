@@ -37,6 +37,31 @@ class TestLegacyVlmResolverFallback(unittest.TestCase):
             self.assertIs(_resolve_vlm_model_class(utils, {"model_type": mtype}, ple_dir, False), qwen4_mod)
         self.assertEqual([mp for _, mp in seen], [None, None])
 
+    def test_omlx_wrapped_resolver_accepts_only_normalized_builtins(self) -> None:
+        paths = []
+
+        def checked_get_model_and_args(config, model_path=None):
+            paths.append(model_path)
+            return types.ModuleType(config["resolved"]), None
+
+        utils = types.SimpleNamespace(
+            get_model_and_args=checked_get_model_and_args, get_model_type=lambda c: c["model_type"].lower(),
+        )
+        root = pathlib.Path(".")
+        for kind in ("qwen4_moe", "qwen4_exp"):
+            cfg = {"model_type": kind.upper(), "resolved": f"mlx_vlm.models.{kind}"}
+            self.assertEqual(_resolve_vlm_model_class(utils, cfg, root, False).__name__, cfg["resolved"])
+        for resolved in ("outside.qwen4_moe", "mlx_vlm.models.other", "mlx_vlm.models.qwen4_moe.extra"):
+            with self.assertRaises(ValueError):
+                _resolve_vlm_model_class(utils, {"model_type": "qwen4_moe", "resolved": resolved}, root, False)
+        self.assertEqual(paths, [None] * 5)
+        paths.clear()
+        for cfg in ({"model_type": "qwen4_moe", "model_file": "local.py"}, {"model_type": "other.qwen4_moe"}):
+            for trust in (False, True):
+                with self.assertRaises(ValueError):
+                    _resolve_vlm_model_class(utils, cfg, root, trust)
+        self.assertEqual(paths, [])
+
     def test_legacy_resolver_rejects_model_file_and_unregistered_models(self) -> None:
         qwen4_mod = types.ModuleType("mlx_vlm.models.qwen4_exp")
         other_mod = types.ModuleType("mlx_vlm.models.other")

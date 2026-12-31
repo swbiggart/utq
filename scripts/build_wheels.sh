@@ -557,6 +557,7 @@ required = (
     "/kernels/mlx/nax_w8a16.metal",
     "/kernels/mlx/nax_int8.metal",
     "/kernels/mlx/multi_rate.metal",
+    "/kernels/mlx/multi_rate_decode.metal",
     "/python/utq/release.py",
     "/python/utq/_native.py",
     "/python/utq/_native_mlx.py",
@@ -792,7 +793,7 @@ schema = importlib.resources.files("utq").joinpath("_spec").joinpath("utq.releas
 version = json.loads(schema.read_text(encoding="utf-8"))["properties"]["schema_version"]["const"]
 assert version == release.SCHEMA_VERSION == "utq.release.v1", "Incompatible release schema"
 assert importlib.resources.files("utq.mlx").joinpath("exact_verify.py").is_file(), "Missing utq/mlx/exact_verify.py"
-for res_name in ("dual_rate.metal", "dual_prefill.metal", "exact_verify_lm.metal", "exact_verify_can.metal"):
+for res_name in ("dual_rate.metal", "dual_prefill.metal", "exact_verify_lm.metal", "exact_verify_can.metal", "multi_rate.metal", "multi_rate_decode.metal"):
     assert importlib.resources.files("utq").joinpath("_native_mlx").joinpath(res_name).is_file(), (
         f"Missing utq/_native_mlx/{res_name} in wheel"
     )
@@ -1066,7 +1067,7 @@ schema = importlib.resources.files("utq").joinpath("_spec").joinpath("utq.releas
 version = json.loads(schema.read_text(encoding="utf-8"))["properties"]["schema_version"]["const"]
 assert version == release.SCHEMA_VERSION == "utq.release.v1", "Incompatible release schema"
 assert importlib.resources.files("utq.mlx").joinpath("exact_verify.py").is_file(), "Missing utq/mlx/exact_verify.py"
-for res_name in ("dual_rate.metal", "dual_prefill.metal", "exact_verify_lm.metal", "exact_verify_can.metal"):
+for res_name in ("dual_rate.metal", "dual_prefill.metal", "exact_verify_lm.metal", "exact_verify_can.metal", "multi_rate.metal", "multi_rate_decode.metal"):
     assert importlib.resources.files("utq").joinpath("_native_mlx").joinpath(res_name).is_file(), (
         f"Missing utq/_native_mlx/{res_name} in wheel"
     )

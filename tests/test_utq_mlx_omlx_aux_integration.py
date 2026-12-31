@@ -260,6 +260,46 @@ class TestUtqMlxOmlxAuxIntegration(unittest.TestCase):
                 self.assertFalse(hasattr(ng_nows, "fused"))
                 self.assertIsInstance(ng_nows.shards[0], ResidentNF4NGramEmbedding)
 
+    def test_prepare_mlx_ple_offload_skips_disk_backed_fp8_and_bf16_shards_keeps_scale(self) -> None:
+        from utq.mlx.ple_fp8 import _skip_disk_backed_ple_shards, prepare_mlx_ple_offload
+
+        prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+        k0 = f"{prefix}.shard_0.weight"
+        k1 = f"{prefix}.shard_1.weight"
+        k_bf16 = f"{prefix}.shard_2.weight"
+        k_u8 = f"{prefix}.shard_3.weight"
+        k_scale = f"{prefix}.weight_scale"
+        with tempfile.TemporaryDirectory() as tdn:
+            root = pathlib.Path(tdn)
+            mixed = root / "mixed.safetensors"
+            pure_fp8 = root / "pure_fp8.safetensors"
+            pure_bf16 = root / "pure_bf16.safetensors"
+            pure_u8 = root / "pure_u8.safetensors"
+            _write_st(mixed, {k_scale: ("BF16", [1], b"\x00\x3c"), k0: ("F8_E4M3", [2, 2], b"\x00" * 4)})
+            _write_st(pure_fp8, {k1: ("F8_E4M3", [2, 2], b"\x00" * 4)})
+            _write_st(pure_bf16, {k_bf16: ("BF16", [2, 2], b"\x00" * 8)})
+            _write_st(pure_u8, {k_u8: ("U8", [2, 2], b"\x00" * 4)})
+
+            disk_ng = SimpleNamespace(_tensor_readers={k0: object(), k1: object(), k_bf16: object(), k_u8: object()})
+            disk_model = SimpleNamespace(
+                layers=[SimpleNamespace(ple=SimpleNamespace(ple_embedding=SimpleNamespace(ngram_embedding=disk_ng)))]
+            )
+            skip_files, skip_keys = prepare_mlx_ple_offload(
+                disk_model, [mixed, pure_fp8, pure_bf16, pure_u8]
+            )
+            self.assertEqual(skip_files, {pure_fp8, pure_bf16})
+            self.assertEqual(skip_keys, {k0, k1, k_bf16})
+            self.assertNotIn(k_scale, skip_keys)
+            self.assertNotIn(k_u8, skip_keys)
+            self.assertNotIn(mixed, skip_files)
+            self.assertNotIn(pure_u8, skip_files)
+
+            std_ng = SimpleNamespace(shards=[object()], _tensor_readers={k0: object(), k1: object()})
+            std_model = SimpleNamespace(
+                layers=[SimpleNamespace(ple=SimpleNamespace(ple_embedding=SimpleNamespace(ngram_embedding=std_ng)))]
+            )
+            self.assertEqual(_skip_disk_backed_ple_shards(std_model, [mixed, pure_fp8]), (set(), set()))
+
 
 if __name__ == "__main__":
     unittest.main()

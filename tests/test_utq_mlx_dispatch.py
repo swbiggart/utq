@@ -224,7 +224,16 @@ class TestContracts(unittest.TestCase):
                                Qwen4ExpGatedResidual=op, _VERIFIER=Verifier())
         router = SimpleNamespace(router_gemv=lambda weight: None, softmax_topk_rows=lambda logits, k: None,
                                  fused_moe_combine=lambda routed, scores, shared, gate: None)
-        omlx_contracts.check_runtime(lang, router)
+        self.assertIs(omlx_contracts.check_runtime(lang, router), lang._VERIFIER)
+        lang._QWEN4_BATCH_INVARIANT_FORWARD = lang._VERIFIER
+        del lang._VERIFIER
+        lang.Qwen4ExpDecoderLayer = SimpleNamespace(__call__=lambda self, h, ids, mask, cache, pos: None)
+        lang.Qwen4ExpGatedResidual = SimpleNamespace(__call__=lambda self, x: None)
+        lang.Qwen4ExpSparseMoeBlock = SimpleNamespace(__call__=lambda self, x: None)
+        self.assertIs(omlx_contracts.check_runtime(lang, router), lang._QWEN4_BATCH_INVARIANT_FORWARD)
+        with mock.patch.object(lang.Qwen4ExpSparseMoeBlock, "__call__", lambda self, x, required: None):
+            with self.assertRaises(omlx_contracts.ContractError):
+                omlx_contracts.check_runtime(lang, router)
         router.softmax_topk_rows = lambda logits, k, required: None
         with self.assertRaises(omlx_contracts.ContractError):
             omlx_contracts.check_runtime(lang, router)

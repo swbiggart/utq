@@ -294,6 +294,37 @@ class TestOmlx(unittest.TestCase):
         self.assertTrue(omlx._STANDALONE_FAST_PATHS.get())
         self.install.assert_not_called()
 
+    def test_switch_plan_preference_and_fallback(self):
+        from utq.mlx import omlx_route
+
+        switch = types.SimpleNamespace(buckets=[1, 2], _try_dual_rate=True)
+        with (
+            mock.patch.object(omlx_route, "DualRate") as dual,
+            mock.patch.object(omlx_route, "MultiRate") as multi,
+            mock.patch.object(omlx_route, "multi_rate_enabled", return_value=True) as enabled,
+        ):
+            self.assertIs(omlx_route.routed_plan(switch, 8), dual.return_value)
+            dual.assert_called_once_with(switch, top_k=8)
+            multi.assert_not_called()
+            dual.side_effect = ValueError("incompatible pair")
+            self.assertIs(omlx_route.routed_plan(switch, 8), multi.return_value)
+            switch.buckets = list(range(6))
+            switch._try_dual_rate = False
+            self.assertIs(omlx_route.routed_plan(switch, 8), multi.return_value)
+            self.assertEqual(dual.call_count, 2)
+            enabled.return_value = False
+            self.assertIsNone(omlx_route.routed_plan(switch, 8))
+            self.assertEqual(multi.call_count, 2)
+
+    def test_restore_standalone_prefill_after_rejected_install(self):
+        self.install.side_effect = ValueError("unsupported layout")
+        preserve = self.patch("utq.mlx.exact_verify._preserve_qwen4_prefill")
+        with self.assertLogs(omlx._LOG, "WARNING"):
+            result = omlx._adapter("0.8.8", _loader)(self.root, is_vlm=True)
+        self.assertIs(result[0], self.model)
+        preserve.assert_called_once_with(self.model)
+        self.assertFalse(omlx.get_omlx_install_stats()["fused_enabled"])
+
     def test_lane_major_tiles_and_fallback(self):
         for gate in (False, True):
             source = dual_rate._prefill_source(gate)

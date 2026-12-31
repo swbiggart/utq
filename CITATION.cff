@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use UTQ (utq.v1) in your research, inference engine, or quantized model releases, please cite it as below."
 title: "UTQ (utq.v1): Unified Trellis Quantization"
 type: software
-version: "0.3.0"
+version: "0.3.1"
 date-released: "2026-12-30"
 license: Apache-2.0
 repository-code: "https://github.com/swbiggart/utq"

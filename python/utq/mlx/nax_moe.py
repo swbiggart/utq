@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Apple Silicon M5+ Metal 4 NAX grouped MoE prefill dispatch (`BM=64, NSG=4, LD=68`).
 
-Zero-wire FP16-operand / FP32-accumulate grouped MoE prefill for both Qwen4 `DualRate` (K=2)
+Zero-wire FP16-operand / FP32-accumulate grouped MoE prefill for `MultiRate` (K=2..8), `DualRate` (K=2),
 and generic lane-major `UTQMLXSwitchGLU` (K=1). Automatically falls back to MSL 3.2 kernels
 on M1-M4 Macs or when `UTQ_MLX_NAX_MOE=0` / `UTQ_MLX_DISABLE_NAX=1`.
 """
@@ -19,6 +19,25 @@ from .kernels import _get_kernels, _has_nax_metal4
 def _nax_moe_enabled(mx: Any) -> bool:
     """Return True iff Metal 4 NAX grouped MoE prefill is supported and enabled."""
     return env_bool("UTQ_MLX_NAX_MOE", True) and _has_nax_metal4(mx)
+
+
+@functools.lru_cache(maxsize=2)
+def _multi_prefill_kernel(use_nax: bool) -> Any:
+    """Both prefill paths consume the same flat banks, tile records and template slots."""
+    mx, _ = _pkg()._require_mlx()
+    header = load_mlx_shader("_UTQ_MLX_LM_NAX_HEADER" if use_nax else "_UTQ_MLX_LM_HEADER")
+    return mx.fast.metal_kernel(
+        name="utq_mlx_nax_mr_pre" if use_nax else "utq_mlx_mr_pre",
+        input_names=[
+            "x", "x_scale", "tok_order", "order", "tiles",
+            "wg_flat", "wu_flat", "g_word_off", "u_word_off", "e_rate_cb",
+            "gs_row", "us_row", "g_bias", "u_bias", "lut_all", "params",
+        ],
+        output_names=["out"],
+        header=header + "\n" + load_mlx_shader("_UTQ_MLX_MULTI_RATE_HEADER"),
+        source=load_mlx_shader("_UTQ_MLX_NAX_MULTI_PRE_SRC" if use_nax else "_UTQ_MLX_MULTI_PRE_SRC"),
+        ensure_row_contiguous=True,
+    )
 
 
 @functools.lru_cache(maxsize=1)
