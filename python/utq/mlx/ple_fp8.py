@@ -22,6 +22,10 @@ _PLE_SCALE_RX = re.compile(
 _PLE_UNSHARDED_RX = re.compile(
     r"^(?:(?:model\.)?language_model\.(?:model\.)?|model\.)?layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.weight$"
 )
+_DISK_BACKED_PLE_RX = re.compile(
+    r"^(?:(?:model\.)?language_model\.(?:model\.)?|model\.)?layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding(?:\.(?:shard_\d+|shards\.\d+))?\.weight$"
+)
+_DISK_BACKED_PLE_DTYPES: frozenset[str] = frozenset({"BF16", "F16", "F32", "F8_E4M3"})
 _SCALE_DTYPES: frozenset[str] = frozenset({"BF16", "F16", "F32"})
 
 
@@ -305,6 +309,49 @@ def prepare_mlx_fp8_ple_offload(
     return skip_files, handled_keys
 
 
+def _skip_disk_backed_ple_shards(
+    model: Any,
+    shard_paths: list[pathlib.Path],
+) -> tuple[set[pathlib.Path], set[str]]:
+    """Skip floating-point/FP8 PLE weight shards already owned by a disk-backed embedding."""
+    owned_keys: set[str] = set()
+    for layer in _find_model_layers(model):
+        ple = getattr(layer, "ple", None)
+        ple_emb = getattr(ple, "ple_embedding", None)
+        ngram = getattr(ple_emb, "ngram_embedding", None)
+        if ngram is None or getattr(ngram, "shards", None):
+            continue
+        readers = getattr(ngram, "_tensor_readers", None)
+        if isinstance(readers, dict) and readers:
+            owned_keys.update(k for k in readers if isinstance(k, str))
+    if not owned_keys or not shard_paths:
+        return set(), set()
+
+    skip_files: set[pathlib.Path] = set()
+    skip_keys: set[str] = set()
+    for sp in shard_paths:
+        if not sp.is_file():
+            continue
+        hdr, _, _ = read_safetensors_header(sp)
+        keys = [k for k in hdr if k != "__metadata__"]
+        matched: set[str] = set()
+        for k in keys:
+            tinfo = hdr[k]
+            if not isinstance(tinfo, dict):
+                continue
+            if (
+                k in owned_keys
+                and _DISK_BACKED_PLE_RX.match(k) is not None
+                and str(tinfo.get("dtype") or "") in _DISK_BACKED_PLE_DTYPES
+            ):
+                matched.add(k)
+        if matched:
+            skip_keys.update(matched)
+            if keys and all(k in matched for k in keys):
+                skip_files.add(sp)
+    return skip_files, skip_keys
+
+
 def prepare_mlx_ple_offload(
     model: Any,
     shard_paths: list[pathlib.Path],
@@ -323,14 +370,15 @@ def prepare_mlx_ple_offload(
         )
     else:
         nf4_files, nf4_keys = set(), set()
+    disk_files, disk_keys = _skip_disk_backed_ple_shards(model, shard_paths)
     if fp8_keys and not nf4_keys:
         from .ple_resident_fp8 import install_resident_fp8_ple
 
         install_resident_fp8_ple(model, extra_required_bytes=extra_required_bytes)
-    handled = fp8_keys | nf4_keys
-    skip_files = fp8_files | nf4_files
-    if fp8_keys and nf4_keys:
-        # Files mixing FP8 and NF4 PLE tensors are skippable once both binders handled every key.
+    handled = fp8_keys | nf4_keys | disk_keys
+    skip_files = fp8_files | nf4_files | disk_files
+    if sum(bool(s) for s in (fp8_keys, nf4_keys, disk_keys)) > 1:
+        # Files mixing FP8, NF4, or disk-backed PLE tensors are skippable once handled together.
         for sp in shard_paths:
             if sp.is_file() and sp not in skip_files:
                 hdr, _, _ = read_safetensors_header(sp)

@@ -2,6 +2,7 @@
 """Host checks for CUDA BF16 dispatch, strip sizing and routed expert arithmetic."""
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import json
 import math
@@ -205,18 +206,23 @@ int main() {
 class TestVllmMoeBf16(unittest.TestCase):
     def test_moe_prefill_crossover(self):
         from utq._core.cuda_fp8 import VLLM_DENSE_FP8_DEFAULT, VLLM_MOE_FP8_DEFAULT
-        from utq.hf.moe import _default_hf_moe_prefill_threshold
         from utq.vllm import UTQConfig, _utq_moe_forward_bf16_cuda
+
+        hf_threshold = None
+        if importlib.util.find_spec("torch") is not None:
+            from utq.hf.moe import _default_hf_moe_prefill_threshold as hf_threshold
 
         self.assertFalse(VLLM_DENSE_FP8_DEFAULT)
         self.assertFalse(VLLM_MOE_FP8_DEFAULT)
         env = {"UTQ_PREFILL_THRESHOLD": "48", "UTQ_MOE_PREFILL_THRESHOLD": "", "UTQ_MOE_PREFILL_MODE": "bf16"}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(UTQConfig().moe_prefill_threshold, 48)
-            self.assertEqual(_default_hf_moe_prefill_threshold(), 48)
+            if hf_threshold is not None:
+                self.assertEqual(hf_threshold(), 48)
             os.environ["UTQ_PREFILL_THRESHOLD"] = ""
             self.assertEqual(UTQConfig().moe_prefill_threshold, 33)
-            self.assertEqual(_default_hf_moe_prefill_threshold(), 33)
+            if hf_threshold is not None:
+                self.assertEqual(hf_threshold(), 33)
 
         torch = mock.MagicMock(bfloat16="bf16", int32="int32", float32="fp32")
         torch.cuda.current_stream.return_value.cuda_stream = 123
