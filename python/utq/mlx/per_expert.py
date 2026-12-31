@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from .._core.env import env_bool
-from ._state import DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT, _STANDALONE_FAST_PATHS, _pkg
+from ._state import DEFAULT_MOE_PREFILL_MIN_SLOTS_PER_EXPERT, _pkg
 from .layout import _get_default_mlx_layout, _valid_mlx_bpw_codebook
 from .moe import _UTQSwitchProjHandle, _apply_moe_scores, _get_utq_mlx_switch_glu_cls
 from .moe_ops import _validate_switch_glu_act
@@ -257,7 +257,8 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
             shared_gu_su = up_spec["s_u"] is gate_spec["s_u"]
             from .multi_rate import build_per_expert_storage, multi_rate_enabled
 
-            want_dual_storage = _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True)
+            # Lazy switch plans remain available if a host declines whole-model fusion.
+            want_dual_storage = env_bool("UTQ_MLX_DUAL_RATE", True)
             has_any_bias = (gate_bias is not None) or (up_bias is not None) or (down_bias is not None)
             dual_banks, multi_banks, bucket_items = build_per_expert_storage(
                 mx, gn, un, dn,
@@ -305,7 +306,7 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
 
             self._dual_rate = None
             self._try_dual_rate = (
-                _STANDALONE_FAST_PATHS.get() and env_bool("UTQ_MLX_DUAL_RATE", True)
+                want_dual_storage
                 and (getattr(self, "_dual_banks", None) is not None or len(buckets) == 2)
                 and not self.strict_bounds and eff_layout == "lane_major"
             )
@@ -315,7 +316,7 @@ def _get_utq_mlx_per_expert_switch_glu_cls() -> type:
                 or getattr(self, "_dual_banks", None) is not None
             )
             self._try_multi_rate = (
-                _STANDALONE_FAST_PATHS.get() and multi_rate_enabled()
+                multi_rate_enabled()
                 and has_mr_src and len(buckets) >= 2
                 and not self.strict_bounds and eff_layout == "lane_major"
             )

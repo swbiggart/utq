@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from operator import is_, itemgetter
 from typing import Any
 
 from .._core.env import env_bool
@@ -12,6 +13,7 @@ from ._state import (
     _ParamsCache,
     _exact_fp32_enabled,
     _float_to_u32,
+    _moe_raw_attr_ok,
     _pkg,
 )
 from .kernels import _choose_moe_dec_sk_tg, _get_dummy_f32, _get_kernels, _get_lut_f16_packed
@@ -23,7 +25,7 @@ from .multi_rate_storage import (
     build_multi_rate_storage,
     build_per_expert_storage,
 )
-from .nax_moe import _multi_prefill_kernel, _nax_moe_enabled
+from .nax_moe import _multi_prefill_kernel, _nax_dual_tile_kernel, _nax_moe_enabled
 
 __all__ = [
     "MAX_MULTI_RATE_BUCKETS",
@@ -109,6 +111,19 @@ def dispatch_multi_rate(switch: Any, x: Any, indices: Any, *, exact_rows: bool =
     return None
 
 
+class _Bindings:
+    """Keep strong references and compare by identity, including direct Module item assignments."""
+
+    __slots__ = ("read", "values")
+
+    def __init__(self, mapping: dict[str, Any]):
+        self.read = itemgetter(*mapping)
+        self.values = tuple(mapping.values())
+
+    def matches(self, mapping: dict[str, Any]) -> bool:
+        return len(mapping) == len(self.values) and all(map(is_, self.read(mapping), self.values))
+
+
 class MultiRate:
     """Single-launch fused N-rate (`K = 2..8`) ragged lane-major MoE execution plan."""
 
@@ -125,8 +140,18 @@ class MultiRate:
             raise ValueError("MultiRate requires at least 2 distinct rate buckets")
         sub0 = switch.buckets[0]
         self._banks_ref = banks
-        self._geom_sigs = tuple(sub._geom_sig for sub in switch.buckets)
+        # MLX stores tensor bindings and shape tuples in the module dict, scalars in vars().
+        # Validate once before taking snapshots so a stale signature cannot become the new baseline.
+        self._buckets = []
+        for sub in switch.buckets:
+            if sub._current_geom_sig() != sub._geom_sig or sub._all_reduce_group is not None or sub.strict_bounds:
+                raise ValueError("MultiRate requires unchanged local bucket geometry")
+            self._buckets.append((sub, sub._geom_sig, _Bindings(sub), _Bindings(vars(sub))))
+        self._bank_bindings = [(b, _Bindings(b)) for b in (banks, banks["gate"], banks["up"], banks["down"])]
         self._bias_flags = tuple((k in switch) for k in ("gate_bias", "up_bias", "down_bias"))
+        self._switch_biases = tuple(
+            switch[k] if k in switch else None for k in ("gate_bias", "up_bias", "down_bias")
+        )
         self.num_e = int(banks["E"])
         self.gate = banks["gate"]
         self.up = banks["up"]
@@ -152,6 +177,7 @@ class MultiRate:
         self._lut_all = _get_lut_f16_packed()
         self._dummy_bias = _get_dummy_f32()
         self._pcache = _ParamsCache()
+        self._decode_specs: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
 
     def verify_once(self, switch: Any) -> None:
         key = (
@@ -203,19 +229,31 @@ class MultiRate:
         _VERIFIED_MR_TEMPLATES.add(key)
 
     def matches(self, switch: Any) -> bool:
-        if (
-            switch.strict_bounds
-            or switch._all_reduce_group is not None
-            or getattr(switch, "_multi_banks", None) is not self._banks_ref
-            or len(switch.buckets) != len(self._geom_sigs)
-        ):
+        buckets = switch.buckets
+        if (switch.strict_bounds or switch._all_reduce_group is not None
+                or getattr(switch, "_multi_banks", None) is not self._banks_ref
+                or len(buckets) != len(self._buckets)
+                or ("gate_bias" in switch, "up_bias" in switch, "down_bias" in switch) != self._bias_flags
+                or not all(
+                    map(
+                        is_,
+                        (switch[k] if k in switch else None for k in ("gate_bias", "up_bias", "down_bias")),
+                        self._switch_biases,
+                    )
+                )):
             return False
-        cur_bias = tuple((k in switch) for k in ("gate_bias", "up_bias", "down_bias"))
-        if cur_bias != self._bias_flags:
+        try:
+            for sub, (original, signature, tensors, attrs) in zip(buckets, self._buckets):
+                if sub is not original or not tensors.matches(sub) or not attrs.matches(vars(sub)):
+                    return False
+                # Custom attribute access may return tensors outside the module dictionary.
+                if not _moe_raw_attr_ok(sub) and sub._current_geom_sig() != signature:
+                    return False
+            for bank, bindings in self._bank_bindings:
+                if not bindings.matches(bank):
+                    return False
+        except KeyError:  # A removed binding can be replaced with an unrelated key of the same size.
             return False
-        for sub, sig in zip(switch.buckets, self._geom_sigs):
-            if sub._current_geom_sig() != sig or sub._all_reduce_group is not None or sub.strict_bounds:
-                return False
         return True
 
     def _opt_bias_f32(self, switch: Any, key: str) -> tuple[Any, int]:
@@ -265,61 +303,75 @@ class MultiRate:
             y = self._run_decode(switch, x2d, eids_u32, top_k, slots, exact_fp32=eff_fp32)
         return y.reshape(*indices.shape, orig_h_out)
 
+    def _decode_spec(
+        self, role: str, top_k: int, slots: int, exact_fp32: bool, in_dtype: Any, out_dtype: Any, has_bias: int,
+    ) -> tuple[Any, dict[str, Any]]:
+        # Equal slot counts can have different token strides. Cache only static launch data.
+        key = (role, top_k, slots, exact_fp32, in_dtype, out_dtype, has_bias)
+        cached = self._decode_specs.get(key)
+        if cached is not None:
+            return cached
+        fused = role == "gate" and self.can_fuse_gu
+        bank = getattr(self, role)
+        n_rt, blocks = bank["pad_n"] // 32, bank["pad_k"] // 128
+        splits = [
+            _choose_moe_dec_sk_tg(self.mx, n_rt, slots, blocks, r, fused_gu=fused, exact_fp32=exact_fp32)
+            for _, r in bank["pairs"]
+        ]
+        threads = max(splits) * 32
+        template = [
+            ("InT", in_dtype), ("OutT", out_dtype), *_slot_tpl(bank["pairs"], splits),
+            ("ACC_HALF", int(not exact_fp32)), ("HAS_BIAS", has_bias), ("SU_PER_E", bank["su_per_e"]),
+        ]
+        if fused:
+            template.extend([
+                ("ACT_MODE", int(self.act_mode)), ("ACT_LIM_U32", self.lim_u32), ("ACT_BETA_U32", self.beta_u32),
+            ])
+        else:
+            template.append(("X_PER_SLOT", int(role == "down")))
+        dims = [self.num_e, bank["pad_k"], bank["pad_n"], top_k, slots, bank["orig_k"], bank["orig_n"]]
+        spec = self.mx.array(dims, dtype=self.mx.uint32), dict(
+            template=template, grid=(n_rt * threads, slots, 1), threadgroup=(threads, 1, 1),
+            output_shapes=[(slots, bank["orig_n"])], output_dtypes=[out_dtype],
+        )
+        if len(self._decode_specs) < 32:
+            self._decode_specs[key] = spec
+        return spec
+
     def _run_decode(
-        self,
-        switch: Any,
-        x2d: Any,
-        eids_u32: Any,
-        top_k: int,
-        slots: int,
-        *,
-        exact_fp32: bool,
+        self, switch: Any, x2d: Any, eids_u32: Any, top_k: int, slots: int, *, exact_fp32: bool,
     ) -> Any:
-        mx = self.mx
         mrk = _get_mr_kernels()
-        acc_half = 0 if exact_fp32 else 1
         out_dtype = x2d.dtype
-        g, u, d = self.gate, self.up, self.down
-        gb, has_gb = self._opt_bias_f32(switch, "gate_bias")
-        ub, has_ub = self._opt_bias_f32(switch, "up_bias")
-        db, has_db = self._opt_bias_f32(switch, "down_bias")
+        g, u = self.gate, self.up
+
+        def project(role: str, src: Any) -> Any:
+            bank = getattr(self, role)
+            bias, has_bias = self._opt_bias_f32(switch, role + "_bias")
+            params, launch = self._decode_spec(role, top_k, slots, exact_fp32, src.dtype, out_dtype, has_bias)
+            return mrk["dec_proj"](
+                inputs=[
+                    src, eids_u32, bank["s_u"], bank["w_flat"], bank["word_off"], bank["rate_cb"],
+                    bank["s_row"], bias, self._lut_all, params,
+                ],
+                **launch,
+            )[0]
 
         if self.can_fuse_gu:
-            n_rt_i = g["pad_n"] // 32
-            n_blk_h = g["pad_k"] // 128
-            sk_list = [
-                _choose_moe_dec_sk_tg(mx, n_rt_i, slots, n_blk_h, r, fused_gu=True, exact_fp32=exact_fp32)
-                for _c, r in g["pairs"]
-            ]
-            sk_max = max(sk_list)
-            p_gu = self._pcache.get_or_make(
-                mx,
-                ("mr_dgu", self.num_e, g["pad_k"], g["pad_n"], top_k, slots, g["orig_k"], g["orig_n"]),
-                [self.num_e, g["pad_k"], g["pad_n"], top_k, slots, g["orig_k"], g["orig_n"]],
-            )
+            gb, has_gb = self._opt_bias_f32(switch, "gate_bias")
+            ub, _ = self._opt_bias_f32(switch, "up_bias")
+            params, launch = self._decode_spec("gate", top_k, slots, exact_fp32, x2d.dtype, out_dtype, has_gb)
             h = mrk["dec_gu"](
                 inputs=[
                     x2d, eids_u32, g["s_u"], g["w_flat"], u["w_flat"],
                     g["word_off"], u["word_off"], g["rate_cb"],
-                    g["s_row"], u["s_row"], gb, ub, self._lut_all, p_gu,
+                    g["s_row"], u["s_row"], gb, ub, self._lut_all, params,
                 ],
-                template=[
-                    ("InT", x2d.dtype), ("OutT", out_dtype),
-                    *_slot_tpl(g["pairs"], sk_list),
-                    ("ACC_HALF", acc_half), ("HAS_BIAS", has_gb), ("SU_PER_E", g["su_per_e"]),
-                    ("ACT_MODE", int(self.act_mode)), ("ACT_LIM_U32", self.lim_u32), ("ACT_BETA_U32", self.beta_u32),
-                ],
-                grid=(n_rt_i * sk_max * 32, slots, 1),
-                threadgroup=(sk_max * 32, 1, 1),
-                output_shapes=[(slots, g["orig_n"])],
-                output_dtypes=[out_dtype],
+                **launch,
             )[0]
         else:
-            g_out = self._dec_proj(mrk, g, x2d, eids_u32, top_k, slots, gb, has_gb, 0, acc_half, exact_fp32, out_dtype)
-            u_out = self._dec_proj(mrk, u, x2d, eids_u32, top_k, slots, ub, has_ub, 0, acc_half, exact_fp32, out_dtype)
-            h = self._apply_unfused_act(g_out, u_out, slots, g["orig_n"], out_dtype)
-
-        return self._dec_proj(mrk, d, h, eids_u32, top_k, slots, db, has_db, 1, acc_half, exact_fp32, out_dtype)
+            h = self._apply_unfused_act(project("gate", x2d), project("up", x2d), slots, g["orig_n"], out_dtype)
+        return project("down", h)
 
     def _apply_unfused_act(self, g_out: Any, u_out: Any, slots: int, orig_i: int, out_dtype: Any) -> Any:
         if self.custom_activation is not None:
@@ -339,49 +391,21 @@ class MultiRate:
             output_dtypes=[out_dtype],
         )[0]
 
-    def _dec_proj(
-        self,
-        mrk: dict[str, Any],
-        proj: dict[str, Any],
-        x_in: Any,
-        eids_u32: Any,
-        top_k: int,
-        slots: int,
-        bias_arr: Any,
-        has_bias: int,
-        x_per_slot: int,
-        acc_half: int,
-        exact_fp32: bool,
-        out_dtype: Any,
-    ) -> Any:
+    def _build_tiles(self, sorted_idx: Any, slots: int, bm: int, max_tiles: int) -> Any:
         mx = self.mx
-        n_rt = proj["pad_n"] // 32
-        n_blk = proj["pad_k"] // 128
-        sk_list = [
-            _choose_moe_dec_sk_tg(mx, n_rt, slots, n_blk, r, fused_gu=False, exact_fp32=exact_fp32)
-            for _c, r in proj["pairs"]
-        ]
-        sk_max = max(sk_list)
-        p_pr = self._pcache.get_or_make(
-            mx,
-            ("mr_dp", self.num_e, proj["pad_k"], proj["pad_n"], top_k, slots, proj["orig_k"], proj["orig_n"]),
-            [self.num_e, proj["pad_k"], proj["pad_n"], top_k, slots, proj["orig_k"], proj["orig_n"]],
-        )
-        return mrk["dec_proj"](
-            inputs=[
-                x_in, eids_u32, proj["s_u"], proj["w_flat"],
-                proj["word_off"], proj["rate_cb"], proj["s_row"], bias_arr, self._lut_all, p_pr,
-            ],
-            template=[
-                ("InT", x_in.dtype), ("OutT", out_dtype),
-                *_slot_tpl(proj["pairs"], sk_list),
-                ("ACC_HALF", acc_half), ("HAS_BIAS", has_bias),
-                ("SU_PER_E", proj["su_per_e"]), ("X_PER_SLOT", x_per_slot),
-            ],
-            grid=(n_rt * sk_max * 32, slots, 1),
-            threadgroup=(sk_max * 32, 1, 1),
-            output_shapes=[(slots, proj["orig_n"])],
-            output_dtypes=[out_dtype],
+        if bm == 64 and self.num_e <= 512:
+            tg_e = 256 if self.num_e <= 256 else 512
+            params = self._pcache.get_or_make(mx, ("mr_nax_tiles", slots, max_tiles), [slots, max_tiles, self.num_e])
+            return _nax_dual_tile_kernel()(
+                inputs=[sorted_idx, params],
+                grid=(tg_e, 1, 1), threadgroup=(tg_e, 1, 1),
+                output_shapes=[(max_tiles, 4)], output_dtypes=[mx.uint32],
+            )[0]
+        params = self._pcache.get_or_make(mx, ("mr_tiles", slots, bm, max_tiles), [slots, bm, max_tiles, 0])
+        return _get_kernels()["moe_build_tiles"](
+            inputs=[sorted_idx, params],
+            grid=(1, 1, 1), threadgroup=(1, 1, 1),
+            output_shapes=[(max_tiles, 4), (1,)], output_dtypes=[mx.uint32, mx.uint32],
         )[0]
 
     def _run_prefill(
@@ -418,15 +442,9 @@ class MultiRate:
         if use_nax:
             mrk = {"pre": _multi_prefill_kernel(True)}
         bm = 64 if use_nax else 32
-        max_tiles = min(slots, self.num_e + 1 + (slots // bm))
-        p_tiles = self._pcache.get_or_make(mx, ("mr_tiles", slots, bm, max_tiles), [slots, bm, max_tiles, 0])
-        tiles, _ = kernels["moe_build_tiles"](
-            inputs=[sorted_idx, p_tiles],
-            grid=(1, 1, 1),
-            threadgroup=(1, 1, 1),
-            output_shapes=[(max_tiles, 4), (1,)],
-            output_dtypes=[mx.uint32, mx.uint32],
-        )
+        # At most one partial tile per expert plus the clamped sentinel range.
+        max_tiles = min(slots, self.num_e + 1 + slots // bm)
+        tiles = self._build_tiles(sorted_idx, slots, bm, max_tiles)
 
         def _prep(x_in: Any, proj: dict[str, Any], *, use_tok_map: bool) -> tuple[Any, Any, int]:
             su_pe = proj["su_per_e"]

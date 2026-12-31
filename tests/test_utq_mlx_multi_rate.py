@@ -306,3 +306,168 @@ class TestMultiRateGroupDecode(unittest.TestCase):
                     with temporary_env({"UTQ_MLX_MOE_GROUP_DECODE": "0"}):
                         ref = plan.run(sw, x[:rows], ids[:rows])
                     self.assertTrue(mx.array_equal(out, ref).item())
+
+
+@unittest.skipUnless(HAS_MLX, "requires opt-in MLX Metal")
+class TestMultiRatePlans(unittest.TestCase):
+    def test_parallel_tiles_match_serial_with_sentinels(self):
+        import mlx.core as mx
+
+        if not _has_nax_metal4(mx):
+            self.skipTest("requires Metal 4 NAX")
+        plan = object.__new__(mr.MultiRate)
+        plan.mx = mx
+        serial = mr._get_kernels()["moe_build_tiles"]
+        for experts in (4, 64, 256, 384, 512, 600):
+            plan.num_e = experts
+            plan._pcache = mr._ParamsCache()
+            for length in (512, 2048, 4096):
+                slots = length * 8
+                ids = mx.random.randint(0, experts, (slots - 3,), key=mx.random.key(length + experts))
+                ids = mx.concatenate([ids, mx.array([-1, experts, experts + 5])])
+                ids = mx.sort(mx.where((ids < 0) | (ids >= experts), experts, ids).astype(mx.uint32))
+                for bm in (32, 64):
+                    capacity = min(slots, experts + 1 + slots // bm)
+                    with self.subTest(experts=experts, length=length, bm=bm), mock.patch.object(
+                        mr, "_nax_dual_tile_kernel", wraps=mr._nax_dual_tile_kernel
+                    ) as parallel:
+                        actual = plan._build_tiles(ids, slots, bm, capacity)
+                        self.assertEqual(parallel.call_count, int(bm == 64 and experts <= 512))
+                        expected, count = serial(
+                            inputs=[ids, mx.array([slots, bm, capacity, 0], dtype=mx.uint32)],
+                            grid=(1, 1, 1), threadgroup=(1, 1, 1),
+                            output_shapes=[(capacity, 4), (1,)], output_dtypes=[mx.uint32, mx.uint32],
+                        )
+                        self.assertTrue(mx.array_equal(actual, expected).item())
+                        self.assertEqual(actual[int(count.item()) - 1].tolist(), [experts, slots - 3, 3, 0])
+
+    def test_snapshot_rejects_changed_bindings_and_geometry(self):
+        import mlx.core as mx
+
+        sw = _switch(mx)
+        plan = mr.MultiRate(sw)
+        sub = sw.buckets[-1]
+        self.assertTrue(plan.matches(sw))
+        for role in ("gate", "up", "down"):
+            for field in ("trellis", "s_row", "s_u", "bias"):
+                key = f"{role}_{field}"
+                original = sub[key]
+                sub[key] = mx.zeros_like(original)
+                self.assertFalse(plan.matches(sw), key)
+                sub[key] = original
+            bank = sw._multi_banks[role]
+            for key in ("w_flat", "s_u", "s_row", "word_off", "rate_cb"):
+                original = bank[key]
+                bank[key] = mx.zeros_like(original)
+                self.assertFalse(plan.matches(sw), key)
+                bank[key] = original
+        for obj in (sw, sub):
+            for key, value in (("strict_bounds", True), ("_all_reduce_group", object())):
+                original = getattr(obj, key)
+                setattr(obj, key, value)
+                self.assertFalse(plan.matches(sw), key)
+                setattr(obj, key, original)
+        for key in ("act_mode", "gate_codebook_id", "down_padded_in", "swiglu_limit"):
+            original = getattr(sub, key)
+            setattr(sub, key, original + 1)
+            self.assertFalse(plan.matches(sw), key)
+            setattr(sub, key, original)
+        self.assertTrue(plan.matches(sw))
+        bias = sw.pop("gate_bias")
+        self.assertFalse(plan.matches(sw))
+        unbiased = mr.MultiRate(sw)
+        sw["gate_bias"] = bias
+        self.assertFalse(unbiased.matches(sw))
+        self.assertTrue(plan.matches(sw))
+        sw["gate_bias"] = mx.zeros_like(bias)
+        self.assertFalse(plan.matches(sw))
+        sw["gate_bias"] = bias
+        sw.buckets.reverse()
+        self.assertFalse(plan.matches(sw))
+
+    def test_deferred_host_keeps_lazy_switch_dispatch(self):
+        import mlx.core as mx
+        from utq.mlx._state import _STANDALONE_FAST_PATHS
+
+        token = _STANDALONE_FAST_PATHS.set(False)
+        try:
+            sw = _switch(mx)
+        finally:
+            _STANDALONE_FAST_PATHS.reset(token)
+        x = mx.ones((1, 1, 256), dtype=mx.bfloat16)
+        ids = mx.arange(8, dtype=mx.uint32).reshape(1, 1, 8)
+        self.assertTrue(mx.array_equal(sw(x, ids), sw._call_buckets(x, ids)).item())
+        self.assertIsInstance(sw._multi_rate, mr.MultiRate)
+
+    def test_static_launch_reuse_and_compiled_verify(self):
+        import mlx.core as mx
+
+        sw = _switch(mx, threshold=32)
+        plan = mr.MultiRate(sw)
+        ids = (mx.arange(64, dtype=mx.uint32) % 8).reshape(1, 8, 8)
+        x = mx.random.normal((1, 8, 256), dtype=mx.bfloat16, key=mx.random.key(23))
+
+        @mx.compile
+        def trace(inp, indices):
+            return plan.run(sw, inp, indices, exact_rows=True)
+
+        with mock.patch.object(mr, "_slot_tpl", wraps=mr._slot_tpl) as slots:
+            mx.eval(trace(x[:, :1], ids[:, :1]))
+            self.assertEqual(slots.call_count, 2)
+            rows = mx.concatenate([plan.run(sw, x[:, i:i + 1], ids[:, i:i + 1]) for i in range(8)], axis=1)
+            self.assertEqual(slots.call_count, 2)
+        for m in range(1, 9):
+            self.assertTrue(mx.array_equal(trace(x[:, :m], ids[:, :m]), rows[:, :m]).item(), m)
+        with temporary_env({"UTQ_MLX_MOE_GROUP_DECODE": "0"}):
+            for dtype in (mx.float16, mx.float32, mx.bfloat16):
+                inp, indices = x[:, :2].astype(dtype), ids[:, :2, :4]
+                self.assertTrue(mx.array_equal(plan.run(sw, inp, indices), sw._call_buckets(inp, indices)).item())
+
+    def test_compiled_route_preserves_verifier_rounding(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from utq.mlx import UTQMLXLinear
+        from utq.mlx.omlx_route import ExactSharedExpertPlan, verifier_topk
+
+        try:
+            from mlx_vlm.models.activations import swiglu
+            from omlx.patches import qwen35_moe_router as router
+        except ImportError:
+            self.skipTest("requires mlx-vlm and oMLX")
+
+        sw = _switch(mx, threshold=32)
+        plan = mr.MultiRate(sw)
+        block = nn.Module()
+        block.shared_expert = nn.Module()
+        block.shared_expert_gate = nn.Linear(256, 1, bias=False)
+        block.shared_expert_gate.set_dtype(mx.bfloat16)
+        sh = block.shared_expert
+        for role, n, k in (("gate", 128, 256), ("up", 128, 256), ("down", 256, 128)):
+            words = mx.random.randint(0, 1 << 30, (n // 32, k // 8, 24), dtype=mx.uint32, key=mx.random.key(n))
+            signs = sw.buckets[0][role + "_s_u"]
+            sh[role + "_proj"] = UTQMLXLinear(words, mx.full((n,), 0.03), signs, 0, layout="lane_major")
+        shared = ExactSharedExpertPlan(block, UTQMLXLinear, nn.Linear)
+        x = mx.random.normal((1, 8, 256), dtype=mx.bfloat16, key=mx.random.key(97))
+        logits = mx.random.normal((1, 8, 8), dtype=mx.bfloat16, key=mx.random.key(43))
+
+        @mx.compile
+        def trace(inp, gates, *weights):
+            indices, scores = verifier_topk(mx, gates, 8)
+            routed = plan.run(sw, inp, indices, exact_rows=True)
+            return shared.run(inp, routed, scores, weights)
+
+        def reference(inp, gates):
+            probs = mx.softmax(gates, axis=-1, precise=True)
+            ids = mx.argpartition(probs, kth=-8, axis=-1)[..., -8:]
+            scores = mx.take_along_axis(probs, ids, axis=-1)
+            scores = scores / scores.sum(axis=-1, keepdims=True)
+            routed = sw._call_buckets(inp, ids)
+            expert = sh.down_proj(swiglu(sh.gate_proj(inp), sh.up_proj(inp)))
+            return (routed * scores[..., None]).sum(axis=-2) + mx.sigmoid(block.shared_expert_gate(inp)) * expert
+
+        ref = mx.concatenate([reference(x[:, i:i + 1], logits[:, i:i + 1]) for i in range(8)], axis=1)
+        with mock.patch.object(router, "fused_moe_combine", wraps=router.fused_moe_combine) as combine:
+            for width in range(1, 9):
+                out = trace(x[:, :width], logits[:, :width], *shared.live_weights(block))
+                self.assertTrue(mx.array_equal(out, ref[:, :width]).item(), width)
+            self.assertTrue(combine.called)

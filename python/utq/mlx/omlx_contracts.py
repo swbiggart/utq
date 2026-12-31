@@ -46,22 +46,32 @@ def loader_matches(fn: Any) -> bool:
         return False
 
 
-def check_runtime(lang: Any, router: Any) -> None:
+def check_runtime(lang: Any, router: Any) -> Any:
+    """Validate the paired decoder/residual API and return its live verifier."""
     try:
-        check_call(lang.Qwen4ExpDecoderLayer.__call__, 6, "target_verify", "write")
+        if hasattr(lang, "_VERIFIER"):
+            verifier = lang._VERIFIER
+            check_call(lang.Qwen4ExpDecoderLayer.__call__, 6, "target_verify", "write")
+            check_call(lang.Qwen4ExpGatedResidual.__call__, 4)
+        else:
+            verifier = lang._QWEN4_BATCH_INVARIANT_FORWARD
+            check_call(lang.Qwen4ExpDecoderLayer.__call__, 6)
+            check_call(lang.Qwen4ExpGatedResidual.__call__, 2)
         check_call(lang.Qwen3_5MoeSparseMoeBlock.__call__, 2)
-        check_call(lang.Qwen4ExpGatedResidual.__call__, 4)
+        if hasattr(lang, "Qwen4ExpSparseMoeBlock"):
+            check_call(lang.Qwen4ExpSparseMoeBlock.__call__, 2)
         check_call(lang.LanguageModel.__call__, 2, "inputs_embeds", "mask", "cache", "skip_logits")
-        verify = type(lang._VERIFIER)._feed_forward
+        verify = type(verifier)._feed_forward
         check_call(verify, 3)
         if hasattr(verify, "__wrapped__"):
             if not getattr(verify, "_omlx_sg8_swiglu", False):
                 raise ContractError("unknown speculative verifier wrapper")
             check_call(verify.__wrapped__, 3)
-        check_call(lang._VERIFIER._linear, 2)
+        check_call(verifier._linear, 2)
         check_call(router.router_gemv, 1)
         check_call(router.softmax_topk_rows, 2)
         check_call(router.fused_moe_combine, 4)
+        return verifier
     except AttributeError as exc:
         raise ContractError(str(exc)) from exc
 
