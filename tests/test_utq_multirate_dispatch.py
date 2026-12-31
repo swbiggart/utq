@@ -344,6 +344,7 @@ class TestMLXRate2AndMultiRateDispatch(unittest.TestCase):
         up_pairs: list[tuple[int, int]] | None = None,
         seed: int = 101,
     ) -> None:
+        from utq._core.env import temporary_env
         from utq.mlx import multi_rate as mr_mod
         from utq.mlx.per_expert import _get_utq_mlx_per_expert_switch_glu_cls
 
@@ -391,7 +392,9 @@ class TestMLXRate2AndMultiRateDispatch(unittest.TestCase):
         ids_s = mx.array([[[-1, num_e // 2]], [[num_e - 1, 0]]], dtype=mx.int32)
         # Warm up lazy one-time MultiRate.verify_once() before asserting steady-state single-launch counts.
         mx.eval(sw(xd, ids_u))
-        with mock.patch.object(mr_mod, "_get_mr_kernels", return_value=wrapped_mrk):
+        with temporary_env({"UTQ_MLX_MOE_GROUP_DECODE": "0"}), mock.patch.object(
+            mr_mod, "_get_mr_kernels", return_value=wrapped_mrk
+        ):
             for ids in (ids_u, ids_s):
                 counts["dec_gu"] = counts["dec_proj"] = counts["pre"] = 0
                 got = sw(xd, ids)

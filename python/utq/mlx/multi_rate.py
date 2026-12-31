@@ -16,6 +16,7 @@ from ._state import (
 )
 from .kernels import _choose_moe_dec_sk_tg, _get_dummy_f32, _get_kernels, _get_lut_f16_packed
 from .moe_ops import _use_grouped_prefill
+from .multi_rate_decode import _slot_tpl, run_grouped_decode
 from .multi_rate_storage import (
     MAX_MULTI_RATE_BUCKETS,
     banks_from_dual_banks,
@@ -79,23 +80,6 @@ def _get_mr_kernels() -> dict[str, Any]:
         ),
         "pre": _multi_prefill_kernel(False),
     }
-
-
-def _slot_tpl(
-    pairs: tuple[tuple[int, int], ...],
-    sk_list: list[int] | None = None,
-) -> list[tuple[str, int]]:
-    """Build compile-time template bindings for up to 8 active `(cb, rate)` slots."""
-    tpl: list[tuple[str, int]] = [("K_ACT", len(pairs))]
-    if sk_list is not None:
-        tpl.append(("SK_MAX", max(sk_list)))
-    for i in range(MAX_MULTI_RATE_BUCKETS):
-        cb_i, r_i = pairs[i] if i < len(pairs) else (0, 2)
-        tpl.append((f"C{i}", cb_i))
-        tpl.append((f"R{i}", r_i))
-        if sk_list is not None:
-            tpl.append((f"S{i}", sk_list[i] if i < len(pairs) else 1))
-    return tpl
 
 
 def multi_rate_enabled() -> bool:
@@ -271,14 +255,12 @@ class MultiRate:
             eids_u32 = mx.where(eids_flat >= 0, eids_flat.astype(mx.uint32), mx.array(self.num_e, dtype=mx.uint32))
 
         eff_fp32 = _exact_fp32_enabled(self.exact_fp32_opt) or (x.dtype == mx.float32)
-        use_prefill = (
-            (not exact_rows)
-            and (not eff_fp32)
-            and _use_grouped_prefill(rows, slots, self.num_e, self.prefill_threshold, self.min_slots_per_expert)
-        )
+        prefill_size = _use_grouped_prefill(rows, slots, self.num_e, self.prefill_threshold, self.min_slots_per_expert)
         x2d = x.reshape(rows, orig_h)
-        if use_prefill:
+        if prefill_size and not exact_rows and not eff_fp32:
             y = self._run_prefill(switch, x2d, eids_u32, rows, top_k, slots)
+        elif rows >= 2 and not prefill_size and env_bool("UTQ_MLX_MOE_GROUP_DECODE", True):
+            y = run_grouped_decode(self, switch, x2d, eids_u32, top_k, slots, exact_fp32=eff_fp32)
         else:
             y = self._run_decode(switch, x2d, eids_u32, top_k, slots, exact_fp32=eff_fp32)
         return y.reshape(*indices.shape, orig_h_out)

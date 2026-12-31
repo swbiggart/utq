@@ -35,6 +35,9 @@ _FILE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "_UTQ_MLX_MULTI_RATE_HEADER", "_UTQ_MLX_MULTI_DEC_GU_ACT_SRC",
         "_UTQ_MLX_MULTI_DEC_PROJ_SRC", "_UTQ_MLX_MULTI_PRE_SRC",
     )),
+    ("multi_rate_decode.metal", (
+        "_UTQ_MLX_MULTI_GROUP_SLOTS_SRC", "_UTQ_MLX_MULTI_GROUP_HEADER", "_UTQ_MLX_MULTI_GROUP_SRC",
+    )),
     ("shared_expert.metal", ("_UTQ_MLX_SHARED_GU_SRC", "_UTQ_MLX_SHARED_DN_COMBINE_SRC")),
     ("lane_major_core.metal", ("_UTQ_MLX_LM_HEADER_EXT",)),
     ("lane_major_dense.metal", (

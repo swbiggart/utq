@@ -2,6 +2,7 @@
 """MultiRate shader compilation and opt-in tests on Apple Silicon."""
 from __future__ import annotations
 
+import os
 import random
 import subprocess
 import tempfile
@@ -20,8 +21,11 @@ PAIRS = ((0, 5), (0, 6), (0, 7), (2, 8), (2, 9))
 
 
 def _kernel(name, specs, bindings, section):
-    args = [f"const device {spec.split()[0]}* {spec.split()[1]} [[buffer({i})]]"
-            for i, spec in enumerate(specs.split(","))]
+    args = []
+    for i, raw in enumerate(specs.split(",")):
+        parts = raw.split()
+        space, typ, var = parts if len(parts) == 3 else ("device", parts[0], parts[1])
+        args.append(f"const {space} {typ}* {var} [[buffer({i})]]")
     args.append(f"device bfloat* out [[buffer({len(args)})]]")
     args.append("uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]")
     for n in ("thread_index_in_threadgroup", "simdgroup_index_in_threadgroup", "thread_index_in_simdgroup"):
@@ -71,6 +75,49 @@ class TestMultiRateCompile(unittest.TestCase):
                     code += _kernel(f"pre_{len(pairs)}_{gu}", specs, bindings, section)
             with self.subTest(nax=nax):
                 self._compile(code, nax)
+
+    def test_group_decode(self):
+        specs = (
+            "bfloat x,uint groups,uint eids,uint s_u,uint wg_flat,uint wu_flat,ulong g_word_off,"
+            "ulong u_word_off,uchar e_rate_cb,float gs_row,float us_row,float g_bias,float u_bias,"
+            "half lut_all,uint params"
+        )
+        slots_src = load_mlx_shader("_UTQ_MLX_MULTI_GROUP_SLOTS_SRC")
+        code = (
+            f"kernel void group_slots_dev(const device uint* eids [[buffer(0)]], const device uint* params [[buffer(1)]], "
+            f"device uint* groups [[buffer(2)]], uint3 thread_position_in_grid [[thread_position_in_grid]], "
+            f"uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]) {{\n{slots_src}\n}}\n"
+            f"kernel void group_slots_const(const constant uint* eids [[buffer(0)]], const constant uint* params [[buffer(1)]], "
+            f"device uint* groups [[buffer(2)]], uint3 thread_position_in_grid [[thread_position_in_grid]], "
+            f"uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]) {{\n{slots_src}\n}}\n"
+            + load_mlx_shader("_UTQ_MLX_MULTI_GROUP_HEADER")
+        )
+        for gu in (0, 1):
+            for half in (0, 1):
+                pairs = PAIRS if half else (*PAIRS, (0, 2), (1, 13), (2, 16))
+                splits = [8 if r < 9 else 4 for _, r in pairs]
+                bindings = [
+                    *mr._slot_tpl(pairs, splits), ("GU", gu), ("ACC_HALF", half),
+                    ("SU_PER_E", 1), ("X_PER_SLOT", 1 - gu), ("HAS_BIAS", 1), ("ACT_MODE", 0),
+                    ("ACT_LIM_U32", 0), ("ACT_BETA_U32", 0),
+                ]
+                code += _kernel(f"group_{gu}_{half}", specs, bindings, "_UTQ_MLX_MULTI_GROUP_SRC")
+        # MLX emits constant address space for buffers with < 8 elements (e.g., 4-word shared s_u).
+        const_specs = (
+            "constant bfloat x,uint groups,constant uint eids,constant uint s_u,uint wg_flat,uint wu_flat,"
+            "ulong g_word_off,ulong u_word_off,uchar e_rate_cb,float gs_row,float us_row,"
+            "constant float g_bias,constant float u_bias,half lut_all,uint params"
+        )
+        for gu, su_per_e, act_mode in ((0, 0, 1), (1, 1, 2)):
+            pairs = PAIRS[:3]
+            splits = [8] * len(pairs)
+            bindings = [
+                *mr._slot_tpl(pairs, splits), ("GU", gu), ("ACC_HALF", 0),
+                ("SU_PER_E", su_per_e), ("X_PER_SLOT", 1 - gu), ("HAS_BIAS", 1),
+                ("ACT_MODE", act_mode), ("ACT_LIM_U32", 0), ("ACT_BETA_U32", 0),
+            ]
+            code += _kernel(f"group_const_{gu}_{su_per_e}_{act_mode}", const_specs, bindings, "_UTQ_MLX_MULTI_GROUP_SRC")
+        self._compile(code)
 
 
 def _switch(mx, *, per_expert=False, threshold=2, h=256, inter=128):
@@ -176,3 +223,86 @@ class TestMultiRatePrefill(unittest.TestCase):
             self.assertTrue(mx.all(out[0, 1] == 0).item())
             self.assertTrue(mx.all(out[1, 0] == 0).item())
             self.assertTrue(mx.any(out[0, 0] != 0).item())
+
+
+@unittest.skipUnless(HAS_MLX, "requires opt-in MLX Metal")
+class TestMultiRateGroupDecode(unittest.TestCase):
+    def test_repeated_slots(self):
+        import mlx.core as mx
+        from utq.mlx import multi_rate_decode as dec
+
+        counts = (1, 2, 3, 4, 5, 8, 2, 4)
+        slots = [e for e, count in enumerate(counts) for _ in range(count)] + [-1, 8, 32]
+        random.Random(111).shuffle(slots)
+        ids = mx.array(slots, dtype=mx.int32).reshape(1, 8, 4)
+        for dtype, per_expert in ((mx.bfloat16, True), (mx.float16, False), (mx.float32, False)):
+            with self.subTest(dtype=dtype):
+                sw = _switch(mx, per_expert=per_expert, threshold=64, h=1024, inter=256)
+                plan = mr.MultiRate(sw)
+                x = mx.random.normal((1, 8, 1024), dtype=dtype, key=mx.random.key(615))
+                base = mr._get_mr_kernels()
+                down = mock.Mock(wraps=base["dec_proj"])
+                with temporary_env({"UTQ_MLX_MOE_GROUP_DECODE": "0"}), mock.patch.object(
+                    mr, "_get_mr_kernels", return_value={**base, "dec_proj": down}
+                ):
+                    ref = plan.run(sw, x, ids)
+                    down.assert_called_once()
+                    ref_hidden = down.call_args.kwargs["inputs"][0]
+
+                kernel = mock.Mock(wraps=dec._group_kernel())
+                with temporary_env({"UTQ_MLX_MOE_GROUP_DECODE": "1"}), mock.patch.object(
+                    dec, "_group_kernel", return_value=kernel
+                ):
+                    out = plan.run(sw, x, ids)
+                self.assertEqual(kernel.call_count, 2)
+                gu, dn = [call.kwargs for call in kernel.call_args_list]
+                self.assertEqual(dict(gu["template"])["GU"], 1)
+                self.assertEqual(dict(dn["template"])["X_PER_SLOT"], 1)
+                groups, eids = gu["inputs"][1:3]
+                self.assertIs(groups, dn["inputs"][1])
+                self.assertIs(eids, dn["inputs"][2])
+                invalid_id = 0xFFFFFFFF
+                raw_ids = eids.tolist()
+                seen = [0] * len(raw_ids)
+                for i, row in enumerate(groups.tolist()):
+                    if seen[i]:
+                        self.assertEqual(row, [invalid_id] * 4)
+                        continue
+                    self.assertEqual(row[0], i)
+                    nxt = i
+                    for slot in row:
+                        while nxt < len(raw_ids) and raw_ids[nxt] != raw_ids[i]:
+                            nxt += 1
+                        want_slot = nxt if nxt < len(raw_ids) else invalid_id
+                        self.assertEqual(slot, want_slot)
+                        if slot != invalid_id:
+                            seen[slot] += 1
+                        nxt = nxt + 1 if raw_ids[i] < 8 else len(raw_ids)
+                self.assertEqual(seen, [1] * len(raw_ids))
+                hidden = dn["inputs"][0]
+                for got, want in ((hidden, ref_hidden), (out, ref)):
+                    self.assertTrue(mx.all(mx.isfinite(got)).item())
+                    self.assertTrue(mx.array_equal(got, want).item())
+                    invalid = ((ids < 0) | (ids >= 8)).reshape(-1, 1)
+                    self.assertFalse(mx.any(mx.where(invalid, got.reshape(32, -1) != 0, False)).item())
+
+
+    def test_decode_boundaries_and_default(self):
+        import mlx.core as mx
+
+        sw = _switch(mx, threshold=33)
+        plan = mr.MultiRate(sw)
+        x = mx.random.normal((33, 256), dtype=mx.bfloat16, key=mx.random.key(514))
+        ids = (mx.arange(33 * 8, dtype=mx.uint32) % 8).reshape(33, 8)
+        with mock.patch.dict(os.environ), mock.patch.object(
+            mr, "run_grouped_decode", wraps=mr.run_grouped_decode
+        ) as grouped:
+            os.environ.pop("UTQ_MLX_MOE_GROUP_DECODE", None)
+            for rows in (1, 2, 4, 8, 16, 32, 33):
+                with self.subTest(rows=rows):
+                    grouped.reset_mock()
+                    out = plan.run(sw, x[:rows], ids[:rows])
+                    self.assertEqual(grouped.call_count, int(2 <= rows <= 32))
+                    with temporary_env({"UTQ_MLX_MOE_GROUP_DECODE": "0"}):
+                        ref = plan.run(sw, x[:rows], ids[:rows])
+                    self.assertTrue(mx.array_equal(out, ref).item())

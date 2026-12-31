@@ -1530,6 +1530,7 @@ utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
 | `UTQ_VLLM_INT8_GDN` | `0` | Non-HC `int8_gs64` linear handling in vLLM (e.g. `linear_attn.out_proj`): `0` (default) promotes to model dtype at load time for full C=4/C=8 Tensor Core throughput; `1` keeps weights packed in INT8 (~248 MiB VRAM savings) |
 | `UTQ_MLX_EXACT_FP32` | `0` | Force IEEE-754 FP32 inner accumulation in MLX kernels |
 | `UTQ_MLX_MULTI_RATE` | `1` | Enable single-launch fused N-rate (`K=2..8`) ragged multi-rate dispatch in MLX (`0` disables) |
+| `UTQ_MLX_MOE_GROUP_DECODE` | `1` | Group up to four slots per expert in batched `MultiRate` decode (`0` disables) |
 | `UTQ_MLX_DISABLE_NAX` | `0` | Disable Apple M5+ Metal 4 NAX fast paths in MLX |
 | `UTQ_MLX_DISABLE_ULTRA_CMD_BATCH` | `0` | Disable Apple Ultra MLX cmd-buffer defaults (pre-init) & decode stride |
 | `UTQ_MLX_STREAM_LARGE_PROJECTIONS` | `0` | Enable 1-chunk-lag tile streaming for large output projections (`lm_head`) in MLX |
