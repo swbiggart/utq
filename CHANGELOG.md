@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## Python package `utq` [0.3.1] - 2026-12-30
+## Python package `utq` [0.3.1] - 2026-12-31
 
 ### Added
 
@@ -34,6 +34,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Fixed
 
 - Sanitized local paths written into `joint_plan` and `utq_recipe.json` during `utq mix` and allowed `utq publish` to include `utq.recipe.v1` manifests.
+- Eliminated the 384-byte local stack frame in `utq_moe_group_decode_kernel` by replacing per-call lambda captures in `utq_route_pair` with force-inlined functors (0 bytes stack frame across all seven CUDA SM targets; bitwise identical output).
 
 ---
 
