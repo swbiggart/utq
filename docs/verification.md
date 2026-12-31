@@ -1,6 +1,6 @@
 # Verification and hardware matrix
 
-This page covers UTQ 0.3.0 (`utq.v1`): the 39-vector CPU conformance suite, compiler targets, encoder tags, and multi-family conversion checks. It also records the 0.2.0 native and Qwen4-35B-A3B 8/12/16 GB PV-Tuning results, and the 0.1.0 / 0.1.1 live serving matrix.
+This page covers UTQ 0.3.0 / 0.3.1 (`utq.v1`): the 39-vector CPU conformance suite, compiler targets, encoder tags, and multi-family conversion checks. It also records the 0.2.0 native and Qwen4-35B-A3B 8/12/16 GB PV-Tuning results, and the 0.1.0 / 0.1.1 live serving matrix.
 
 ---
 
@@ -80,13 +80,15 @@ in `SHA256SUMS.txt` on the GitHub release.
 ### UTQ 0.3.0 encoder tags and multi-family verification
 
 - **CPU conformance:** 39/39 vectors pass on the stdlib, numpy, and torch backends (`luts.bin=OK`, 21/21 positive L1+L2 including additive 1.0 bpw `bpw_x2=2`, `cb=0`, and 18/18 negative L3 fail-closed rejections including invalid 1.0 bpw `cb1`/`cb2` pairs).
-- **Native sources** change BF16 CUDA decode preparation and prefill scheduling. The encoder sources, `include/utq_v1.h` and frozen wire vectors remain unchanged. Historical serving results below refer to their listed builds.
+- **Native sources** update CUDA BF16 decode preparation, grouped MoE decode, BF16 prefill empty-tile skipping, the default cuBLAS long-prefill threshold, Metal 4 NAX `MultiRate` prefill with parallel `BM=64` tile construction, and MLX grouped decode. The encoder sources, `include/utq_v1.h` and frozen wire vectors remain unchanged. Historical serving results below refer to their listed builds.
 
 | Build | CUDA tag | Metal tag |
 |---|---|---|
-| Current source tree, compatible with 0.3.0 builds by backend | `512dc5aeecf7` | `metal_8af6e58e81e5` |
-| Prior compatible source tree | `d412b4dafd5c` | `metal_ac3c37db3f10` |
-| 0.3.0 Linux wheels | `c05597651ee3`, `757f9a13464d` | — |
+| Current source tree, compatible with 0.3.0 builds by backend | `8f44b5c7dd38` | `metal_66813f69d43f` |
+| Published 0.3.0 release wheels | `93b2ca11d8d0`, `b37ec0302f67` | `metal_ee00ca491ad5` |
+| Prior compatible source tree (0.3.0) | `512dc5aeecf7` | `metal_8af6e58e81e5` |
+| Earlier compatible source tree | `d412b4dafd5c` | `metal_ac3c37db3f10` |
+| Earlier 0.3.0 Linux wheel builds | `c05597651ee3`, `757f9a13464d` | — |
 | 0.3.0 integrated source tree | `185d710a87e2` | `metal_5f0a3ee9b97a` |
 | 0.3.0 source tree | `7ee658cfb9d0` | `metal_e7fff7fd1eb8` |
 | Earlier 0.3.0 sources in the same backend groups | `06690f57d415`, `3b6aa7e69e72`, `ed55de902003` | `metal_9c4152df5267`, `metal_70f617b78418`, `metal_8aac8fe2d36d` |

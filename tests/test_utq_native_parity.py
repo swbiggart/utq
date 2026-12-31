@@ -428,13 +428,13 @@ def _ast_exported_names(path: pathlib.Path) -> set[str]:
 
 
 class TestUtqRefactorParity(unittest.TestCase):
-    def test_version_pinned_to_0_3_0(self) -> None:
+    def test_version_pinned_to_0_3_1(self) -> None:
         import utq
 
-        self.assertEqual(utq.__version__, "0.3.0")
+        self.assertEqual(utq.__version__, "0.3.1")
         pyproject_text = (UTQ_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.3.0"', pyproject_text)
-        self.assertIn('version: "0.3.0"', (UTQ_ROOT / "CITATION.cff").read_text(encoding="utf-8").splitlines())
+        self.assertIn('version = "0.3.1"', pyproject_text)
+        self.assertIn('version: "0.3.1"', (UTQ_ROOT / "CITATION.cff").read_text(encoding="utf-8").splitlines())
 
     def test_frozen_native_and_wire_files_sha256(self) -> None:
         # 1. Exact SHA-256 of every frozen native/wire/spec/notice file

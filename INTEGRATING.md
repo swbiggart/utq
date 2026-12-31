@@ -89,7 +89,7 @@ Native C/C++ and Objective-C++ engines (for example TensorFold or custom CUDA/Me
 - **Runtime tuning and cache environment variables:**
   - `UTQ_CACHE_DIR`: Override the cache root for on-demand compiled native libraries (default `~/.cache/utq`).
   - `UTQ_PREFILL_THRESHOLD`: Token threshold switching dense layers from fused Split-K / TC decode to dequant + `torch.mm` prefill (default 64).
-  - `UTQ_MOE_PREFILL_THRESHOLD`: Token threshold switching routed MoE layers to prefill dispatch (default 16, or `UTQ_PREFILL_THRESHOLD` if set).
+  - `UTQ_MOE_PREFILL_THRESHOLD`: Token threshold switching routed MoE layers to prefill dispatch (default 33 in `utq.vllm` and `utq.hf`, 8 in the core runtime helper, or `UTQ_PREFILL_THRESHOLD` if set).
   - `UTQ_CUDA_MOE_GROUP_DECODE`: Multi-token CUDA MoE decode grouping (`1` default, shares one weight decode across up to four slots routed to the same expert for chunks of three or more tokens; set `0` to disable; 1–2 token chunks keep the low-register single-slot and fused-preparation paths).
   - `UTQ_MOE_PREFILL_MODE`: Routed MoE prefill dispatch mode (`bf16` default, `int8`, `fp8`, or `auto`; deterministic batching flags unconditionally force `bf16`).
   - `UTQ_DENSE_PREFILL_MODE`: Dense CUDA prefill dispatch mode (`bf16` default, `fp8`, or `auto`; uses cuBLASLt FP8 E4M3 for eager `m > 64` when `UTQ_CUDA_DENSE_FP8 != 0`, falling back to `bf16` under CUDA Graph capture, post-capture stream mismatch, or deterministic batching).

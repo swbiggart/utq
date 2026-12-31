@@ -15,6 +15,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Python package `utq` [0.3.1] - 2026-12-30
+
+### Added
+
+- Apple Silicon Metal 4 NAX prefill for `MultiRate` lane-major blocks from 4,096 routed slots (2–8 active buckets), with empty row-tile skipping on Metal 3.2 and parallel `BM=64` tile construction (`num_e <= 512`).
+- Apple Silicon 4-way slot-grouped `MultiRate` decode (`UTQ_MLX_MOE_GROUP_DECODE=1` default; bit-exact with single-slot decode; one parallel grouping pass shared by all projections).
+- Fused `MultiRate` (`K=2..8`) Qwen4 routing in `utq omlx serve` with `mlx-vlm` 0.8.5 compatibility (`Qwen4ExpSparseMoeBlock`, wrapped built-in resolver validation, and exact BF16 shared-expert and router parity), lazy switch fallback when host fusion is skipped, and cached `MultiRate` decode launches with live bucket and switch-bias binding checks.
+- NVIDIA CUDA 4-way repeated-expert grouped MoE decode (`UTQ_CUDA_MOE_GROUP_DECODE=1` default for chunks of three or more tokens; 0-ULP, CUDA-Graph safe, 1–2 token chunks keep the low-register single-slot path).
+- Empty-M warp-tile skip in NVIDIA CUDA BF16 Tensor Core MoE prefill.
+
+### Changed
+
+- Raised default `UTQ_MOE_PREFILL_THRESHOLD` from 8 to 33 in `utq.vllm` and `utq.hf` serving (keeping the `UTQ_PREFILL_THRESHOLD` fallback, core default 8, and `utq.v1` encoder-tag equivalence).
+- Lowered default `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` from 112 to 96 in `kernels/cuda/utq_cuda_runtime.cu` (preserving the environment override).
+- Switched BF16 `utq.hf` `UTQMoE` forward calls to direct `moe_forward_dev_bf16_io` output at the original hidden width (enabling the cuBLAS long-prefill path when `slots >= E * 96` to match vLLM; set `UTQ_CUDA_MOE_PREFILL_CUBLAS=0` or deterministic-batch flags for bit-identical tiled evaluation; non-BF16 inputs and older runtimes keep the FP32 path).
+
+### Fixed
+
+- Sanitized local paths written into `joint_plan` and `utq_recipe.json` during `utq mix` and allowed `utq publish` to include `utq.recipe.v1` manifests.
+
+---
+
 ## Python package `utq` [0.3.0] - 2026-12-30
 
 ### Added

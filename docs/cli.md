@@ -1514,15 +1514,15 @@ utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
 | `UTQ_NO_TUI` | `0` | Set `1` to disable the live ANSI Horizon progress TUI on stderr and fall back to plain single-line logs |
 | `UTQ_RANGE_WORKERS` | `16` | Concurrent keep-alive HTTP Range workers for remote `utq mix` shard assembly (clamped to `1..32`) |
 | `UTQ_PREFILL_THRESHOLD` | 64 | Token threshold switching dense CUDA layers to dequant + `torch.mm` prefill |
-| `UTQ_MOE_PREFILL_THRESHOLD` | 16 (or `UTQ_PREFILL_THRESHOLD` if set) | Token threshold switching routed MoE CUDA layers to prefill dispatch |
+| `UTQ_MOE_PREFILL_THRESHOLD` | 33 in `utq.vllm` and `utq.hf` (8 in core runtime), or `UTQ_PREFILL_THRESHOLD` if set | Token threshold switching routed MoE CUDA layers to prefill dispatch |
 | `UTQ_CUDA_MOE_GROUP_DECODE` | 1 | Group up to four slots per expert during CUDA decode for three or more tokens (`0` disables) |
 | `UTQ_MOE_PREFILL_MODE` | `bf16` | Routed MoE CUDA prefill dispatch mode (`bf16`, `int8`, `fp8`, or `auto`; `fp8` requires SM89+ and falls back to `bf16` on un-warmed Graph capture or deterministic batching) |
 | `UTQ_DENSE_PREFILL_MODE` | `bf16` | Dense CUDA prefill dispatch mode (`bf16`, `fp8`, or `auto`; `fp8` uses cuBLASLt FP8 E4M3 via `utq_cuda_dense_linear_dev` for eager `m > 64` when `UTQ_CUDA_DENSE_FP8 != 0`, and falls back to `bf16` under CUDA Graph capture, post-capture stream mismatch, or deterministic batching) |
 | `UTQ_CUDA_DEQUANT_WORKSPACE_MIB` | 64 in the core runtime, device-dependent in vLLM | BF16 workspace in MiB within [8, 256]. vLLM targets half of L2 in power-of-two steps from 8 to 64 MiB. Without L2 data it uses 8 MiB on detected SM 121 devices and 64 MiB otherwise. |
 | `UTQ_CUDA_DECODE_SPLIT_K` | auto | Optional fixed Split-K factor override ([1, 12]) for dense CUDA decode |
 | `UTQ_CUDA_PRE_CHUNK_SLOTS` | auto (65520 cap) | Optional max MoE prefill chunk slots ([512, 65520]) for CUDA VRAM-adaptive prefill scratch |
-| `UTQ_CUDA_MOE_PREFILL_CUBLAS` | `auto` | Chunked MoE BF16 dequant + dynamic `cublasGemmGroupedBatchedEx` long-prefill path (`auto` enables on `dev_bf16_io`/vLLM above `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` when not capturing graphs or deterministic replay while `dev_bf16` stays async; `0` forces fused TC, `1` forces cuBLAS) |
-| `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` | 112 | Minimum average tokens per expert (`slots / E`) triggering the cuBLAS MoE long-prefill path |
+| `UTQ_CUDA_MOE_PREFILL_CUBLAS` | `auto` | Chunked MoE BF16 dequant + dynamic `cublasGemmGroupedBatchedEx` long-prefill path (`auto` enables on `dev_bf16_io` (vLLM and HF BF16) above `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` when not capturing graphs or deterministic replay while `dev_bf16` stays async; `0` forces fused TC, `1` forces cuBLAS) |
+| `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` | 96 | Minimum average tokens per expert (`slots / E`) triggering the cuBLAS MoE long-prefill path |
 | `UTQ_CUDA_DENSE_FP8` | `1` | Enable cuBLASLt FP8 E4M3 dense prefill on SM89+ GPUs when `UTQ_CUDA_DENSE_PREFILL_FP8` is requested (`0` forces BF16 dense prefill via cuBLAS BF16 TC, or the UTQ BF16 TC fallback when cuBLAS is unavailable) |
 | `UTQ_VLLM_MATERIALIZE_EMBEDDING` | `0` | Set `1` to materialize compressed embeddings to BF16 in vLLM |
 | `UTQ_VLLM_PLE_MMAP` | `auto` | Disk-backed `mmap` NF4 PLE mode on Linux (`auto` enables below 24 GiB total or 15 GiB available host RAM to drop host RSS from ~15 GiB to ~4 GiB; `1` forces `mmap`, `0` forces pinned RAM) |

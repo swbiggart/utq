@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "utq"
-version = "0.3.0"
+version = "0.3.1"
 description = "UTQ (Unified Trellis Quantization, utq.v1): open 1.0-8.0 bpw cross-backend CUDA + Metal quantization format and quantizer"
 readme = "README.md"
 license = "Apache-2.0"

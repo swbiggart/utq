@@ -54,13 +54,13 @@ utq convert ./model-bf16 -o ./model-utq -b 4
 ## Install
 
 ```bash
-pip install "utq[hf]==0.3.0"         # default: utq convert, calibrate, quantize, eval, Transformers loader
-pip install utq==0.3.0               # core CLI only: plan, doctor, serve, bench, verify (stdlib only)
-pip install "utq[quant]==0.3.0"      # quantize with pre-captured Hessians or build-encoder
-pip install "utq[hf]==0.3.0" datasets  # adds built-in PV-Tuning corpus generation (pv-mix)
-pip install "utq[hf,gdn]==0.3.0"     # Linux CUDA (Py 3.10+): adds fast Triton FLA kernels for GDN models (e.g. Qwen4)
-pip install "utq[hub]==0.3.0"        # Hub access for publish, reproduce, mix, index, search and source IDs
-pip install "utq[mlx,vlm]==0.3.0"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
+pip install "utq[hf]==0.3.1"         # default: utq convert, calibrate, quantize, eval, Transformers loader
+pip install utq==0.3.1               # core CLI only: plan, doctor, serve, bench, verify (stdlib only)
+pip install "utq[quant]==0.3.1"      # quantize with pre-captured Hessians or build-encoder
+pip install "utq[hf]==0.3.1" datasets  # adds built-in PV-Tuning corpus generation (pv-mix)
+pip install "utq[hf,gdn]==0.3.1"     # Linux CUDA (Py 3.10+): adds fast Triton FLA kernels for GDN models (e.g. Qwen4)
+pip install "utq[hub]==0.3.1"        # Hub access for publish, reproduce, mix, index, search and source IDs
+pip install "utq[mlx,vlm]==0.3.1"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
 ```
 
 Some model tokenizers also need optional packages such as `tiktoken`, `sentencepiece`, `protobuf`, or `blobfile` installed separately.
@@ -244,7 +244,7 @@ The published example below uses
 checkpoints from 2.0 to 5.0 bpw, 12 domain router profiles, and 3 published recipes):
 
 ```bash
-# Requires: pip install "utq[hub]==0.3.0" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.3.1" "numpy>=1.24"
 # Preview a 19 GiB code/tools plan on CPU
 utq mix --index swbiggart/Qwen4-35B-A3B-UTQ-Sources --granularity expert \
   --tie-mode gud --max-k 2 --rare-prior 0.50 --target-gib 19 \
@@ -289,7 +289,7 @@ Full two-matrix NemoChonk checkpoints require TensorFold; see the [hardware guid
 `vllm/vllm-openai:qwen4` with NVIDIA Container Toolkit).
 
 ```bash
-pip install utq==0.3.0
+pip install utq==0.3.1
 vllm serve ./model-utq-16g --trust-remote-code --max-model-len 16384
 ```
 
@@ -299,10 +299,10 @@ wraps oMLX 0.8.7 or 0.8.8 and takes a local parent directory via `--model-dir` (
 requiring custom model code.
 
 ```bash
-python -m pip install --no-deps utq==0.3.0
+python -m pip install --no-deps utq==0.3.1
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
-pip install "utq[mlx,vlm]==0.3.0" tiktoken xgrammar
+pip install "utq[mlx,vlm]==0.3.1" tiktoken xgrammar
 utq mlx generate ./model-utq-16g --trust-remote-code -p "Write a Python LRU cache." -n 128
 utq mlx serve ./model-utq-16g --trust-remote-code --host 127.0.0.1 --port 8080
 ```
