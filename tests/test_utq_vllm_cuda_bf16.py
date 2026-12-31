@@ -215,8 +215,8 @@ class TestVllmMoeBf16(unittest.TestCase):
             self.assertEqual(UTQConfig().moe_prefill_threshold, 48)
             self.assertEqual(_default_hf_moe_prefill_threshold(), 48)
             os.environ["UTQ_PREFILL_THRESHOLD"] = ""
-            self.assertEqual(UTQConfig().moe_prefill_threshold, 16)
-            self.assertEqual(_default_hf_moe_prefill_threshold(), 16)
+            self.assertEqual(UTQConfig().moe_prefill_threshold, 33)
+            self.assertEqual(_default_hf_moe_prefill_threshold(), 33)
 
         torch = mock.MagicMock(bfloat16="bf16", int32="int32", float32="fp32")
         torch.cuda.current_stream.return_value.cuda_stream = 123

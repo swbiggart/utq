@@ -53,7 +53,7 @@ static constexpr uint32_t PRE_CHUNK_SLOTS_MAX = 65520u; // single-chunk prefill 
 static constexpr uint32_t PRE_DENSE_CHUNK_TOK = 256u;
 static constexpr uint32_t MOE_CUBLAS_MAX_CHUNK = 64u;
 static constexpr size_t   MOE_CUBLAS_W_BUDGET  = size_t(64) << 20; // upper bound on BF16 dequant scratch
-static constexpr uint32_t MOE_CUBLAS_DEFAULT_MIN_M_PER_E = 112u;
+static constexpr uint32_t MOE_CUBLAS_DEFAULT_MIN_M_PER_E = 96u;
 
 static void set_err(char* buf, size_t cap, const char* msg) {
     if (buf && cap > 0) snprintf(buf, cap, "%s", msg ? msg : "unknown error");

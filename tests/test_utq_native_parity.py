@@ -94,7 +94,7 @@ FROZEN_NATIVE_AND_WIRE_SHA256: dict[str, str] = {
     "conformance/vectors/v1/positive/pair_cb2_r12.safetensors": "142cc7bbdebea79c916c222805cd675f587134a22d1d9308f4ac072ef3f50331",
     "include/utq_v1.h": "29d2deeea99c5216ec6d82c051f5facde51c864567f0abf1b78f496a0d1ef026",
     "kernels/cuda/kernels_utq.cuh": "1cc8240f0307e6f0015e4a5bfb977e0562bd087bc400f20d65af96d1a9f6d538",
-    "kernels/cuda/utq_cuda_runtime.cu": "00834891cabd17f239d1c32cc67bd6e270733eab297b184cdb5c6594da09f27a",
+    "kernels/cuda/utq_cuda_runtime.cu": "975ceb38f9599010183ea6c0d0c46e8de5c11cb4f7ac257c5d9235eb18bad79e",
     "kernels/cuda/utq_cuda_runtime.h": "70bf00588da3338e19348053d1767b265cffab978b3be77a8d0b8fc2b6b87c10",
     "kernels/cuda/utq_cuda_verify.cu": "7397e33695e97ca0066c61743823a3f22e2b24819eca40f3f446136bede05b95",
     "kernels/cuda/utq_fp8_prefill.cuh": "47f2548f0cf68afa03fe2964b6bab419dca5beba065a1f5deeaf1471d0496963",

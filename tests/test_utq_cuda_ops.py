@@ -230,7 +230,7 @@ class TestCudaOpsCoreAndLazyIsolation(unittest.TestCase):
             self.assertEqual(default_moe_prefill_mode(), 2)
             self.assertFalse(materialize_embedding_requested())
             vcfg = UTQConfig()
-            self.assertEqual((vcfg.prefill_threshold, vcfg.moe_prefill_threshold, vcfg.moe_prefill_mode), (64, 16, 2))
+            self.assertEqual((vcfg.prefill_threshold, vcfg.moe_prefill_threshold, vcfg.moe_prefill_mode), (64, 33, 2))
 
         with mock.patch.dict(
             os.environ,

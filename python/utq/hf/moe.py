@@ -18,7 +18,7 @@ def _default_hf_moe_prefill_threshold() -> int:
         val = env_int(env_name, default=None, min_value=1, strict=False)
         if val is not None:
             return int(val)
-    return 16
+    return 33
 
 
 class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
@@ -212,11 +212,10 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
         valid_mask = (eids_raw >= 0) & (eids_raw < self.num_experts)
         eids_u32 = torch.where(valid_mask, eids_raw, torch.zeros_like(eids_raw))
         wts_f32 = torch.where(valid_mask, wts_raw, torch.zeros_like(wts_raw))
-        y_f32 = torch.empty((m, self.padded_hidden), dtype=torch.float32, device=hidden_states.device)
 
         stream_ptr = int(torch.cuda.current_stream(hidden_states.device).cuda_stream)
         is_prefill = self.prefill_mode if m >= self.prefill_threshold else 0
-        self._runtime.moe_forward_dev_bf16(
+        args = (
             stream_ptr,
             self.layer_idx,
             int(x_bf16.data_ptr()),
@@ -228,9 +227,14 @@ class UTQMoE(_torch_nn_module_base()):  # type: ignore[misc]
             self.act_mode,
             self.swiglu_limit,
             self.linear_beta,
-            int(y_f32.data_ptr()),
         )
+        if hidden_states.dtype == torch.bfloat16 and getattr(self._runtime, "has_moe_bf16_io_api", False):
+            y_bf16 = torch.empty((m, self.hidden_dim), dtype=torch.bfloat16, device=hidden_states.device)
+            self._runtime.moe_forward_dev_bf16_io(*args, self.hidden_dim, int(y_bf16.data_ptr()))
+            return y_bf16.reshape(*lead_shape, self.hidden_dim)
 
+        y_f32 = torch.empty((m, self.padded_hidden), dtype=torch.float32, device=hidden_states.device)
+        self._runtime.moe_forward_dev_bf16(*args, int(y_f32.data_ptr()))
         y_out = y_f32[:, : self.hidden_dim] if self.hidden_dim < self.padded_hidden else y_f32
         return y_out.to(dtype=hidden_states.dtype).reshape(*lead_shape, self.hidden_dim)
 

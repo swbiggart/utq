@@ -67,7 +67,7 @@ def _default_vllm_moe_prefill_threshold() -> int:
         val = env_int(env_name, default=None, min_value=1, strict=False)
         if val is not None:
             return int(val)
-    return 16
+    return 33
 
 
 def _make_vllm_config_class(
