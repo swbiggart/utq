@@ -166,4 +166,5 @@ def install_resident_fp8_ple(model: Any, *, extra_required_bytes: int) -> int:
         replacements.append((ple, _resident(embedding, gather)))
     for ple, replacement in replacements:
         ple.ple_embedding = replacement
+    setattr(model, "_utq_fp8_ple_resident", True)
     return len(replacements)
