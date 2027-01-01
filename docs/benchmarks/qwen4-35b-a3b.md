@@ -378,7 +378,7 @@ Earlier pre-release vLLM runs on H100 (80 GB), A100 (80 GB), and RTX 3090 (24 GB
 *(Note: `--dataset mix --max-docs 768` below is an abbreviated public quickstart calibration example; the published UTQ 0.1.0 Qwen4 source bank used an internal 1,516-document consensus calibration pack, so re-encoding with `--dataset mix --max-docs 768` will produce a fresh checkpoint rather than reproducing the published bank byte-for-byte.)*
 
 ```bash
-pip install "utq[hf]==0.3.1"
+pip install "utq[hf]==0.3.2"
 
 # 1. Abbreviated quickstart calibration example (768 docs)
 utq calibrate ./Qwen4-35B-A3B --dataset mix --max-docs 768 --scope all \
@@ -411,7 +411,7 @@ For layers that also contain dense tensors, supply `--dense-carrier <local-sourc
 Run `utq finalize --base-dir ... --ple-dir ...` to include passthrough weights and FP8 PLE.
 
 ```bash
-# Requires: pip install "utq[hub]==0.3.1" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.3.2" "numpy>=1.24"
 # Replay a verified published K=2 slot recipe
 hf download swbiggart/Qwen4-35B-A3B-UTQ-Sources recipes/Qwen4-35B-A3B-UTQ-3.6bpw-18G.recipe.json --local-dir .
 utq mix --recipe ./recipes/Qwen4-35B-A3B-UTQ-3.6bpw-18G.recipe.json --dense-carrier ./qwen4-utq-3.5bpw \
@@ -449,7 +449,7 @@ utq index stats ./qwen4-utq-3.5bpw --ref-dir ./qwen4-utq-5.0bpw --hessian-dir ./
 ### 3. Verify a downloaded checkpoint and score with `utq eval` / `utq compare`
 
 ```bash
-pip install "utq[hub]==0.3.1"
+pip install "utq[hub]==0.3.2"
 hf download swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --local-dir ./qwen4-utq-4.0bpw-19G
 utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 
@@ -469,7 +469,7 @@ utq eval ./qwen4-utq-4.0bpw-19G \
 ```bash
 # NVIDIA CUDA via vLLM (32 GB Full VLM e.g. RTX 5090, or 24 GB with --language-model-only;
 # on physical 24 GB RTX 4090 Full VLM, use 3.6bpw-18G)
-pip install utq==0.3.1
+pip install utq==0.3.2
 vllm serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code --max-model-len 16384
 
 # 16 GB VRAM GPU (e.g. RTX 5080) with 2.0bpw-12G (text-only, MTP OFF, ~48.4K KV tokens)
@@ -477,12 +477,12 @@ vllm serve swbiggart/Qwen4-35B-A3B-UTQ-2.0bpw-12G --trust-remote-code \
   --language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8
 
 # Apple Silicon via utq omlx serve (recommended server, oMLX 0.8.7/0.8.8 wrapper, fused resident or mmap NF4 PLE)
-python -m pip install --no-deps utq==0.3.1
+python -m pip install --no-deps utq==0.3.2
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # Or standalone MLX / mlx-vlm (macOS 15+, arm64, Python 3.11+; zero oMLX required)
-python -m pip install "utq[mlx,vlm]==0.3.1" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.3.2" tiktoken xgrammar
 utq mlx generate swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code \
   -p "Explain Gated-DeltaNet in 3 bullets." -n 128
 utq mlx serve swbiggart/Qwen4-35B-A3B-UTQ-4.0bpw-19G --trust-remote-code --host 127.0.0.1 --port 8080

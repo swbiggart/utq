@@ -54,13 +54,13 @@ utq convert ./model-bf16 -o ./model-utq -b 4
 ## Install
 
 ```bash
-pip install "utq[hf]==0.3.1"         # default: utq convert, calibrate, quantize, eval, Transformers loader
-pip install utq==0.3.1               # core CLI only: plan, doctor, serve, bench, verify (stdlib only)
-pip install "utq[quant]==0.3.1"      # quantize with pre-captured Hessians or build-encoder
-pip install "utq[hf]==0.3.1" datasets  # adds built-in PV-Tuning corpus generation (pv-mix)
-pip install "utq[hf,gdn]==0.3.1"     # Linux CUDA (Py 3.10+): adds fast Triton FLA kernels for GDN models (e.g. Qwen4)
-pip install "utq[hub]==0.3.1"        # Hub access for publish, reproduce, mix, index, search and source IDs
-pip install "utq[mlx,vlm]==0.3.1"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
+pip install "utq[hf]==0.3.2"         # default: utq convert, calibrate, quantize, eval, Transformers loader
+pip install utq==0.3.2               # core CLI only: plan, doctor, serve, bench, verify (stdlib only)
+pip install "utq[quant]==0.3.2"      # quantize with pre-captured Hessians or build-encoder
+pip install "utq[hf]==0.3.2" datasets  # adds built-in PV-Tuning corpus generation (pv-mix)
+pip install "utq[hf,gdn]==0.3.2"     # Linux CUDA (Py 3.10+): adds fast Triton FLA kernels for GDN models (e.g. Qwen4)
+pip install "utq[hub]==0.3.2"        # Hub access for publish, reproduce, mix, index, search and source IDs
+pip install "utq[mlx,vlm]==0.3.2"    # Apple Silicon MLX runtime (macOS 15+, Python 3.11+)
 ```
 
 Some model tokenizers also need optional packages such as `tiktoken`, `sentencepiece`, `protobuf`, or `blobfile` installed separately.
@@ -216,7 +216,8 @@ declare `required_features`, so readers without support fail closed:
 | Flag | Feature | Applies to |
 |---|---|---|
 | `--ple-quant nf4_gs64` | `nf4_ple_gs64` | Group-64 NF4 per-layer embedding (PLE) tables |
-| `--ple-dir ./model-fp8` | Official FP8 PLE | Copies official F8_E4M3 or pre-packed NF4 PLE verbatim |
+| `--ple-quant int8_gs64` | `int8_ple_gs64` | Group-64 signed INT8 per-layer embedding (PLE) tables |
+| `--ple-dir ./model-fp8` | Official FP8 PLE | Copies official F8_E4M3 or pre-packed NF4/INT8 PLE verbatim |
 | `--passthrough-quant int8_gs64` | `int8_gs64` | Group-64 INT8 auxiliary projections |
 | `--mtp-quant nf4_gs64` | `nf4_mtp_gs64` | Group-64 NF4 multi-token prediction drafter |
 
@@ -244,7 +245,7 @@ The published example below uses
 checkpoints from 2.0 to 5.0 bpw, 12 domain router profiles, and 3 published recipes):
 
 ```bash
-# Requires: pip install "utq[hub]==0.3.1" "numpy>=1.24"
+# Requires: pip install "utq[hub]==0.3.2" "numpy>=1.24"
 # Preview a 19 GiB code/tools plan on CPU
 utq mix --index swbiggart/Qwen4-35B-A3B-UTQ-Sources --granularity expert \
   --tie-mode gud --max-k 2 --rare-prior 0.50 --target-gib 19 \
@@ -289,7 +290,7 @@ Full two-matrix NemoChonk checkpoints require TensorFold; see the [hardware guid
 `vllm/vllm-openai:qwen4` with NVIDIA Container Toolkit).
 
 ```bash
-pip install utq==0.3.1
+pip install utq==0.3.2
 vllm serve ./model-utq-16g --trust-remote-code --max-model-len 16384
 ```
 
@@ -299,10 +300,10 @@ wraps oMLX 0.8.7 or 0.8.8 and takes a local parent directory via `--model-dir` (
 requiring custom model code.
 
 ```bash
-python -m pip install --no-deps utq==0.3.1
+python -m pip install --no-deps utq==0.3.2
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
-pip install "utq[mlx,vlm]==0.3.1" tiktoken xgrammar
+pip install "utq[mlx,vlm]==0.3.2" tiktoken xgrammar
 utq mlx generate ./model-utq-16g --trust-remote-code -p "Write a Python LRU cache." -n 128
 utq mlx serve ./model-utq-16g --trust-remote-code --host 127.0.0.1 --port 8080
 ```
@@ -330,9 +331,14 @@ Pre-encoded Qwen4 checkpoints, 16 GB GPU flags, oMLX trust settings, and PLE pla
   blockwise tuning followed by end-to-end KL refinement, gated by `utq tune gate`.
 - **Decode.** A rolling 16-bit state indexes three analytic int8 Gaussian codebooks (1,664 bytes in
   `spec/luts.bin`). Tiles are 32×8 and decode independently.
+- **Prefill.** `TILE_32x8` blocks decode independently in parallel, so multi-token prefill amortizes trellis
+  unpacking across many tokens per tile. Above `UTQ_MOE_PREFILL_THRESHOLD=33` in serving, CUDA executes tiled
+  BF16 Tensor Core GEMMs with empty-tile skipping and switches to dequant-then-cuBLAS inside an L2-sized dequant
+  workspace starting at `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E=96` routed slots per expert. M5-family Apple Silicon runs
+  parallel `BM=64` lane-major Metal 4 NAX prefill tiles from 4,096 routed slots.
 - **Stable ABI.** `utq.v1` rotates inputs only, so tensor parallelism needs no requantization. Additive
-  extensions (`rate_1p0`, `rate_high`, `per_expert_bpw`, `nf4_ple_gs64`, `int8_gs64`, `nf4_mtp_gs64`) are declared in
-  `required_features` and fail closed in readers that lack them.
+  extensions (`rate_1p0`, `rate_high`, `per_expert_bpw`, `nf4_ple_gs64`, `int8_ple_gs64`, `int8_gs64`,
+  `nf4_mtp_gs64`) are declared in `required_features` and fail closed in readers that lack them.
 
 **Building a reader?** Run `python3 conformance/run.py` (39 vectors: 21 positive, 18 negative). See
 [SPEC.md](SPEC.md), [INTEGRATING.md](INTEGRATING.md), [spec/extensions.md](spec/extensions.md),
