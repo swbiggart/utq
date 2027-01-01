@@ -61,8 +61,9 @@ Keep **matched-control BF16 PLE**, **deployed group-64 NF4 PLE (`nf4_ple_gs64`)*
 - **Deterministic encoding:** pass `--deterministic` on `utq convert`, `utq quantize`, `utq calibrate`, or `utq tune run` to enforce fixed seeds and deterministic backend reduction order.
 - **Disjoint PV-Tuning gate:** build corpora with `utq tune build-corpus --dataset pv-mix --eval-scrub ... -o ./pv_corpus.jsonl` so the generated manifest records exact source digests, `corpus_sha256`, and `zero_overlap: true`, then verify candidates with `utq tune gate --corpus-manifest ... --candidate-manifest ...` across `fast_core`, blind `xood`, and `wt2` (exit `1` on `REJECT`).
 - **Encoder provenance** is recorded in `python/utq/pack/equivalent_encoder_tags.json`. The checkout registers
-  CUDA `8f44b5c7dd38` and Metal `metal_66813f69d43f` for shard pool reuse with 0.3.0 builds on the same backend.
-  These include published 0.3.0 release wheel tags (`93b2ca11d8d0`, `b37ec0302f67`, `metal_ee00ca491ad5`),
+  CUDA `0753d504fa62` and Metal `metal_a70e41eb30a1` for shard pool reuse with 0.3.0 builds on the same backend.
+  These include 0.3.1 source tags (`8f44b5c7dd38`, `metal_66813f69d43f`), published 0.3.0 release wheel tags
+  (`93b2ca11d8d0`, `b37ec0302f67`, `metal_ee00ca491ad5`),
   earlier 0.3.0 source tags `185d710a87e2` and `metal_5f0a3ee9b97a`, and earlier Linux CUDA wheel builds
   `c05597651ee3` and `757f9a13464d`.
   Release wheels and the source distribution add that release's two Linux binary tags. The macOS wheel also

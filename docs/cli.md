@@ -248,7 +248,7 @@ At 7.5 and 8.0 bpw, gains taper off as distortion approaches the signed-int8 LUT
 | `--allow-missing-license` | — | off | Allow output without an upstream `LICENSE` file |
 | `--packaging-mode {complete,overlay}` | — | `complete` | Final checkpoint packaging mode |
 | `--ple-dir DIR` | — | none | Replacement PLE shards directory (requires `--packaging-mode complete`) |
-| `--ple-quant {none,nf4_gs64}` | — | `none` | Optional group-64 NF4 PLE quantization |
+| `--ple-quant {none,nf4_gs64,int8_gs64}` | — | `none` | Optional group-64 NF4 or signed INT8 PLE quantization |
 | `--passthrough-quant {none,int8_gs64}` | — | `none` | Optional group-64 INT8 passthrough projection quantization |
 | `--mtp-quant {none,nf4_gs64}` | — | `none` | Optional group-64 NF4 MTP drafter quantization |
 | `--exclude-prefix PREFIX` | — | none | Omit matching passthrough tensors (repeatable). With `--vision-bpw`, only non-visual prefixes are allowed |
@@ -273,7 +273,7 @@ utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16 --max-model-len 1
 utq convert ./model-bf16 -o ./model-utq -b 4 --eval --eval-panel ./panel.jsonl \
   --eval-max-docs 32 --eval-teacher-cache ./teacher-cache --eval-output-json ./eval.json
 utq convert ./model-bf16 -o ./model-utq-16g --device-memory-gib 16 --preset quality \
-  --ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64
+  --ple-quant int8_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64
 ```
 
 ### `utq plan`
@@ -316,7 +316,7 @@ utq plan [MODEL] (-m DIR) (--target-gib GIB | --target-bpw BPW | --targets LIST 
 
 **Advanced options:** `--sensitivity SENSITIVITY` (`uniform`, `.json`/`.jsonl` path, or comma-separated multi-domain files, default `uniform`), `--sensitivity-combine {max,mean}` (`max`), `--gamma GAMMA` (0.53), `--distortion-curve {power,empirical}` (`power`), `--embed-bpw BPW` (account for quantized `embed_tokens` in `--target-gib`), `--lm-head-bpw BPW` (account for quantized `lm_head` in `--target-gib` and reinvest saved bytes into body layers), `--pin PIN` (e.g. `0-2:4.5,39:3.5`), `--offload-pattern REGEX` (repeatable), `--min-predicted-gain PCT` (5.0), `--codebook-id {0,1,2}` (`auto`), `--mode {standard,sequential}` (`standard`; `sequential` excludes `linear_attn.out_proj`), `--exclude-proj NAMES` (comma-separated dense projection short names kept lossless BF16).
 
-**Single-target vs. multi-target output:** `--target-gib`, `--target-bpw`, or `--device-memory-gib` with `-o plan.json` or `-o plan.toml` writes a single-target `utq.plan.v1` file consumed by `utq quantize --plan`, `utq calibrate --target plan:plan.json=...`, and `utq convert --plan`. `utq convert` always writes a sanitized, self-replaying `utq_plan.json` (`plan_format="utq.plan.v2"`, `byte_breakdown`, `convert_params`, `provenance`) directly into `-o`, and `utq finalize DIR --repackage-ple -o OUT (--ple-quant nf4_gs64 | --ple-dir DIR)` hardlink-repackages only PLE shards of a complete verified checkpoint. `--targets` produces a multi-target comparison and shard-pool reuse preview.
+**Single-target vs. multi-target output:** `--target-gib`, `--target-bpw`, or `--device-memory-gib` with `-o plan.json` or `-o plan.toml` writes a single-target `utq.plan.v1` file consumed by `utq quantize --plan`, `utq calibrate --target plan:plan.json=...`, and `utq convert --plan`. `utq convert` always writes a sanitized, self-replaying `utq_plan.json` (`plan_format="utq.plan.v2"`, `byte_breakdown`, `convert_params`, `provenance`) directly into `-o`, and `utq finalize DIR --repackage-ple -o OUT (--ple-quant {nf4_gs64,int8_gs64} | --ple-dir DIR)` hardlink-repackages only PLE shards of a complete verified checkpoint. `--targets` produces a multi-target comparison and shard-pool reuse preview.
 
 For budgeted conversion with `--passthrough-quant int8_gs64`, UTQ counts eligible resident passthrough
 matrices at one byte per weight plus a two-byte scale per group of 64 weights. Offloaded matrices do
@@ -672,9 +672,9 @@ utq finalize DIR [options]
 |---|---|---|
 | `DIR` | required | Directory containing quantized `model-utq-*.safetensors` shards |
 | `--base-dir DIR` | none | Base checkpoint directory for complete assembly (copies config/tokenizer/LICENSE and streams unquantized passthrough tensors, stamping `quantization_config` in `config.json`) or `"overlay"` provenance and `LICENSE` bundling |
-| `--ple-dir DIR` | none | Optional checkpoint directory supplying replacement PLE N-gram embedding tensors (official F8_E4M3 or pre-packed `nf4_gs64` PLE shards; preserves pure PLE files byte-for-byte, extracts mixed-file tail shards, and stamps `ple_embedding_dtype` in `config.json`; requires `--base-dir` and `--mode complete`) |
+| `--ple-dir DIR` | none | Optional checkpoint directory supplying replacement PLE N-gram embedding tensors (official F8_E4M3 or pre-packed `nf4_gs64` or `int8_gs64` PLE shards; preserves pure PLE files byte-for-byte, extracts mixed-file tail shards, and stamps `ple_embedding_dtype` in `config.json`; requires `--base-dir` and `--mode complete`) |
 | `--passthrough-quant {none,int8_gs64}` | `none` | Optional additive group-64 symmetric `I8` quantization for hyper-connection and GDN `out_proj` passthrough linears (`required_features: ["int8_gs64"]`; requires `--base-dir` and `--mode complete`) |
-| `--ple-quant {none,nf4_gs64}` | `none` | Optional additive group-64 4-bit NormalFloat PLE N-gram quantization (`required_features: ["nf4_ple_gs64"]`, `ple_embedding_dtype="nf4_gs64"`; requires `--base-dir` and `--mode complete`) |
+| `--ple-quant {none,nf4_gs64,int8_gs64}` | `none` | Group-64 NF4 or signed INT8 PLE. Complete packages declare `nf4_ple_gs64` or `int8_ple_gs64` and set `ple_embedding_dtype` to the selected mode. |
 | `--mtp-quant {none,nf4_gs64}` | `none` | Optional additive group-64 4-bit NormalFloat MTP head quantization (`required_features: ["nf4_mtp_gs64"]`; requires `--base-dir` and `--mode complete`) |
 | `--mode {complete,overlay}` | `complete` with `--base-dir`, else `overlay` | Packaging mode (`complete` self-contained checkpoint or `overlay` quantized shards only) |
 | `--base-revision REV` | none | Pinned upstream revision or commit SHA |
@@ -919,8 +919,8 @@ utq index tune --index ./utq_index.json --base-dir ./base --xval valid.jsonl \
   In complete packages, explicit modes count CPU-offloaded PLE weights and scales (`ple_gib`) only toward
   `--target-gib`. For example, 16 GiB of GPU weights plus 4 GiB of PLE fits
   `--target-gib 20 --hard-vram-cap-gib 16`. Use `--ple-mode bf16` for base BF16 tables, `--ple-mode fp8`
-  for FP8 tables from the base or `--ple-dir DIR`, or `--ple-mode nf4_gs64` to repack base or donor tables
-  into 4-bit values with a 2-byte scale per 64 weights.
+  for FP8 tables from the base or `--ple-dir DIR`, and `--ple-mode nf4_gs64` or `--ple-mode int8_gs64`
+  to repack base or donor tables into 4-bit or signed 8-bit values with a 2-byte scale per 64 weights.
   Reports use `null` for sizes unavailable during a dry run or when planning finds no feasible assignment.
 - `--packaging-mode` defaults to `complete`. Only complete runs accept `--ple-dir DIR` for FP8 PLE
   or `--passthrough-quant int8_gs64` (default `none`). An `overlay` needs the pinned base when loaded.
@@ -1463,7 +1463,7 @@ utq serve MODEL [options]
 | `--gpu-memory-utilization FLOAT` | auto | vLLM GPU memory fraction (0.10–0.99) |
 | `--mtp` | off | Enable Qwen4 1-token MTP speculative decoding (vLLM) |
 | `--lm-only` / `--no-lm-only` | auto | Force or disable `--language-model-only` (vLLM) |
-| `--ple-mmap {auto,on,off}` | `auto` | Linux disk-backed `mmap` NF4 PLE mode (`auto` enables below 24 GiB RAM) |
+| `--ple-mmap {auto,on,off}` | `auto` | Linux disk-backed `mmap` quantized PLE mode (`auto` enables below 24/15 GiB RAM for NF4 PLE or 32/25 GiB for INT8 PLE with `--enforce-eager`) |
 | `--engram-dir DIR` | auto | External directory holding shared external Engram safetensors shards (sets `UTQ_ENGRAM_DIR`; Apple Silicon `omlx`/`mlx` only, rejected on `vllm`) |
 | `--api-key KEY` | none | Optional API key for vLLM serving (redacted from logs/JSON; rejected on oMLX/MLX) |
 | `--extra-arg ARG` | none | Extra backend flag forwarded verbatim (repeatable) |
@@ -1525,8 +1525,8 @@ utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
 | `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E` | 96 | Minimum average tokens per expert (`slots / E`) triggering the cuBLAS MoE long-prefill path |
 | `UTQ_CUDA_DENSE_FP8` | `1` | Enable cuBLASLt FP8 E4M3 dense prefill on SM89+ GPUs when `UTQ_CUDA_DENSE_PREFILL_FP8` is requested (`0` forces BF16 dense prefill via cuBLAS BF16 TC, or the UTQ BF16 TC fallback when cuBLAS is unavailable) |
 | `UTQ_VLLM_MATERIALIZE_EMBEDDING` | `0` | Set `1` to materialize compressed embeddings to BF16 in vLLM |
-| `UTQ_VLLM_PLE_MMAP` | `auto` | Disk-backed `mmap` NF4 PLE mode on Linux (`auto` enables below 24 GiB total or 15 GiB available host RAM to drop host RSS from ~15 GiB to ~4 GiB; `1` forces `mmap`, `0` forces pinned RAM) |
-| `UTQ_VLLM_PLE_MMAP_DIR` | system temp dir | Optional directory for temporary Linux `mmap` NF4 PLE backing files |
+| `UTQ_VLLM_PLE_MMAP` | `auto` | Disk-backed `mmap` quantized PLE mode on Linux (`auto` enables below 24 GiB total or 15 GiB available host RAM for NF4 PLE, or 32 GiB total / 25 GiB available for INT8 PLE; `1` forces `mmap`, `0` forces pinned RAM) |
+| `UTQ_VLLM_PLE_MMAP_DIR` | system temp dir | Optional directory for temporary Linux `mmap` quantized PLE backing files |
 | `UTQ_VLLM_INT8_HC` | `1` | `1` (default) keeps hyper-connection weights packed (~337 MiB saved, +37% 24 GB KV) and uses fused Qwen4 INT8 CUDA kernels for 1–32 tokens (+3.7% C=1); `0` promotes HC to model dtype at load time for native vLLM CuTe-DSL shortcuts |
 | `UTQ_VLLM_INT8_GDN` | `0` | Non-HC `int8_gs64` linear handling in vLLM (e.g. `linear_attn.out_proj`): `0` (default) promotes to model dtype at load time for full C=4/C=8 Tensor Core throughput; `1` keeps weights packed in INT8 (~248 MiB VRAM savings) |
 | `UTQ_MLX_EXACT_FP32` | `0` | Force IEEE-754 FP32 inner accumulation in MLX kernels |
@@ -1540,7 +1540,7 @@ utq bench --url http://127.0.0.1:8000 --prompt-tokens 256,2048,8192 --json
 | `UTQ_OMLX_RESIDENT_ENGRAM` | `0` | Set to `1` to keep external Engram tables resident in unified RAM instead of zero-RAM SSD offload in `utq omlx serve` |
 | `UTQ_OMLX_MTP` | `0` | Set to `1` to force loading MTP speculative layers in `utq omlx serve` even when oMLX MTP CLI flags are not active |
 | `UTQ_OMLX_CED_PREFILL` | `0` | Set to `1` to enable CED bounded-replay prefill in `utq omlx serve` |
-| `UTQ_MLX_RESIDENT_PLE` | `auto` | FP8 PLE uses `mmap` unless set to `1` with mlx-vlm 0.8.5. For `nf4_ple_gs64` in `utq.mlx` / oMLX, `auto` keeps the NF4 table GPU-resident on Macs with ≥ 48 GiB unified memory when it fits the working set (else memory-mapped from the shards), `1` forces resident, `0` forces memory-mapped |
+| `UTQ_MLX_RESIDENT_PLE` | `auto` | FP8 PLE uses `mmap` unless set to `1` with mlx-vlm 0.8.5. For `nf4_ple_gs64` or `int8_ple_gs64` in `utq.mlx` / oMLX, `auto` keeps the PLE table GPU-resident on Macs with ≥ 48 GiB unified memory when it fits the working set (else memory-mapped from the shards), `1` forces resident, `0` forces memory-mapped |
 | `UTQ_MLX_RESIDENT_ENGRAM` | `0` | Set to `1` to copy external Engram tables into host RAM in `utq.mlx` instead of zero-RAM `mmap` offload |
 | `UTQ_ENGRAM_DIR` | unset | External directory holding shared external Engram safetensors shards when a checkpoint omits them (also settable via `--engram-dir` on `utq serve`, `utq omlx serve`, and `utq mlx`) |
 | `UTQ_ENGRAM_AUTO_DISCOVER` | `1` | Offline auto-discovery of shared external Engram shards from sibling checkpoint directories and the local Hugging Face Hub cache (`0` disables) |

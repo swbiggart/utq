@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-stdlib `utq.v1` auxiliary passthrough quantization predicates & verifier (`int8_gs64`, `nf4_ple_gs64`, `nf4_mtp_gs64`)."""
+"""Pure-stdlib predicates and verification for auxiliary passthrough quantization."""
 from __future__ import annotations
 
 import re
@@ -10,6 +10,7 @@ from .constants import (
     UTQ_AUX_GROUP_SIZE,
     UTQ_FEATURE_INT8_GS64,
     UTQ_FEATURE_NF4_MTP_GS64,
+    UTQ_FEATURE_INT8_PLE_GS64,
     UTQ_FEATURE_NF4_PLE_GS64,
 )
 from .ple_fp8 import PLE_NGRAM_SUBSTR, is_ple_ngram_tensor_key
@@ -83,7 +84,7 @@ def validate_aux_quant_invariants(
     shard_headers: dict[str, dict[str, Any]],
     errors: list[str],
 ) -> dict[str, Any]:
-    """Fail-closed bidirectional verifier for `int8_gs64`, `nf4_ple_gs64`, and `nf4_mtp_gs64`."""
+    """Check auxiliary tensor headers against both feature lists and linear manifests."""
     pt_tensors: dict[str, dict[str, Any]] = {}
     for ps in sorted(passthrough_set):
         hdr = shard_headers.get(ps) or {}
@@ -92,6 +93,7 @@ def validate_aux_quant_invariants(
                 pt_tensors[k] = v
 
     disk_int8: list[str] = []
+    disk_int8_ple: list[str] = []
     disk_nf4_ple: list[str] = []
     disk_nf4_mtp: list[str] = []
     claimed_scales: set[str] = set()
@@ -100,20 +102,25 @@ def validate_aux_quant_invariants(
         dt = str(info.get("dtype") or "")
         sh = info.get("shape")
         if dt == "I8":
-            disk_int8.append(k)
+            if is_ple_ngram_tensor_key(k):
+                disk_int8_ple.append(k)
+                feature = UTQ_FEATURE_INT8_PLE_GS64
+            else:
+                disk_int8.append(k)
+                feature = UTQ_FEATURE_INT8_GS64
             aux_stems.add(k[:-7] if k.endswith(".weight") else k)
             if not isinstance(sh, list) or len(sh) != 2 or sh[0] <= 0 or sh[1] < 64 or (sh[1] % 64) != 0:
-                errors.append(f"int8_gs64 tensor {k!r} requires 2D shape [N, K] with K%64==0, got {sh!r}")
+                errors.append(f"{feature} tensor {k!r} requires 2D shape [N, K] with K%64==0, got {sh!r}")
                 continue
             sc_k = aux_scale_key_for_weight(k)
             sc = pt_tensors.get(sc_k)
             if sc is None:
-                errors.append(f"int8_gs64 tensor {k!r} missing required scale {sc_k!r}")
+                errors.append(f"{feature} tensor {k!r} missing required scale {sc_k!r}")
             else:
                 claimed_scales.add(sc_k)
                 if str(sc.get("dtype")) != "F16" or sc.get("shape") != [sh[0], sh[1] // 64]:
                     errors.append(
-                        f"int8_gs64 scale {sc_k!r} expected F16 {[sh[0], sh[1] // 64]}, "
+                        f"{feature} scale {sc_k!r} expected F16 {[sh[0], sh[1] // 64]}, "
                         f"got {sc.get('dtype')!r} {sc.get('shape')!r}"
                     )
         elif dt == "U8" and is_ple_ngram_tensor_key(k):
@@ -179,7 +186,7 @@ def validate_aux_quant_invariants(
             continue
         stem = k[: -len(matched_suf)]
         if PLE_NGRAM_SUBSTR in k:
-            if k in fp8_ple_global_scales and not disk_nf4_ple:
+            if k in fp8_ple_global_scales and not (disk_nf4_ple or disk_int8_ple):
                 continue
             errors.append(f"unmatched/competing PLE scale tensor {k!r}")
             continue
@@ -219,10 +226,15 @@ def validate_aux_quant_invariants(
                 errors.append(f"utq_config.json: {manifest_key!r} declared without on-disk {feat} tensors")
 
     _check_feat(UTQ_FEATURE_INT8_GS64, disk_int8, "int8_gs64_tensors")
+    declared = set(cfg_req_features).union(qcfg_req_features or ())
+    if (disk_int8_ple and disk_nf4_ple) or {UTQ_FEATURE_INT8_PLE_GS64, UTQ_FEATURE_NF4_PLE_GS64} <= declared:
+        errors.append("competing PLE encodings int8_ple_gs64 and nf4_ple_gs64")
+    _check_feat(UTQ_FEATURE_INT8_PLE_GS64, disk_int8_ple, None)
     _check_feat(UTQ_FEATURE_NF4_PLE_GS64, disk_nf4_ple, None)
     _check_feat(UTQ_FEATURE_NF4_MTP_GS64, disk_nf4_mtp, "nf4_mtp_gs64_tensors")
     return {
         "int8_gs64_tensors": disk_int8,
+        "int8_ple_gs64_tensors": disk_int8_ple,
         "nf4_ple_gs64_tensors": disk_nf4_ple,
         "nf4_mtp_gs64_tensors": disk_nf4_mtp,
     }

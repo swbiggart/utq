@@ -90,6 +90,45 @@ class TestAuxQuantCore(unittest.TestCase):
         self.assertEqual(float(t_s[0]), 7.0)
         self.assertEqual(t_q[:5].tolist(), [127, 6, -6, 8, -8])
 
+    def test_int8_ple_feature_and_scale_ownership(self) -> None:
+        from utq.pack.aux_quant import validate_aux_quant_invariants
+        from utq.pack.ple_fp8 import _validate_ple_group_headers
+
+        for suffix in ("", ".shard_0"):
+            prefix = "model.layers.0.ple.ple_embedding.ngram_embedding" + suffix
+            weight = prefix + ".weight"
+            scale = weight + "_scale"
+            valid = {weight: {"dtype": "I8", "shape": [3, 128]}, scale: {"dtype": "F16", "shape": [3, 2]}}
+            features = ["int8_ple_gs64"]
+
+            def check(header, feats, cfg):
+                errors = []
+                result = validate_aux_quant_invariants(
+                    cfg=cfg, cfg_req_features=feats, qcfg_req_features=feats, passthrough_set={"pt"},
+                    shard_headers={"pt": header}, errors=errors,
+                )
+                self.assertEqual(result["int8_gs64_tensors"], [])
+                self.assertEqual(result["int8_ple_gs64_tensors"], [weight])
+                return errors
+
+            self.assertEqual(check(valid, features, {}), [])
+            self.assertTrue(check(valid, [], {}))
+            self.assertTrue(check(valid, features, {"int8_gs64_tensors": [weight]}))
+            self.assertIn("competing PLE", str(check(valid, features + ["nf4_ple_gs64"], {})))
+            for header in (
+                {weight: valid[weight]},
+                {**valid, scale: {"dtype": "F16", "shape": [3, 1]}},
+                {**valid, scale: {"dtype": "F32", "shape": [3, 2]}},
+                {**valid, weight: {"dtype": "I8", "shape": [3, 96]}},
+                {**valid, scale + "_inv": valid[scale]},
+            ):
+                self.assertTrue(check(header, features, {}))
+                errors = []
+                _validate_ple_group_headers(
+                    header, expected_split_parts=None, declared_ple_dtype="int8_gs64", errors=errors,
+                )
+                self.assertTrue(errors, header)
+
     def test_scale_ownership_allows_fp8_mtp_and_rejects_orphans(self) -> None:
         from utq.pack.aux_quant import validate_aux_quant_invariants
 

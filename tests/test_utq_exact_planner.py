@@ -419,8 +419,8 @@ class TestExactPerExpertPlanner(unittest.TestCase):
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
             cuda = cuda_encoder_source_tag(pkg_dir, UTQ_ROOT)
             metal = metal_encoder_source_tag(pkg_dir, UTQ_ROOT)
-            self.assertEqual(cuda, "8f44b5c7dd38")
-            self.assertEqual(metal, "metal_66813f69d43f")
+            self.assertEqual(cuda, "0753d504fa62")
+            self.assertEqual(metal, "metal_a70e41eb30a1")
         with temporary_env({"UTQ_SCALE_REFIT": "0"}):
             self.assertNotEqual(cuda_encoder_source_tag(pkg_dir, UTQ_ROOT), cuda)
             self.assertNotEqual(metal_encoder_source_tag(pkg_dir, UTQ_ROOT), metal)

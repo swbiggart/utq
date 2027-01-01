@@ -153,7 +153,10 @@ def _make_vllm_config_class(
             self._install_runtime_hooks()
 
         def _install_runtime_hooks(self) -> None:
-            needs_aux = bool(getattr(self, "int8_gs64_tensors", ()) or getattr(self, "nf4_mtp_gs64_tensors", ()) or getattr(self, "ple_embedding_dtype", None) == "nf4_gs64")
+            needs_aux = bool(
+                getattr(self, "int8_gs64_tensors", ()) or getattr(self, "nf4_mtp_gs64_tensors", ())
+                or getattr(self, "ple_embedding_dtype", None) in ("nf4_gs64", "int8_gs64")
+            )
             try:
                 install_hooks(type(self), self)
             except Exception:

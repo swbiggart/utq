@@ -22,13 +22,14 @@ from .._core.paths import assert_contained_file, require_safe_rel_path
 from ..pack import (
     UTQ_FEATURE_INT8_GS64,
     UTQ_FEATURE_NF4_MTP_GS64,
+    UTQ_FEATURE_INT8_PLE_GS64,
     UTQ_FEATURE_NF4_PLE_GS64,
     aux_scale_key_for_weight,
     is_ple_ngram_tensor_key,
     verify_utq_dir,
 )
 from ._multi_gpu import Placement, bind_head, is_optional_mtp_key, open_runtime, select_devices
-from .aux_quant import _dequantize_int8_gs64_tensor, _dequantize_nf4_gs64_tensor
+from .aux_quant import _check_ple_dtype, _dequantize_int8_gs64_tensor, _dequantize_nf4_gs64_tensor, _ple_decoder
 from .conversions import CheckpointConversions
 from .model_paths import _check_attention_projection, _has_visual_submodule, _mapped_name
 from .skeleton import (
@@ -89,11 +90,14 @@ def _load_passthrough_weights(
     int8_gs64_keys: set[str] | frozenset[str] = frozenset(),
     nf4_mtp_gs64_keys: set[str] | frozenset[str] = frozenset(),
     has_nf4_ple: bool = False,
+    has_int8_ple: bool = False,
     placement: Placement | None = None,
     hf_cfg: Any = None,
 ) -> None:
     import torch
     from safetensors import safe_open
+
+    ple_decode = _ple_decoder(has_int8_ple, has_nf4_ple, has_overlay)
 
     if hf_cfg is None:
         hf_cfg = getattr(model, "config", None)
@@ -174,7 +178,15 @@ def _load_passthrough_weights(
                     continue
                 mapped = map_name(k)
                 tensor = f.get_tensor(k)
-                if k in int8_gs64_keys:
+                is_ple = is_ple_ngram_tensor_key(k)
+                if is_ple:
+                    _check_ple_dtype(k, tensor.dtype, ple_decode)
+                if is_ple and ple_decode is not None:
+                    tensor = ple_decode(
+                        tensor, _load_scale(k, f, ps_path, canonical_only=True), out_dtype=out_dtype, weight_name=k
+                    )
+                    target_dt = out_dtype
+                elif k in int8_gs64_keys:
                     if has_overlay:
                         raise ValueError(f"int8_gs64 passthrough tensor {k!r} is unsupported in overlay mode")
                     tensor = _dequantize_int8_gs64_tensor(
@@ -188,17 +200,8 @@ def _load_passthrough_weights(
                         tensor, _load_scale(k, f, ps_path, canonical_only=True), out_dtype=out_dtype, weight_name=k
                     )
                     target_dt = out_dtype
-                elif has_nf4_ple and is_ple_ngram_tensor_key(k):
-                    if has_overlay:
-                        raise ValueError(f"nf4_ple_gs64 passthrough tensor {k!r} is unsupported in overlay mode")
-                    tensor = _dequantize_nf4_gs64_tensor(
-                        tensor, _load_scale(k, f, ps_path, canonical_only=True), out_dtype=out_dtype, weight_name=k
-                    )
-                    target_dt = out_dtype
                 elif tensor.dtype == torch.int8:
                     raise ValueError(f"Undeclared int8 passthrough tensor {k!r} not listed in int8_gs64_tensors")
-                elif tensor.dtype == torch.uint8 and is_ple_ngram_tensor_key(k):
-                    raise ValueError(f"Undeclared U8 PLE tensor {k!r} without nf4_ple_gs64 in required_features")
                 elif fp8_dtypes and tensor.dtype in fp8_dtypes:
                     tensor = _dequantize_fp8_passthrough_tensor(
                         tensor, _load_scale(k, f, ps_path), out_dtype=out_dtype, weight_name=k
@@ -234,15 +237,13 @@ def _load_passthrough_weights(
         with safe_open(str(entries[0][2]), framework="pt", device="cpu") as f0:
             t0 = f0.get_tensor(entries[0][1])
             is_fp8_group = bool(fp8_dtypes and t0.dtype in fp8_dtypes)
-            is_nf4_group = bool(is_ple_group and has_nf4_ple)
-            if is_ple_group and t0.dtype == torch.uint8 and not has_nf4_ple:
-                raise ValueError(f"Undeclared U8 PLE shard {entries[0][1]!r} without nf4_ple_gs64 feature")
-            if is_nf4_group and has_overlay:
-                raise ValueError(f"nf4_ple_gs64 sharded passthrough {stem!r} is unsupported in overlay mode")
+            is_packed_group = is_ple_group and ple_decode is not None
+            if is_ple_group:
+                _check_ple_dtype(entries[0][1], t0.dtype, ple_decode)
             group_scale = _load_scale(f"{stem}.weight", f0, entries[0][2], canonical_only=is_ple_group) if is_fp8_group else None
             target_dt = (
                 out_dtype
-                if (is_fp8_group or is_nf4_group or (t0.is_floating_point() and t0.dtype != torch.float32))
+                if (is_fp8_group or is_packed_group or (t0.is_floating_point() and t0.dtype != torch.float32))
                 else t0.dtype
             )
             del t0
@@ -256,7 +257,13 @@ def _load_passthrough_weights(
                     h = stack.enter_context(safe_open(str(spath), framework="pt", device="cpu"))
                     open_handles[spath] = h
                 sub = h.get_tensor(skey)
-                if fp8_dtypes and sub.dtype in fp8_dtypes:
+                if is_ple_group:
+                    _check_ple_dtype(skey, sub.dtype, ple_decode)
+                if is_packed_group:
+                    sub = ple_decode(
+                        sub, _load_scale(skey, h, spath, canonical_only=True), out_dtype=target_dt, weight_name=skey
+                    )
+                elif fp8_dtypes and sub.dtype in fp8_dtypes:
                     if is_ple_group:
                         shard_scale = group_scale
                     else:
@@ -269,10 +276,6 @@ def _load_passthrough_weights(
                 elif is_fp8_group:
                     raise ValueError(
                         f"Sharded passthrough {stem!r} mixes FP8 and non-FP8 shard {skey!r} ({sub.dtype})"
-                    )
-                elif is_nf4_group:
-                    sub = _dequantize_nf4_gs64_tensor(
-                        sub, _load_scale(skey, h, spath, canonical_only=True), out_dtype=target_dt, weight_name=skey
                     )
                 else:
                     sub = sub.to(dtype=target_dt)
@@ -561,6 +564,7 @@ def load(
         dev=dev, out_dtype=out_dtype, map_name=_map_name,
         is_text_only_model=is_text_only_model, has_overlay=(overlay_base_dir is not None),
         int8_gs64_keys=int8_keys, nf4_mtp_gs64_keys=nf4_mtp_keys,
+        has_int8_ple=(UTQ_FEATURE_INT8_PLE_GS64 in req_feats),
         has_nf4_ple=(UTQ_FEATURE_NF4_PLE_GS64 in req_feats), placement=placement, hf_cfg=hf_cfg,
     )
 

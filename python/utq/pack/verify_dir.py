@@ -475,7 +475,7 @@ def verify_utq_dir(
             if ps in shard_headers:
                 passthrough_tensor_count += sum(1 for k in shard_headers[ps] if k != "__metadata__")
         aux_in_overlay = [
-            f for f in cfg_req_features if f in ("int8_gs64", "nf4_ple_gs64", "nf4_mtp_gs64")
+            f for f in cfg_req_features if f in ("int8_gs64", "int8_ple_gs64", "nf4_ple_gs64", "nf4_mtp_gs64")
         ]
         if aux_in_overlay:
             errors.append(
@@ -484,8 +484,8 @@ def verify_utq_dir(
         for ak in ("int8_gs64_tensors", "nf4_mtp_gs64_tensors"):
             if cfg.get(ak):
                 errors.append(f"packaging_mode={pkg_mode!r} cannot declare {ak!r}")
-        if str(cfg.get("ple_embedding_dtype") or "").strip() == "nf4_gs64":
-            errors.append(f"packaging_mode={pkg_mode!r} cannot declare ple_embedding_dtype='nf4_gs64'")
+        if (ple_dt := str(cfg.get("ple_embedding_dtype") or "").strip()) in ("nf4_gs64", "int8_gs64"):
+            errors.append(f"packaging_mode={pkg_mode!r} cannot declare ple_embedding_dtype={ple_dt!r}")
 
     if errors:
         raise ValueError(f"UTQ directory verification failed for {mdir}:\n  - " + "\n  - ".join(errors))

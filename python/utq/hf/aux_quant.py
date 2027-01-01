@@ -1,10 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PyTorch dequantization helpers for additive `utq.v1` passthrough formats (`int8_gs64`, `nf4_ple_gs64`, `nf4_mtp_gs64`)."""
+"""PyTorch dequantization helpers for additive passthrough formats."""
 from __future__ import annotations
 
 from typing import Any
 
 from ..pack.constants import NF4_LUT_F32, UTQ_AUX_GROUP_SIZE
+
+
+def _ple_decoder(int8: bool, nf4: bool, overlay: bool) -> Any:
+    if nf4 and int8:
+        raise ValueError("Competing NF4 and INT8 PLE features")
+    if (nf4 or int8) and overlay:
+        raise ValueError("Quantized PLE is unsupported in overlay mode")
+    if int8:
+        return _dequantize_int8_gs64_tensor
+    return _dequantize_nf4_gs64_tensor if nf4 else None
+
+
+def _check_ple_dtype(key: str, dtype: Any, decoder: Any) -> None:
+    import torch
+
+    if dtype == torch.int8 and decoder is not _dequantize_int8_gs64_tensor:
+        raise ValueError(f"Undeclared I8 PLE tensor {key!r} without int8_ple_gs64 in required_features")
+    if dtype == torch.uint8 and decoder is not _dequantize_nf4_gs64_tensor:
+        raise ValueError(f"Undeclared U8 PLE tensor {key!r} without nf4_ple_gs64 in required_features")
 
 
 def _dequantize_int8_gs64_tensor(

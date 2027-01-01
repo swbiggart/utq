@@ -359,26 +359,31 @@ def prepare_mlx_ple_offload(
     out_dtype: Any = None,
     extra_required_bytes: int = 0,
     allow_nf4: bool = True,
+    allow_int8: bool = True,
 ) -> tuple[set[pathlib.Path], set[str]]:
-    """Bind Official FP8 (`F8_E4M3`) and `nf4_ple_gs64` PLE tables BEFORE `mx.load()` / `sanitize()`."""
+    """Bind FP8 and grouped PLE tables before dense weight loading and sanitization."""
+    from .ple_int8 import prepare_mlx_int8_ple
     from .ple_nf4 import prepare_mlx_nf4_ple
 
     fp8_files, fp8_keys = prepare_mlx_fp8_ple_offload(model, shard_paths)
-    if allow_nf4:
-        nf4_files, nf4_keys, _ = prepare_mlx_nf4_ple(
-            model, shard_paths, out_dtype=out_dtype, extra_required_bytes=extra_required_bytes
-        )
-    else:
-        nf4_files, nf4_keys = set(), set()
+    grouped_files: set[pathlib.Path] = set()
+    grouped_keys: set[str] = set()
+    for enabled, prepare in ((allow_nf4, prepare_mlx_nf4_ple), (allow_int8, prepare_mlx_int8_ple)):
+        if enabled:
+            grouped_files, grouped_keys, _ = prepare(
+                model, shard_paths, out_dtype=out_dtype, extra_required_bytes=extra_required_bytes,
+            )
+            if grouped_keys:
+                break
     disk_files, disk_keys = _skip_disk_backed_ple_shards(model, shard_paths)
-    if fp8_keys and not nf4_keys:
+    if fp8_keys and not grouped_keys:
         from .ple_resident_fp8 import install_resident_fp8_ple
 
         install_resident_fp8_ple(model, extra_required_bytes=extra_required_bytes)
-    handled = fp8_keys | nf4_keys | disk_keys
-    skip_files = fp8_files | nf4_files | disk_files
-    if sum(bool(s) for s in (fp8_keys, nf4_keys, disk_keys)) > 1:
-        # Files mixing FP8, NF4, or disk-backed PLE tensors are skippable once handled together.
+    handled = fp8_keys | grouped_keys | disk_keys
+    skip_files = fp8_files | grouped_files | disk_files
+    if sum(bool(s) for s in (fp8_keys, grouped_keys, disk_keys)) > 1:
+        # Files mixing FP8, grouped, or disk-backed PLE tensors are skippable once handled together.
         for sp in shard_paths:
             if sp.is_file() and sp not in skip_files:
                 hdr, _, _ = read_safetensors_header(sp)

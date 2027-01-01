@@ -18,6 +18,50 @@ if str(UTQ_PY) not in sys.path:
     "requires torch, numpy, and safetensors",
 )
 class TestUtqHfAuxQuant(unittest.TestCase):
+    def test_int8_ple_load_and_rejections(self) -> None:
+        import numpy as np
+        import torch
+        from utq.hf.loader import _load_passthrough_weights
+        from utq.index.aux_repack import dequantize_int8_gs64_np
+        from utq.pack import TensorWriteSpec, write_aligned_safetensors_streaming
+
+        prefix = "model.layers.0.ple.ple_embedding.ngram_embedding"
+        rng = np.random.default_rng(41)
+        weight = rng.integers(-127, 128, size=(6, 128), dtype=np.int8)
+        scales = rng.random((6, 2)).astype("<f2")
+        expected = torch.from_numpy(dequantize_int8_gs64_np(weight, scales))
+        for sharded in (True, False):
+            with self.subTest(sharded=sharded), tempfile.TemporaryDirectory() as tmp:
+                model = torch.nn.Embedding(6, 128)
+                keys, groups = {}, {}
+                for i, rows in enumerate((slice(0, 2), slice(2, 6)) if sharded else (slice(None),)):
+                    path = pathlib.Path(tmp) / f"part{i}.safetensors"
+                    key = prefix + (f".shard_{i}" if sharded else "") + ".weight"
+                    q, s = weight[rows], scales[rows]
+                    write_aligned_safetensors_streaming(path, [
+                        TensorWriteSpec(key, "I8", list(q.shape), q.tobytes()),
+                        TensorWriteSpec(key + "_scale", "F16", list(s.shape), s.tobytes()),
+                    ])
+                    if sharded:
+                        groups.setdefault(prefix, []).append((i, key, path))
+                    else:
+                        keys[key] = path
+                    keys[key + "_scale"] = path
+
+                def load(declared, overlay):
+                    _load_passthrough_weights(
+                        model, keys, groups, dev=torch.device("cpu"), out_dtype=torch.float32,
+                        map_name=lambda key: key.removeprefix(prefix + "."), is_text_only_model=True,
+                        has_overlay=overlay, has_int8_ple=declared,
+                    )
+
+                with self.assertRaisesRegex(ValueError, "Undeclared I8 PLE"):
+                    load(False, False)
+                with self.assertRaisesRegex(ValueError, "overlay"):
+                    load(True, True)
+                load(True, False)
+                self.assertTrue(torch.equal(model.weight, expected))
+
     def test_dequant_parity_and_passthrough_loading(self) -> None:
         import numpy as np
         import torch

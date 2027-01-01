@@ -16,7 +16,7 @@ from .._core.paths import (
 )
 from .constants import (
     CB_SPECS, UTQ_BIT_ORDER, UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_NF4_MTP_GS64,
-    UTQ_FEATURE_NF4_PLE_GS64, UTQ_FEATURE_PER_EXPERT, UTQ_FEATURE_RATE_1P0, UTQ_FEATURE_RATE_HIGH,
+    UTQ_PLE_FEATURES, UTQ_FEATURE_PER_EXPERT, UTQ_FEATURE_RATE_1P0, UTQ_FEATURE_RATE_HIGH,
     UTQ_FORMAT_VERSION, UTQ_MAX_PASSTHROUGH_SHARD_BYTES, UTQ_MIN_READER_VERSION,
     UTQ_MUL_CONST, UTQ_SCALE_FACTOR, infer_tensor_kind, valid_bpw_codebook,
 )
@@ -399,7 +399,7 @@ def finalize_utq_dir(
                     weight_map[tn] = pt_sp.name
                     passthrough_tensors.append(tn)
                     dt_s = str(tinfo.get("dtype") or "") if isinstance(tinfo, dict) else ""
-                    if dt_s == "I8":
+                    if dt_s == "I8" and not is_ple_ngram_tensor_key(tn):
                         aux_recorded["int8_gs64"].append(tn)
                     elif dt_s == "U8" and tn.startswith("mtp."):
                         aux_recorded["nf4_mtp_gs64"].append(tn)
@@ -473,8 +473,8 @@ def finalize_utq_dir(
         cfg_extra_feats.append(UTQ_FEATURE_RATE_HIGH)
     if aux_recorded["int8_gs64"]:
         cfg_extra_feats.append(UTQ_FEATURE_INT8_GS64)
-    if stamp_ple_dtype == "nf4_gs64":
-        cfg_extra_feats.append(UTQ_FEATURE_NF4_PLE_GS64)
+    if stamp_ple_dtype in UTQ_PLE_FEATURES:
+        cfg_extra_feats.append(UTQ_PLE_FEATURES[stamp_ple_dtype])
     if aux_recorded["nf4_mtp_gs64"]:
         cfg_extra_feats.append(UTQ_FEATURE_NF4_MTP_GS64)
     if packaging_mode == "complete":

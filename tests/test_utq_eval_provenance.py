@@ -159,6 +159,14 @@ class TestUtqEvalProvenance(unittest.TestCase):
 
         self.assertEqual(detect_ple_precision(_FakePackedNf4Model()), ("uint8", "uint8"))
 
+        from utq.eval.scoring import detect_source_ple_encoding
+
+        i8_cfg = {"required_features": ["int8_ple_gs64"]}
+        self.assertEqual(detect_source_ple_encoding(i8_cfg), "int8_gs64")
+        self.assertIsNone(detect_source_ple_encoding({"required_features": ["int8_gs64"]}))
+        self.assertEqual(detect_source_ple_encoding({"ple_embedding_dtype": "int8_ple_gs64"}), "int8_gs64")
+        self.assertEqual(detect_ple_precision(m, utq_cfg=i8_cfg), ("int8_gs64", "bfloat16"))
+
         nf4_cfg = {"required_features": ["nf4_ple_gs64"], "ple_embedding_dtype": "nf4_gs64"}
         self.assertEqual(detect_ple_precision(m, utq_cfg=nf4_cfg), ("nf4_gs64", "bfloat16"))
         self.assertEqual(detect_active_ple_dtype(m, utq_cfg=nf4_cfg), "nf4_gs64->materialized:bfloat16")

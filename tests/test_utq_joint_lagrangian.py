@@ -146,9 +146,13 @@ class JointLagrangianTests(unittest.TestCase):
         self.assertEqual(rec16["recipe_sha256"], rec16b["recipe_sha256"])
 
     def test_bb31ea092f72_registered_and_active_tags_unchanged(self) -> None:
-        self.assertTrue(encoder_tags_equivalent(["c05597651ee3", "bb31ea092f72", "512dc5aeecf7", "8f44b5c7dd38"]))
-        self.assertFalse(encoder_tags_equivalent(["bb31ea092f72", "metal_66813f69d43f"]))
-        cuda_grp = [g for g in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS if "8f44b5c7dd38" in g]
+        self.assertTrue(
+            encoder_tags_equivalent(
+                ["c05597651ee3", "bb31ea092f72", "512dc5aeecf7", "8f44b5c7dd38", "0753d504fa62"]
+            )
+        )
+        self.assertFalse(encoder_tags_equivalent(["bb31ea092f72", "metal_a70e41eb30a1"]))
+        cuda_grp = [g for g in UTQ_EQUIVALENT_ENCODER_TAG_GROUPS if "0753d504fa62" in g]
         self.assertEqual(len(cuda_grp), 1)
         self.assertIn("bb31ea092f72", cuda_grp[0])
         repo_root = pathlib.Path(__file__).resolve().parents[1]
@@ -156,7 +160,7 @@ class JointLagrangianTests(unittest.TestCase):
         with temporary_env({"UTQ_SCALE_REFIT": "1"}):
             c_tag = cuda_encoder_source_tag(pkg_dir, repo_root)
             m_tag = metal_encoder_source_tag(pkg_dir, repo_root)
-        self.assertEqual((c_tag, m_tag), ("8f44b5c7dd38", "metal_66813f69d43f"))
+        self.assertEqual((c_tag, m_tag), ("0753d504fa62", "metal_a70e41eb30a1"))
 
 
 if __name__ == "__main__":

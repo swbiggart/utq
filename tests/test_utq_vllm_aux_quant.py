@@ -95,7 +95,7 @@ class TestAuxConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Partial int8_gs64"):
             aux.matches_int8(partial_cfg, _HC + "input_mix_weight_down_block_inject")
         self.assertEqual(cfg.nf4_mtp_gs64_tensors, set(_RAW["nf4_mtp_gs64_tensors"]))
-        for dtype in (None, "float8_e4m3fn", "nf4_gs64"):
+        for dtype in (None, "float8_e4m3fn", "nf4_gs64", "int8_gs64"):
             cfg = UTQConfig.from_config({"quantization_config": {"quant_method": "utq"},
                                          "text_config": {"ple_embedding_dtype": dtype}})
             self.assertEqual(cfg.ple_embedding_dtype, dtype)
@@ -236,7 +236,7 @@ class TestAuxConfig(unittest.TestCase):
         bad_layer, bad_mod = _fresh()
         with self.assertRaisesRegex(ValueError, "shard"):
             _load_ple(bad_mod, [("ngram_embedding.weight", s)], lambda _, it: set(dict(it)))
-        self.assertFalse(bad_layer._utq_nf4_ple_state["seen_full"]["weight"])
+        self.assertFalse(bad_layer._utq_ple_state["seen_full"]["weight"])
         # Non-positive or mutated split_ngram_parts rejected eagerly
         _, zero_mod = _fresh()
         zero_mod.split_ngram_parts = 0

@@ -532,7 +532,7 @@ class TestUtqRate1p0(unittest.TestCase):
             c_tag = cuda_encoder_source_tag(pkg_dir, UTQ_ROOT)
             m_tag = metal_encoder_source_tag(pkg_dir, UTQ_ROOT)
         groups = UTQ_EQUIVALENT_ENCODER_TAG_GROUPS
-        self.assertEqual((c_tag, m_tag), ("8f44b5c7dd38", "metal_66813f69d43f"))
+        self.assertEqual((c_tag, m_tag), ("0753d504fa62", "metal_a70e41eb30a1"))
         self.assertEqual(len(groups), 3)
         for group, prior, previous, last, release, current in (
             (groups[1], "06690f57d415", "3b6aa7e69e72", "ed55de902003", "7ee658cfb9d0", c_tag),
@@ -544,11 +544,11 @@ class TestUtqRate1p0(unittest.TestCase):
         self.assertEqual(groups[1][4:-1], (
             "185d710a87e2", "c05597651ee3", "757f9a13464d", "d412b4dafd5c",
             "766eb8b1dd8c", "c57f348b3c70", "137edd42b440", "bb31ea092f72", "512dc5aeecf7",
-            "93b2ca11d8d0", "b37ec0302f67",
+            "93b2ca11d8d0", "b37ec0302f67", "8f44b5c7dd38",
         ))
         self.assertEqual(groups[2][4:-1], (
             "metal_5f0a3ee9b97a", "metal_ac3c37db3f10", "metal_f69b13c16f0c", "metal_0ba69d858c6a", "metal_c4473a6e1f7e",
-            "metal_8af6e58e81e5", "metal_ee00ca491ad5",
+            "metal_8af6e58e81e5", "metal_ee00ca491ad5", "metal_66813f69d43f",
         ))
         self.assertFalse(encoder_tags_equivalent([c_tag, m_tag]))
 

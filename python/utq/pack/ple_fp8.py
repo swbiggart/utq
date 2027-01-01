@@ -29,11 +29,12 @@ from .writer import TensorWriteSpec, write_aligned_safetensors_streaming
 
 PLE_NGRAM_SUBSTR = ".ple.ple_embedding.ngram_embedding."
 _PLE_SHARD_RX = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.shard_(\d+)\.weight$")
-_PLE_SHARD_SCALE_RX = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.shard_(\d+)\.weight_scale$")
+_PLE_SHARD_SCALE_RX = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.shard_(\d+)\.weight_scale(?:_inv|_2)?$")
 _PLE_SCALE_RX = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.(weight_scale(?:_inv|_2)?)$")
 _PLE_UNSHARDED_RX = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.weight$")
 _FLOAT_SCALE_DTYPES: frozenset[str] = frozenset({"BF16", "F16", "F32"})
 _FLOAT_PLE_DTYPES: frozenset[str] = frozenset({"BF16", "F16", "F32"})
+_PLE_ENCODINGS = {"F8_E4M3": "float8_e4m3fn", "U8": "nf4_gs64", "I8": "int8_gs64"}
 _HEX64_RX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -131,7 +132,12 @@ def _validate_ple_group_headers(
             continue
         m_sh_sc = _PLE_SHARD_SCALE_RX.match(tname)
         if m_sh_sc is not None:
-            shard_scales.setdefault(m_sh_sc.group(1), {})[int(m_sh_sc.group(2))] = tinfo
+            group = shard_scales.setdefault(m_sh_sc.group(1), {})
+            idx = int(m_sh_sc.group(2))
+            if not tname.endswith(".weight_scale") or idx in group:
+                errors.append(f"competing PLE shard scale {tname!r}")
+            else:
+                group[idx] = tinfo
             continue
         m_sc = _PLE_SCALE_RX.match(tname)
         if m_sc is not None:
@@ -143,7 +149,7 @@ def _validate_ple_group_headers(
 
     all_prefixes = sorted(set(sharded) | set(shard_scales) | set(scales) | set(unsharded))
     if not all_prefixes:
-        if declared_ple_dtype in ("float8_e4m3fn", "nf4_gs64"):
+        if declared_ple_dtype in _PLE_ENCODINGS.values():
             errors.append(
                 f"config declares ple_embedding_dtype={declared_ple_dtype!r} but no PLE N-gram tensors are present"
             )
@@ -227,29 +233,27 @@ def _validate_ple_group_headers(
                     errors.append(
                         f"FP8 PLE scale '{pfx}.weight_scale' must be scalar ([] or [1]), got shape {sc_sh!r}"
                     )
-        elif dt == "U8":
-            inferred_dtypes.add("nf4_gs64")
+        elif dt in ("U8", "I8"):
+            inferred_dtypes.add(_PLE_ENCODINGS[dt])
+            fmt, stride = ("NF4", 32) if dt == "U8" else ("INT8", 64)
             sh_sc_map = shard_scales.get(pfx, {})
             if grp:
                 if sc_map:
-                    errors.append(f"NF4 sharded PLE under {pfx!r} has competing unsharded scale(s): {sorted(sc_map)}")
+                    errors.append(f"{fmt} sharded PLE under {pfx!r} has competing unsharded scale(s): {sorted(sc_map)}")
                 extra_sc_ids = sorted(set(sh_sc_map) - set(grp))
                 if extra_sc_ids:
-                    errors.append(f"NF4 PLE under {pfx!r} has orphan shard scale index(es): {extra_sc_ids}")
-                for sidx, (tname, tinfo) in sorted(grp.items()):
-                    tsh = tinfo.get("shape") or []
-                    sc_info = sh_sc_map.get(sidx)
-                    if sc_info is None:
-                        errors.append(f"NF4 PLE shard {tname!r} missing companion weight_scale")
-                    elif len(tsh) == 2 and (tsh[1] < 32 or (tsh[1] % 32) != 0 or str(sc_info.get("dtype")) != "F16" or sc_info.get("shape") != [tsh[0], tsh[1] // 32]):
-                        errors.append(f"NF4 PLE shard scale {pfx}.shard_{sidx}.weight_scale invalid shape/dtype")
-            else:
-                if sh_sc_map or any(k != "weight_scale" for k in sc_map):
-                    errors.append(f"NF4 unsharded PLE under {pfx!r} has competing/extra scale tensor(s)")
-                w_sc = sc_map.get("weight_scale")
-                tsh = unsharded[pfx].get("shape") or []
-                if w_sc is None or len(tsh) != 2 or tsh[1] < 32 or (tsh[1] % 32) != 0 or str(w_sc.get("dtype")) != "F16" or w_sc.get("shape") != [tsh[0], tsh[1] // 32]:
-                    errors.append(f"NF4 PLE unsharded {pfx!r} missing or invalid F16 weight_scale")
+                    errors.append(f"{fmt} PLE under {pfx!r} has orphan shard scale index(es): {extra_sc_ids}")
+            elif sh_sc_map or any(k != "weight_scale" for k in sc_map):
+                errors.append(f"{fmt} unsharded PLE under {pfx!r} has competing/extra scale tensor(s)")
+            for idx, (tname, tinfo) in (grp or {0: weight_entries[0]}).items():
+                tsh = tinfo.get("shape")
+                sc = sh_sc_map.get(idx) if grp else sc_map.get("weight_scale")
+                if sc is None:
+                    errors.append(f"{fmt} PLE weight {tname!r} missing companion weight_scale")
+                elif isinstance(tsh, list) and len(tsh) == 2 and isinstance(tsh[1], int):
+                    if (tsh[1] < stride or tsh[1] % stride or sc.get("dtype") != "F16"
+                            or sc.get("shape") != [tsh[0], tsh[1] // stride]):
+                        errors.append(f"{fmt} PLE scale {tname}_scale invalid shape/dtype")
         elif dt in _FLOAT_PLE_DTYPES:
             inferred_dtypes.add(dt.lower())
             if sc_map or shard_scales.get(pfx):
@@ -263,11 +267,12 @@ def _validate_ple_group_headers(
         errors.append(f"inconsistent PLE embedding dtypes across layers: {sorted(inferred_dtypes)}")
         return None
     inferred = next(iter(inferred_dtypes), None)
-    if inferred in ("float8_e4m3fn", "nf4_gs64") and declared_ple_dtype != inferred:
+    if inferred in _PLE_ENCODINGS.values() and declared_ple_dtype != inferred:
         errors.append(
             f"PLE shards have dtype {inferred!r}, but config.json ple_embedding_dtype={declared_ple_dtype!r}"
         )
-    elif inferred is not None and inferred not in ("float8_e4m3fn", "nf4_gs64") and declared_ple_dtype in ("float8_e4m3fn", "nf4_gs64"):
+    elif (inferred is not None and inferred not in _PLE_ENCODINGS.values()
+          and declared_ple_dtype in _PLE_ENCODINGS.values()):
         errors.append(
             f"config.json declares ple_embedding_dtype={declared_ple_dtype!r}, "
             f"but PLE shards on disk have dtype {inferred!r}"
@@ -365,16 +370,9 @@ def stage_ple_override_shards(
     if not ple_tensor_headers:
         raise ValueError(f"--ple-dir {ple_dir} contains no PLE N-gram embedding tensors")
 
-    # Infer whether source PLE is FP8 or NF4 before strict validation
-    has_fp8_ple = any(
-        (_PLE_SHARD_RX.match(k) or _PLE_UNSHARDED_RX.match(k)) and str(v.get("dtype")) == "F8_E4M3"
-        for k, v in ple_tensor_headers.items()
-    )
-    has_nf4_ple = any(
-        (_PLE_SHARD_RX.match(k) or _PLE_UNSHARDED_RX.match(k)) and str(v.get("dtype")) == "U8"
-        for k, v in ple_tensor_headers.items()
-    )
-    eff_ple_dtype = cfg_ple_dtype or ("nf4_gs64" if has_nf4_ple else ("float8_e4m3fn" if has_fp8_ple else None))
+    eff_ple_dtype = cfg_ple_dtype or next((
+        _PLE_ENCODINGS.get(v.get("dtype")) for k, v in ple_tensor_headers.items() if k.endswith(".weight")
+    ), None)
 
     v_errs_ple: list[str] = []
     _validate_ple_group_headers(
@@ -551,10 +549,8 @@ def validate_complete_ple_invariants(
         declared_ple_dtype=cfg_ple_dtype,
         errors=errors,
     )
-    if inferred == "nf4_gs64" and (not isinstance(utq_ple_dtype, str) or utq_ple_dtype.strip() != "nf4_gs64"):
-        errors.append(
-            f"NF4 PLE shards present on disk require utq_config.json ple_embedding_dtype='nf4_gs64', got {utq_ple_dtype!r}"
-        )
+    if inferred in ("nf4_gs64", "int8_gs64") and utq_ple_dtype != inferred:
+        errors.append(f"PLE shards require utq_config.json ple_embedding_dtype={inferred!r}, got {utq_ple_dtype!r}")
 
 
 def _is_notice_filename(name: str) -> bool:

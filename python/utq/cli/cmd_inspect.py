@@ -401,10 +401,10 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
         aux_xform, aux_rec = build_aux_passthrough_transformer(
             passthrough_quant=passthrough_quant, mtp_quant=mtp_quant
         )
-    if ple_quant == "nf4_gs64":
-        from ..index.aux_repack import stage_nf4_ple_shards
+    if ple_quant != "none":
+        from ..index.aux_repack import PLE_STAGERS
 
-        aux_ple_fn = stage_nf4_ple_shards
+        aux_ple_fn = PLE_STAGERS[ple_quant]
 
     try:
         plan_obj = load_plan_file(args.plan) if args.plan else None

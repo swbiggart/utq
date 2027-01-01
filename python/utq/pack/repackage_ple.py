@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fast hardlink-based PLE shard repackaging (`BF16 <-> FP8 <-> NF4`) for verified complete `utq.v1` checkpoints."""
+"""Fast hardlink-based PLE shard repackaging (`BF16, FP8, NF4, INT8`) for verified complete `utq.v1` checkpoints."""
 from __future__ import annotations
 
 import hashlib
@@ -21,7 +21,7 @@ from .._core.paths import (
     write_json_atomic,
 )
 from .._core.shard_prov import link_or_copy_atomic
-from .constants import UTQ_FEATURE_NF4_PLE_GS64, UTQ_MAX_PASSTHROUGH_SHARD_BYTES
+from .constants import UTQ_MAX_PASSTHROUGH_SHARD_BYTES, UTQ_PLE_FEATURES
 from .ple_fp8 import (
     bundle_ple_donor_notices,
     extract_ple_embedding_dtype_from_config,
@@ -167,6 +167,13 @@ def _verify_staged_ple_shapes(
             raise ValueError(f"Repackaged PLE shape mismatch on {k!r}: got {got}, expected {exp}")
 
 
+def _ple_features(cfg: dict[str, Any], dtype: str | None) -> list[str]:
+    features = [str(f) for f in (cfg.get("required_features") or []) if f not in UTQ_PLE_FEATURES.values()]
+    if dtype in UTQ_PLE_FEATURES:
+        features.append(UTQ_PLE_FEATURES[dtype])
+    return features
+
+
 def _update_config_for_ple(out_dir: pathlib.Path, src_cfg: dict[str, Any], *, eff_ple_dtype: str | None) -> None:
     cfg = json.loads(json.dumps(src_cfg))
     if eff_ple_dtype:
@@ -177,9 +184,7 @@ def _update_config_for_ple(out_dir: pathlib.Path, src_cfg: dict[str, Any], *, ef
         cfg.pop("ple_embedding_dtype", None)
     qcfg = cfg.get("quantization_config")
     if isinstance(qcfg, dict) and qcfg.get("quant_method") == "utq":
-        feats = [str(f) for f in (qcfg.get("required_features") or []) if str(f) != UTQ_FEATURE_NF4_PLE_GS64]
-        if eff_ple_dtype == "nf4_gs64":
-            feats.append(UTQ_FEATURE_NF4_PLE_GS64)
+        feats = _ple_features(qcfg, eff_ple_dtype)
         if feats:
             qcfg["required_features"] = feats
         else:
@@ -199,9 +204,7 @@ def _write_repackaged_manifests(
         {"metadata": {"total_size": total_size, "packaging_mode": "complete", "utq_quantized_shards_only": False}, "weight_map": new_wmap},
     )
     new_utq_cfg = json.loads(json.dumps(src_utq_cfg))
-    req_feats = [str(f) for f in (new_utq_cfg.get("required_features") or []) if str(f) != UTQ_FEATURE_NF4_PLE_GS64]
-    if eff_ple_dtype == "nf4_gs64":
-        req_feats.append(UTQ_FEATURE_NF4_PLE_GS64)
+    req_feats = _ple_features(new_utq_cfg, eff_ple_dtype)
     new_utq_cfg.update({
         "required_features": req_feats, "passthrough_shards": new_pt_shards, "passthrough_tensors": new_pt_tensors,
         "shard_sha256": new_shard_hashes, "copied_notices": sorted(set(copied_notices)),
@@ -242,21 +245,21 @@ def repackage_ple_checkpoint(
     max_shard_bytes: int = UTQ_MAX_PASSTHROUGH_SHARD_BYTES,
     aux_ple_stage_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Repackage a complete verified `utq.v1` checkpoint with replacement BF16, FP8, or NF4 PLE shards."""
+    """Repackage a complete verified `utq.v1` checkpoint with replacement BF16, FP8, NF4, or INT8 PLE shards."""
     src_p, out_p = pathlib.Path(src_dir).expanduser(), pathlib.Path(out_dir).expanduser()
     if not src_p.is_dir():
         raise FileNotFoundError(f"Source UTQ checkpoint directory does not exist: {src_p}")
     _assert_disjoint_dirs(src_p, out_p)
 
     pq = str(ple_quant or "none").strip().lower()
-    if pq not in ("none", "nf4_gs64"):
-        raise ValueError(f"Unsupported ple_quant={ple_quant!r}: expected 'none' or 'nf4_gs64'")
+    if pq != "none" and pq not in UTQ_PLE_FEATURES:
+        raise ValueError(f"Unsupported ple_quant={ple_quant!r}: expected 'none', 'nf4_gs64' or 'int8_gs64'")
     ple_p = pathlib.Path(ple_dir).expanduser() if ple_dir is not None else None
     base_p = pathlib.Path(base_model_dir).expanduser() if base_model_dir is not None else None
-    if pq == "nf4_gs64" and ple_p is not None:
-        raise ValueError("Cannot combine ple_quant='nf4_gs64' with ple_dir (choose exactly one target PLE mode)")
+    if pq in UTQ_PLE_FEATURES and ple_p is not None:
+        raise ValueError(f"Cannot combine ple_quant={pq!r} with ple_dir (choose exactly one target PLE mode)")
     if pq == "none" and ple_p is None and base_p is None:
-        raise ValueError("Specify target PLE mode: ple_quant='nf4_gs64', ple_dir=DIR, or base_model_dir=DIR")
+        raise ValueError("Specify target PLE mode: ple_quant, ple_dir=DIR, or base_model_dir=DIR")
     if ple_p is not None and not ple_p.is_dir():
         raise FileNotFoundError(f"--ple-dir directory does not exist: {ple_p}")
     if base_p is not None and not base_p.is_dir():
@@ -278,9 +281,10 @@ def repackage_ple_checkpoint(
     utq_shards, kept_non_ple_pt, stripped_ple, logical_ple_shapes, src_is_nf4 = _classify_source_shards(
         src_p, src_utq_cfg, src_idx
     )
-    if pq == "nf4_gs64" and src_is_nf4 and base_p is None:
+    src_dtype = src_utq_cfg.get("ple_embedding_dtype")
+    if pq in UTQ_PLE_FEATURES and src_dtype in UTQ_PLE_FEATURES and base_p is None:
         raise ValueError(
-            "Source checkpoint already uses nf4_gs64 PLE; pass base_model_dir to re-quantize from BF16/FP8 PLE"
+            f"Source checkpoint already uses {src_dtype} PLE; pass base_model_dir to re-quantize from BF16/FP8 PLE"
         )
     if out_p.exists() and (not out_p.is_dir() or any(out_p.iterdir())):
         raise ValueError(f"Refusing to overwrite existing non-empty output directory: {out_p}")
@@ -303,8 +307,8 @@ def repackage_ple_checkpoint(
                 copied_notices.append(item.name)
 
         quantized_prefixes = set((src_utq_cfg.get("tensors") or {}).keys())
-        if pq == "nf4_gs64":
-            stager = aux_ple_stage_fn or getattr(importlib.import_module("utq.index.aux_repack"), "stage_nf4_ple_shards")
+        if pq in UTQ_PLE_FEATURES:
+            stager = aux_ple_stage_fn or importlib.import_module("utq.index.aux_repack").PLE_STAGERS[pq]
             ple_res = stager(
                 src_dir=(base_p if base_p is not None else src_p), out_dir=out_p,
                 quantized_prefixes=quantized_prefixes, base_dir=base_p, max_shard_bytes=max_shard_bytes,

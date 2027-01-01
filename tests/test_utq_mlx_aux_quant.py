@@ -35,6 +35,7 @@ _AUX_SECTIONS = (
     "_UTQ_MLX_AUX_HEADER",
     "_UTQ_MLX_AUX_I8_GEMV_SRC",
     "_UTQ_MLX_AUX_I8_DEQUANT_SRC",
+    "_UTQ_MLX_AUX_I8_GATHER_SRC",
     "_UTQ_MLX_AUX_NF4_DEQUANT_SRC",
     "_UTQ_MLX_AUX_NF4_GATHER_SRC",
 )
@@ -74,6 +75,10 @@ def _aux_compile_unit() -> str:
         "template <typename OutT> [[kernel]] void k_dqi8(const device int8_t* w [[buffer(0)]], "
         "const device half* scales [[buffer(1)]], const device uint* params [[buffer(2)]], "
         f"device OutT* out [[buffer(3)]], {_GRID_ATTR}) {{{s('_UTQ_MLX_AUX_I8_DEQUANT_SRC')}}}",
+        "template <typename OutT> [[kernel]] void k_gi8(const device int8_t* w [[buffer(0)]], "
+        "const device half* scales [[buffer(1)]], const device int32_t* idx [[buffer(2)]], "
+        "const device uint* params [[buffer(3)]], "
+        f"device OutT* out [[buffer(4)]], {_GRID_ATTR}) {{{s('_UTQ_MLX_AUX_I8_GATHER_SRC')}}}",
         "template <typename OutT> [[kernel]] void k_dqnf4(const device uint8_t* packed [[buffer(0)]], "
         "const device half* scales [[buffer(1)]], const device float* lut [[buffer(2)]], "
         "const device uint* params [[buffer(3)]], "
@@ -91,6 +96,8 @@ def _aux_compile_unit() -> str:
         )
     for out_t in ("bfloat16_t", "half", "float"):
         lines += [
+            f'template [[host_name("gi8_{out_t}")]] kernel void k_gi8<{out_t}>(const device int8_t*, '
+            f"const device half*, const device int32_t*, const device uint*, device {out_t}*, uint3);",
             f'template [[host_name("dqi8_{out_t}")]] kernel void k_dqi8<{out_t}>(const device int8_t*, '
             f"const device half*, const device uint*, device {out_t}*, uint3);",
             f'template [[host_name("dqnf4_{out_t}")]] kernel void k_dqnf4<{out_t}>(const device uint8_t*, '
@@ -123,7 +130,7 @@ class TestUtqMlxAuxQuantStatic(unittest.TestCase):
             self.assertNotIn(name, PINNED_MLX_SHADER_SHA256, f"{name} must not alter a pinned shader")
         metal = UTQ_ROOT / "kernels" / "mlx" / "aux_quant.metal"
         self.assertLessEqual(len(metal.read_text(encoding="utf-8").splitlines()), 600)
-        for rel in ("aux_quant.py", "aux_bind.py", "ple_nf4.py", "omlx.py", "loader.py", "ple_fp8.py"):
+        for rel in ("aux_quant.py", "aux_bind.py", "ple_nf4.py", "ple_int8.py", "omlx.py", "loader.py", "ple_fp8.py"):
             src = (UTQ_PY / "utq" / "mlx" / rel).read_text(encoding="utf-8")
             self.assertLessEqual(len(src.splitlines()), 600, rel)
             self.assertTrue(src.startswith("# SPDX-License-Identifier: Apache-2.0"), rel)
@@ -131,7 +138,10 @@ class TestUtqMlxAuxQuantStatic(unittest.TestCase):
     def test_lazy_public_exports(self) -> None:
         from utq import mlx as mlx_plugin
 
-        for name in ("UTQMLXInt8Linear", "OffloadedNF4NGramEmbedding", "ResidentNF4NGramEmbedding"):
+        for name in (
+            "UTQMLXInt8Linear", "OffloadedNF4NGramEmbedding", "ResidentNF4NGramEmbedding",
+            "OffloadedInt8NGramEmbedding", "ResidentInt8NGramEmbedding",
+        ):
             self.assertIn(name, mlx_plugin.__all__)
 
     def test_resident_ple_mode_parsing(self) -> None:
@@ -208,6 +218,21 @@ class TestUtqMlxInt8Live(unittest.TestCase):
         q = np.frombuffer(qb, dtype=np.int8).reshape(qs)
         s = np.frombuffer(sb, dtype="<f2").reshape(ss)
         return q, s, dequantize_int8_gs64_np(q, s)
+
+    def test_resident_int8_ple_gather(self) -> None:
+        import mlx.core as mx
+
+        from utq.mlx import ResidentInt8NGramEmbedding
+
+        np = self.np
+        q, s, ref = self._quant(19, 192)
+        ids = np.array([[18, 7, 0], [3, 7, 11]], dtype=np.int32)
+        for dtype in (mx.bfloat16, mx.float16, mx.float32):
+            table = ResidentInt8NGramEmbedding(mx.array(q), mx.array(s), out_dtype=dtype)
+            expected = mx.array(ref[ids]).astype(dtype).astype(mx.float32)
+            np.testing.assert_array_equal(np.array(table(mx.array(ids)).astype(mx.float32)), np.array(expected))
+            with self.assertRaises(IndexError):
+                table(mx.array([19]))
 
     def test_dequant_bit_exact_vs_numpy(self) -> None:
         import mlx.core as mx

@@ -262,6 +262,7 @@ def register_finalize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         epilog=(
             "Examples:\n"
             "  utq finalize ./model-utq --base-dir ./model-bf16\n"
+            "  utq finalize ./model-utq --repackage-ple -o ./model-int8 --ple-quant int8_gs64\n"
             "  utq finalize ./model-utq --base-dir ./model-bf16 --ple-dir ./model-fp8\n"
             "  utq finalize ./model-utq --base-dir ./model-bf16 --mode overlay --base-revision main"
         ),
@@ -290,7 +291,7 @@ def register_finalize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
         metavar="DIR",
         help=(
             "Optional checkpoint directory supplying replacement PLE N-gram embedding tensors "
-            "(official F8_E4M3 or pre-packed nf4_gs64 PLE shards; preserves pure PLE files verbatim)"
+            "(official F8_E4M3 or pre-packed NF4 or INT8 PLE shards; preserves pure PLE files verbatim)"
         ),
     )
     s_fin.add_argument(
@@ -303,9 +304,9 @@ def register_finalize_parser(sub: argparse._SubParsersAction[Any]) -> argparse.A
     s_fin.add_argument(
         "--ple-quant",
         dest="ple_quant",
-        choices=["none", "nf4_gs64"],
+        choices=["none", "nf4_gs64", "int8_gs64"],
         default="none",
-        help="Optional additive 4-bit NormalFloat group-64 PLE N-gram quantization (nf4_gs64)",
+        help="Optional additive group-64 PLE N-gram quantization (NF4 or signed INT8)",
     )
     s_fin.add_argument(
         "--mtp-quant",

@@ -15,6 +15,7 @@ from typing import Any
 
 from .._core.env import env_bool, env_str, temporary_env
 from . import aux_bind as _aux_bind, aux_quant as _aux
+from . import ple_int8 as _ple_int8
 from ._state import _STANDALONE_FAST_PATHS
 from .omlx_contracts import ContractError, check_call, check_runtime as _check_runtime
 from .omlx_contracts import loader_matches as _matches, supported_version
@@ -35,9 +36,10 @@ def _resident_table(lang: Any, layers: Any, mx: Any, nn: Any) -> Any:
     if type(embedding) is not lang.ShardedEmbedding:
         raise ValueError("resident PLE needs oMLX SSD offload disabled and unfused FP8 shards")
     shards = embedding.shards
-    if (type(getattr(embedding, "fused", None)) is _aux._RESIDENT_NF4_CLS
-            or all(type(s) in (_aux._OFFLOADED_NF4_CLS, _aux._RESIDENT_NF4_CLS) for s in shards)):
-        return None  # nf4_ple_gs64 residency is chosen at load time (UTQ_MLX_RESIDENT_PLE).
+    resident_types = (_aux._RESIDENT_NF4_CLS, _ple_int8._RESIDENT_INT8_CLS)
+    grouped_types = (*resident_types, _aux._OFFLOADED_NF4_CLS, _ple_int8._OFFLOADED_INT8_CLS)
+    if type(getattr(embedding, "fused", None)) in resident_types or all(type(s) in grouped_types for s in shards):
+        return None  # UTQ_MLX_RESIDENT_PLE selects residency at load time.
     if getattr(embedding, "fused", None) is not None:
         raise ValueError("resident PLE needs oMLX SSD offload disabled and unfused FP8 shards")
     check_call(lang.ShardedEmbedding.__call__, 2, "column_ranges")
@@ -425,7 +427,9 @@ def _install(model: Any) -> Any:
         for linear in linears:
             linear._exact_rows = False
         raise
-    has_res = resident is not None or bool((getattr(model, "_utq_nf4_ple_stats", None) or {}).get("resident"))
+    has_res = resident is not None or any(
+        (getattr(model, key, None) or {}).get("resident") for key in ("_utq_nf4_ple_stats", "_utq_int8_ple_stats")
+    )
     _set_install_stats(
         fused_enabled=True, layers=len(layers), dual_layers=dual_layers, multi_layers=multi_layers,
         gdn_plans=len(plans),

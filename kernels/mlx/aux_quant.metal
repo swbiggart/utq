@@ -175,3 +175,35 @@ static inline void utq_aux_store_nf4_byte(
     utq_aux_store_nf4_byte(dst + 4u, b.z, s, lut);
     utq_aux_store_nf4_byte(dst + 6u, b.w, s, lut);
 // === UTQ_MLX_SHADER_END: _UTQ_MLX_AUX_NF4_GATHER_SRC ===
+
+// === UTQ_MLX_SHADER_BEGIN: _UTQ_MLX_AUX_I8_GATHER_SRC ===
+    // out[n, D] = INT8 row idx[n] of (w[rows, D], scales[rows, D / 64]); OOB rows yield 0
+    const uint rows = params[0];
+    const uint D = params[1];
+    const uint n_idx = params[2];
+    const uint k = thread_position_in_grid.x * 8u;
+    const uint i = thread_position_in_grid.y;
+    if (i >= n_idx || k >= D) {
+        return;
+    }
+    device OutT* dst = out + ulong(i) * D + k;
+    const int src = idx[i];
+    if (src < 0 || uint(src) >= rows) {
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            dst[j] = OutT(0.0f);
+        }
+        return;
+    }
+    const ulong r = ulong(uint(src));
+    const float s = float(scales[r * (D >> 6) + (k >> 6)]);
+    const device char4* q = reinterpret_cast<const device char4*>(w + r * D + k);
+    #pragma unroll
+    for (uint j = 0; j < 2u; ++j) {
+        const char4 v = q[j];
+        dst[4u * j] = OutT(float(v.x) * s);
+        dst[4u * j + 1u] = OutT(float(v.y) * s);
+        dst[4u * j + 2u] = OutT(float(v.z) * s);
+        dst[4u * j + 3u] = OutT(float(v.w) * s);
+    }
+// === UTQ_MLX_SHADER_END: _UTQ_MLX_AUX_I8_GATHER_SRC ===

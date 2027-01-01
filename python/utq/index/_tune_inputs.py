@@ -93,7 +93,8 @@ def _check_ple(cfg: TuneConfig) -> None:
                 raise ValueError(f"Missing or duplicate PLE tensor {key} in {source}")
             headers[key] = header[key]
     weights = [info for key, info in headers.items() if key.endswith(".weight")]
-    allowed = {"bf16": {"BF16"}, "fp8": {"F8_E4M3"}, "nf4_gs64": {"BF16", "F16", "F32", "F8_E4M3"}}
+    floating = {"BF16", "F16", "F32", "F8_E4M3"}
+    allowed = {"bf16": {"BF16"}, "fp8": {"F8_E4M3"}, "nf4_gs64": floating, "int8_gs64": floating}
     types = {w["dtype"] for w in weights}
     if not types or not types <= allowed[cfg.ple_mode]:
         raise ValueError(f"--ple-mode {cfg.ple_mode} requires {sorted(allowed[cfg.ple_mode])} PLE weights, "
@@ -115,8 +116,8 @@ def _check_ple(cfg: TuneConfig) -> None:
     )
     if errors:
         raise ValueError("Invalid PLE source: " + "; ".join(errors))
-    if cfg.ple_mode == "nf4_gs64" and any(w["shape"][1] % 64 for w in weights):
-        raise ValueError("--ple-mode nf4_gs64 requires PLE widths divisible by 64")
+    if cfg.ple_mode in ("nf4_gs64", "int8_gs64") and any(w["shape"][1] % 64 for w in weights):
+        raise ValueError(f"--ple-mode {cfg.ple_mode} requires PLE widths divisible by 64")
 
 
 def _check_paths(cfg: TuneConfig, inputs: list[Path]) -> None:
@@ -160,7 +161,7 @@ def preflight(cfg: TuneConfig) -> tuple[dict, list[dict]]:
         raise TuneUsageError("The byte budget must be positive")
     if cfg.packaging_mode not in ("complete", "overlay") or cfg.passthrough_quant not in ("none", "int8_gs64"):
         raise TuneUsageError("Invalid packaging or passthrough mode")
-    if cfg.ple_mode not in ("auto", "fp8", "bf16", "nf4_gs64"):
+    if cfg.ple_mode not in ("auto", "fp8", "bf16", "nf4_gs64", "int8_gs64"):
         raise TuneUsageError("Invalid --ple-mode")
     if cfg.ple_mode == "bf16" and cfg.ple_dir:
         raise TuneUsageError("--ple-mode bf16 uses the base weights and cannot take --ple-dir")
