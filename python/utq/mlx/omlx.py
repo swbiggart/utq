@@ -427,17 +427,24 @@ def _install(model: Any) -> Any:
         for linear in linears:
             linear._exact_rows = False
         raise
-    has_res = resident is not None or any(
-        (getattr(model, key, None) or {}).get("resident") for key in ("_utq_nf4_ple_stats", "_utq_int8_ple_stats")
+    i8_st, n4_st = getattr(model, "_utq_int8_ple_stats", None), getattr(model, "_utq_nf4_ple_stats", None)
+    ple_mode = (
+        "resident_fp8" if (resident is not None or getattr(model, "_utq_fp8_ple_resident", False))
+        else ("resident_int8" if i8_st.get("resident") else "mmap_int8") if isinstance(i8_st, dict) and i8_st
+        else ("resident_nf4" if n4_st.get("resident") else "mmap_nf4") if isinstance(n4_st, dict) and n4_st
+        else "default"
     )
+    has_res = ple_mode.startswith("resident_")
     _set_install_stats(
         fused_enabled=True, layers=len(layers), dual_layers=dual_layers, multi_layers=multi_layers,
-        gdn_plans=len(plans),
-        exact_linears=len(linears), resident_ple=has_res, shared_fused=shared_layers == len(layers), skip_reason=None,
+        gdn_plans=len(plans), exact_linears=len(linears), resident_ple=has_res,
+        shared_fused=shared_layers == len(layers), hc_promoted=len(hc_swaps), ple_mode=ple_mode, skip_reason=None,
     )
     _LOG.info(
-        "UTQ Qwen4 oMLX fusion active on %d layers (%d dual, %d multi, %d GDN, %d exact, resident_ple=%s)",
-        len(layers), dual_layers, multi_layers, len(plans), len(linears), has_res,
+        "UTQ Qwen4 oMLX fusion active on %d layers (%d dual, %d multi, %d GDN, %d exact, "
+        "resident_ple=%s, shared_fused=%s, hc_promoted=%d, ple_mode=%s)",
+        len(layers), dual_layers, multi_layers, len(plans), len(linears),
+        has_res, shared_layers == len(layers), len(hc_swaps), ple_mode,
     )
     return restore
 

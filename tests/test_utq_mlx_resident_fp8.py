@@ -123,9 +123,11 @@ class TestResidentFP8(unittest.TestCase):
             )
             gather.assert_not_called()
             self.assertIs(self.ple.ple_embedding, self.embedding)
+            self.assertFalse(getattr(self.model, "_utq_fp8_ple_resident", False))
             guard.side_effect = None
             guard.return_value = True
             self.assertEqual(install(), 1)
+            self.assertTrue(getattr(self.model, "_utq_fp8_ple_resident", False))
             self.assertEqual(install(), 0)
             gather.assert_called_once_with(self.mx, self.table, (1 << 30) // 8)
 
