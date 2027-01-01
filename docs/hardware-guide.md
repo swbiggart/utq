@@ -101,18 +101,18 @@ utq verify ./qwen4-utq-4.0bpw-19G --strict-align --check-sha256
 docker run --gpus all --rm -it --ipc=host -p 127.0.0.1:8000:8000 \
   -v "$PWD/qwen4-utq-4.0bpw-19G:/model:ro" \
   --entrypoint bash vllm/vllm-openai:nightly-x86_64 -c '
-    pip install -q utq==0.3.1 && \
+    pip install -q utq==0.3.2 && \
     vllm serve /model --trust-remote-code --max-model-len 16384
   '
 
 # 3. Apple Silicon: oMLX 0.8.7/0.8.8 wrapper (point --model-dir at the parent directory
 #    containing your checkpoint; review checkpoint code before setting UTQ_OMLX_TRUST_DIR)
-python -m pip install --no-deps utq==0.3.1
+python -m pip install --no-deps utq==0.3.2
 export UTQ_OMLX_TRUST_DIR=/path/to/models/Qwen4-35B-A3B-UTQ-4.0bpw-19G
 utq omlx serve --model-dir /path/to/models --host 127.0.0.1 --port 8080
 
 # 4. Standalone MLX for Qwen4 needs tiktoken and xgrammar
-python -m pip install "utq[mlx,vlm]==0.3.1" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.3.2" tiktoken xgrammar
 ```
 
 - **16 GB GPUs:** serve 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off.

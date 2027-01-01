@@ -18,7 +18,7 @@ On this like-for-like basis:
 Download the evaluation reports from [swbiggart/utq-eval-public-v1](https://huggingface.co/datasets/swbiggart/utq-eval-public-v1) and run `utq compare` (stdlib only; no GPU or model weights). Record the dataset revision when sharing results.
 
 ```bash
-python -m pip install "utq[hub]==0.3.1"
+python -m pip install "utq[hub]==0.3.2"
 hf download swbiggart/utq-eval-public-v1 --repo-type dataset --local-dir ./utq-eval-public-v1
 cd utq-eval-public-v1
 shasum -a 256 -c SHA256SUMS.txt
@@ -61,8 +61,9 @@ Keep **matched-control BF16 PLE**, **deployed group-64 NF4 PLE (`nf4_ple_gs64`)*
 - **Deterministic encoding:** pass `--deterministic` on `utq convert`, `utq quantize`, `utq calibrate`, or `utq tune run` to enforce fixed seeds and deterministic backend reduction order.
 - **Disjoint PV-Tuning gate:** build corpora with `utq tune build-corpus --dataset pv-mix --eval-scrub ... -o ./pv_corpus.jsonl` so the generated manifest records exact source digests, `corpus_sha256`, and `zero_overlap: true`, then verify candidates with `utq tune gate --corpus-manifest ... --candidate-manifest ...` across `fast_core`, blind `xood`, and `wt2` (exit `1` on `REJECT`).
 - **Encoder provenance** is recorded in `python/utq/pack/equivalent_encoder_tags.json`. The checkout registers
-  CUDA `0753d504fa62` and Metal `metal_a70e41eb30a1` for shard pool reuse with 0.3.0 builds on the same backend.
-  These include 0.3.1 source tags (`8f44b5c7dd38`, `metal_66813f69d43f`), published 0.3.0 release wheel tags
+  CUDA `b54f96f3f3b6` and Metal `metal_049401700e1c` for shard pool reuse with 0.3.0 builds on the same backend.
+  These include 0.3.2 pre-bump tags (`0753d504fa62`, `metal_a70e41eb30a1`), 0.3.1 source tags
+  (`8f44b5c7dd38`, `metal_66813f69d43f`), published 0.3.0 release wheel tags
   (`93b2ca11d8d0`, `b37ec0302f67`, `metal_ee00ca491ad5`),
   earlier 0.3.0 source tags `185d710a87e2` and `metal_5f0a3ee9b97a`, and earlier Linux CUDA wheel builds
   `c05597651ee3` and `757f9a13464d`.

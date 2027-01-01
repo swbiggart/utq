@@ -1,6 +1,6 @@
 # Verification and hardware matrix
 
-This page covers UTQ 0.3.0 / 0.3.1 (`utq.v1`): the 39-vector CPU conformance suite, compiler targets, encoder tags, and multi-family conversion checks. It also records the 0.2.0 native and Qwen4-35B-A3B 8/12/16 GB PV-Tuning results, and the 0.1.0 / 0.1.1 live serving matrix.
+This page covers UTQ 0.3.0 / 0.3.1 / 0.3.2 (`utq.v1`): the 39-vector CPU conformance suite, compiler targets, encoder tags, and multi-family conversion checks. It also records the 0.2.0 native and Qwen4-35B-A3B 8/12/16 GB PV-Tuning results, and the 0.1.0 / 0.1.1 live serving matrix.
 
 ---
 
@@ -84,7 +84,8 @@ in `SHA256SUMS.txt` on the GitHub release.
 
 | Build | CUDA tag | Metal tag |
 |---|---|---|
-| Current source tree, compatible with 0.3.0 builds by backend | `0753d504fa62` | `metal_a70e41eb30a1` |
+| Current source tree, compatible with 0.3.0 builds by backend | `b54f96f3f3b6` | `metal_049401700e1c` |
+| Prior compatible source tree (0.3.2 pre-bump) | `0753d504fa62` | `metal_a70e41eb30a1` |
 | Prior compatible source tree (0.3.1) | `8f44b5c7dd38` | `metal_66813f69d43f` |
 | Published 0.3.0 release wheels | `93b2ca11d8d0`, `b37ec0302f67` | `metal_ee00ca491ad5` |
 | Prior compatible source tree (0.3.0) | `512dc5aeecf7` | `metal_8af6e58e81e5` |

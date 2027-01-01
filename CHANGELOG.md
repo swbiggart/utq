@@ -15,6 +15,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Python package `utq` [0.3.2] - 2026-12-31
+
+### Added
+
+- Group-64 signed INT8 per-layer embedding quantization (`int8_ple_gs64`) via `--ple-quant int8_gs64` and `utq finalize --repackage-ple`, with support across packing, verification, evaluation provenance, Transformers, vLLM (`UTQInt8PLEMethod`), and MLX/oMLX loaders.
+- Scaled Linux vLLM `UTQ_VLLM_PLE_MMAP=auto` host-RAM floors for `int8_ple_gs64` (`32 GiB` total / `25 GiB` available) while keeping `nf4_ple_gs64` defaults (`24 GiB` / `15 GiB`).
+- Install-time oMLX telemetry fields (`shared_fused`, `hc_promoted`, `ple_mode`) recorded in `get_omlx_install_stats()` and logged at fusion activation.
+- Prefill execution documentation in `README.md` and `docs/faq.md` covering independent `TILE_32x8` decoding, CUDA Tensor Core and cuBLAS workspace crossover, and Apple Silicon Metal 4 NAX prefill tiles.
+
+### Fixed
+
+- Bypassed target UTQ overlay, promoted `int8_gs64`, `nf4_mtp_gs64`, and weight-transform hooks in vLLM `DefaultModelLoader.get_all_weights` when loading external speculative draft models (such as DFlash2) without their own `quant_config`.
+
+---
+
 ## Python package `utq` [0.3.1] - 2026-12-31
 
 ### Added

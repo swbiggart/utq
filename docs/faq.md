@@ -32,19 +32,25 @@ Run `utq verify ./checkpoint --strict-align --check-sha256` on the complete loca
 
 ## Why does vLLM fail to start?
 
-Install `utq==0.3.1` inside the Qwen4 vLLM container (check with `python -m pip show utq`) and confirm the log shows `UTQMoEMethod` on all 40 MoE layers and `Qwen4ExpPLENf4EmbeddingMethod` for `nf4_ple_gs64`. A read-only weights mount still needs a writable Python module cache (pass `-e HF_MODULES_CACHE=/tmp/hf-modules` to Docker). Run `utq doctor` to verify hardware readiness and `utq serve <model> --dry-run` to inspect memory-safe defaults.
+Install `utq==0.3.2` inside the Qwen4 vLLM container (check with `python -m pip show utq`) and confirm the log shows `UTQMoEMethod` on all 40 MoE layers and `UTQNF4PLEMethod` / `UTQInt8PLEMethod` for quantized PLE. A read-only weights mount still needs a writable Python module cache (pass `-e HF_MODULES_CACHE=/tmp/hf-modules` to Docker). Run `utq doctor` to verify hardware readiness and `utq serve <model> --dry-run` to inspect memory-safe defaults.
 
-For a memory error, check both host RAM (14.8–15.6 GiB RSS on `vllm:nightly`, ~22.1 GiB on `vllm:qwen4`, with NF4 PLE pinned on CPU) and GPU VRAM. On Linux hosts below 24 GiB total or 15 GiB available host RAM, `UTQ_VLLM_PLE_MMAP=auto` switches NF4 PLE to disk-backed `mmap` storage (with `--enforce-eager` added automatically by `utq serve`). On a 16 GB GPU (RTX 5080), launch 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off. Hyper-connections already stay packed by default (`UTQ_VLLM_INT8_HC=1`, saving ~337 MiB); on very tight VRAM, also set `UTQ_VLLM_INT8_GDN=1` (~248 MiB saved).
+For a memory error, check both host RAM (14.8–15.6 GiB RSS on `vllm:nightly`, ~22.1 GiB on `vllm:qwen4`, with NF4 PLE pinned on CPU) and GPU VRAM. On Linux hosts below 24 GiB total or 15 GiB available host RAM, `UTQ_VLLM_PLE_MMAP=auto` switches NF4 PLE to disk-backed `mmap` storage (with `--enforce-eager` added automatically by `utq serve`). For `int8_ple_gs64`, `UTQ_VLLM_PLE_MMAP=auto` enables disk-backed `mmap` below 32 GiB total or 25 GiB available host RAM. On a 16 GB GPU (RTX 5080), launch 2.0bpw-12G with `--language-model-only --gpu-memory-utilization 0.95 --max-model-len 12288 --max-num-seqs 8` and MTP off. Hyper-connections already stay packed by default (`UTQ_VLLM_INT8_HC=1`, saving ~337 MiB); on very tight VRAM, also set `UTQ_VLLM_INT8_GDN=1` (~248 MiB saved).
 
 ## Why does the Mac example report a missing module?
 
 Use a native arm64 Python 3.11+ environment on macOS 15 or later and install all extras into the same environment as `utq`:
 
 ```bash
-python -m pip install "utq[mlx,vlm]==0.3.1" tiktoken xgrammar
+python -m pip install "utq[mlx,vlm]==0.3.2" tiktoken xgrammar
 ```
 
 The standalone `utq.mlx` fleet checks were verified with Python 3.12, mlx 0.33.0, mlx-lm 0.32.2, mlx-vlm 0.8.5, `tiktoken`, and `xgrammar`.
+
+## Why is UTQ prefill fast despite trellis decoding?
+
+Single-token decode is memory-bandwidth-bound, so on-the-fly register decoding inside the GEMV kernel avoids extra weight traffic. Multi-token prefill crosses over into compute-bound arithmetic intensity: each independent `TILE_32x8` trellis tile is unpacked once per tile or expert and reused across tens to hundreds of tokens.
+
+Above `UTQ_MOE_PREFILL_THRESHOLD=33` in serving, CUDA runs tiled BF16 Tensor Core GEMMs with empty-tile skipping and crosses over to dequant-then-cuBLAS inside a reusable L2-sized dequant workspace starting at `UTQ_CUDA_MOE_CUBLAS_MIN_M_PER_E=96` routed slots per expert. On M5-family Apple Silicon, `MultiRate` prefill dispatches parallel `BM=64` lane-major Metal 4 NAX tiles from 4,096 routed slots. Neither backend converts the checkpoint on disk.
 
 ## Does speculative decoding preserve output?
 
