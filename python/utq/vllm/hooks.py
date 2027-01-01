@@ -6,6 +6,7 @@ import functools
 import importlib
 import inspect
 import logging
+import os
 import pathlib
 import sys
 import threading
@@ -228,13 +229,29 @@ def _stream_overlay_weights(qcfg: Any, raw_iter: Any) -> Any:
         state.active_overlay_stream_depth = max(0, state.active_overlay_stream_depth - 1)
 
 
+def _is_ext_spec(m: Any) -> bool:
+    return getattr(m, "speculator_config_class", None) is not None or getattr(m, "draft_model_config", None) is not None
+
 def _is_mtp_draft_model(model: Any) -> bool:
-    if model is None:
+    if model is None or _is_ext_spec(model):
         return False
-    if getattr(model, "is_draft_model", False):
-        return True
     mname = type(model).__name__
-    return mname == "Qwen4ExpMTP" or mname.endswith("MTP")
+    return bool(getattr(model, "is_draft_model", False)) or mname == "Qwen4ExpMTP" or mname.endswith("MTP")
+
+def _is_external_draft_model(model: Any, model_config: Any, vcfg: Any) -> bool:
+    if model is None or _is_mtp_draft_model(model):
+        return False
+    if _is_ext_spec(model):
+        return True
+    tcfg = getattr(vcfg, "model_config", None)
+    lm, tm = getattr(model_config, "model", None), getattr(tcfg, "model", None)
+    if model_config is tcfg or not (lm and tm):
+        return False
+    def _norm(r: Any) -> str:
+        s = os.path.expanduser(str(r).rstrip("/"))
+        p = pathlib.Path(s)
+        return str(p.resolve()) if p.exists() else s
+    return _norm(lm) != _norm(tm)
 
 
 def _resolve_model_dtype(qcfg: Any, model: Any) -> Any:
@@ -275,22 +292,21 @@ def _prepare_utq_overlay_loader_hook(utq_config_cls: type) -> tuple[type, Any, A
 
     @functools.wraps(orig_get_all_weights)
     def _utq_get_all_weights(loader_self: Any, *args: Any, **kwargs: Any) -> Any:
+        model_config = args[0] if args else kwargs.get("model_config")
         model = args[1] if len(args) > 1 else kwargs.get("model")
-        local = getattr(model, "quant_config", None)
-        qcfg: Any = None
-        cand: Any = None
+        qcfg = cand = None
         try:
-            if local is not None:
+            vcfg = _vllm_config.get_current_vllm_config_or_none()
+        except Exception:
+            vcfg = None
+        try:
+            local, t_qcfg = getattr(model, "quant_config", None), getattr(vcfg, "quant_config", None)
+            if local is not None and local is not t_qcfg:
                 cand = local
-            else:
-                vcfg = _vllm_config.get_current_vllm_config_or_none()
-                cand = getattr(vcfg, "quant_config", None) if vcfg is not None else None
-            if (
-                isinstance(cand, utq_config_cls)
-                and getattr(cand, "packaging_mode", None) == "overlay"
-                and getattr(cand, "base_model_dir", None)
-                and getattr(cand, "base_safetensors_files", None)
-            ):
+            elif not _is_external_draft_model(model, model_config, vcfg):
+                cand = local if local is not None else t_qcfg
+            if (isinstance(cand, utq_config_cls) and getattr(cand, "packaging_mode", None) == "overlay"
+                    and getattr(cand, "base_model_dir", None) and getattr(cand, "base_safetensors_files", None)):
                 qcfg = cand
         except Exception:
             qcfg = None
@@ -302,10 +318,7 @@ def _prepare_utq_overlay_loader_hook(utq_config_cls: type) -> tuple[type, Any, A
             is_draft = _is_mtp_draft_model(model)
             if cand.int8_promoted_tensors and not is_draft:
                 weights = int8_weights(
-                    cand,
-                    weights,
-                    require_complete=True,
-                    target_dtype=_resolve_model_dtype(cand, model),
+                    cand, weights, require_complete=True, target_dtype=_resolve_model_dtype(cand, model),
                 )
             if cand.nf4_mtp_gs64_tensors:
                 # Draft loaders rename mtp.* before applying the quantization mapper.
