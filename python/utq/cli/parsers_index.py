@@ -260,7 +260,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
             "Examples:\n"
             "  utq index tune --index index.json --base-dir base --xval valid.jsonl "
             "--dense-carrier low --dense-carrier high --include-decoupled-lm-head "
-            "--ple-mode nf4_gs64 --target-gib 20 --hard-vram-cap-gib 16 --dry-run --json\n"
+            "--ple-mode int8_gs64 --target-gib 20 --hard-vram-cap-gib 16 --dry-run --json\n"
             "  utq index tune --source low --source high --base-dir base --xval valid.jsonl "
             "--target-gib 12 --hard-vram-cap-gib 12 --gpus 0,1 --gpus-per-worker 2 -o winner --verify-winner"
         ),
@@ -282,7 +282,7 @@ def register_index_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     tune.add_argument("--include-bf16-embed-lm-head", action="store_true", help="Also try base embeddings and head")
     tune.add_argument("--include-decoupled-lm-head", action="store_true",
                       help="Also try quantized embeddings with the exact BF16 output head")
-    tune.add_argument("--ple-mode", choices=("auto", "fp8", "bf16", "nf4_gs64"), default="auto",
+    tune.add_argument("--ple-mode", choices=("auto", "fp8", "bf16", "nf4_gs64", "int8_gs64"), default="auto",
                       help="Count PLE only toward --target-gib. The default auto excludes PLE from both limits")
     tune.add_argument("--min-bpw", type=float, help="Minimum expert precision")
     tune.add_argument("--packaging-mode", choices=("complete", "overlay"), default="complete", help="Default: complete")

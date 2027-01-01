@@ -152,12 +152,14 @@ def _build_serve_plan(args: argparse.Namespace) -> tuple[dict[str, Any], list[st
                 str(args.ple_mmap),
                 total_gib=hw.get("host_ram_gib"),
                 avail_gib=hw.get("host_ram_avail_gib"),
+                ple_dtype=profile.get("ple_embedding_dtype") if profile else None,
             )
             env_overrides["UTQ_VLLM_PLE_MMAP"] = "1" if ple_mmap_active else "0"
             if ple and ple_mmap_active and "--enforce-eager" not in extra:
                 cmd.append("--enforce-eager")
                 warnings.append(
-                    "Enabled --enforce-eager because disk-backed mmap NF4 PLE does not run inside CUDA Graph capture."
+                    "Enabled --enforce-eager because disk-backed mmap quantized PLE "
+                    "does not run inside CUDA Graph capture."
                 )
         cmd.extend(extra)
     elif backend == "omlx":
@@ -254,7 +256,10 @@ def register_serve_parser(sub: argparse._SubParsersAction) -> None:
         "--ple-mmap",
         choices=("auto", "on", "off"),
         default="auto",
-        help="Disk-backed mmap NF4 PLE mode on Linux (auto enables below 24 GiB RAM with --enforce-eager)",
+        help=(
+            "Disk-backed mmap quantized PLE mode on Linux "
+            "(auto: <24/15 GiB RAM for NF4, <32/25 GiB for INT8, with --enforce-eager)"
+        ),
     )
     p.add_argument(
         "--engram-dir",

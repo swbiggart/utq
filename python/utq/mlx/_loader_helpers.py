@@ -100,7 +100,9 @@ def _load_sanitized_passthrough(
     fp8_ple_skip_files: set[pathlib.Path] = set()
     fp8_ple_skip_keys: set[str] = set()
     utq_req_feats = set(utq_cfg.get("required_features") or ())
-    has_aux_feats = bool(utq_req_feats & {"int8_gs64", "nf4_ple_gs64", "nf4_mtp_gs64"})
+    has_aux_feats = bool(utq_req_feats & {"int8_gs64", "int8_ple_gs64", "nf4_ple_gs64", "nf4_mtp_gs64"})
+    if {"int8_ple_gs64", "nf4_ple_gs64"} <= utq_req_feats:
+        raise ValueError("Competing INT8 and NF4 PLE features")
     if overlay is not None and has_aux_feats:
         raise ValueError("Auxiliary passthrough features require packaging_mode='complete'")
     cand_ple_paths = (list(overlay.shards) if overlay is not None else []) + pt_shard_paths
@@ -134,7 +136,8 @@ def _load_sanitized_passthrough(
             cand_ple_paths,
             out_dtype=out_dtype,
             extra_required_bytes=rem_budget_bytes,
-            allow_nf4=(overlay is None),
+            allow_nf4="nf4_ple_gs64" in utq_req_feats,
+            allow_int8="int8_ple_gs64" in utq_req_feats,
         )
         eng_skip_f, eng_skip_k = prepare_mlx_engram_offload(model, cand_ple_paths)
         fp8_ple_skip_files |= eng_skip_f

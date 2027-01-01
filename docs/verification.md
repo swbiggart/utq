@@ -84,7 +84,8 @@ in `SHA256SUMS.txt` on the GitHub release.
 
 | Build | CUDA tag | Metal tag |
 |---|---|---|
-| Current source tree, compatible with 0.3.0 builds by backend | `8f44b5c7dd38` | `metal_66813f69d43f` |
+| Current source tree, compatible with 0.3.0 builds by backend | `0753d504fa62` | `metal_a70e41eb30a1` |
+| Prior compatible source tree (0.3.1) | `8f44b5c7dd38` | `metal_66813f69d43f` |
 | Published 0.3.0 release wheels | `93b2ca11d8d0`, `b37ec0302f67` | `metal_ee00ca491ad5` |
 | Prior compatible source tree (0.3.0) | `512dc5aeecf7` | `metal_8af6e58e81e5` |
 | Earlier compatible source tree | `d412b4dafd5c` | `metal_ac3c37db3f10` |

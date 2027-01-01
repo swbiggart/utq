@@ -38,7 +38,7 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
             "  utq convert ./model-bf16 -o ./model-utq --target-gib 16\n"
             "  utq convert ./model-bf16 -o ./model-utq --device-memory-gib 16 --max-model-len 16384 --dry-run\n"
             "  utq convert ./model-bf16 -o ./model-utq-16g --device-memory-gib 16 --preset quality "
-            "--ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64"
+            "--ple-quant int8_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64"
         ),
     )
     p.add_argument("model_pos", nargs="?", default=None, metavar="MODEL", help="Source directory or Hub repo ID")
@@ -166,9 +166,9 @@ def register_convert_parser(sub: argparse._SubParsersAction[Any]) -> argparse.Ar
     packaging.add_argument("--packaging-mode", choices=["complete", "overlay"], default="complete",
                       help="Final checkpoint packaging mode (default: complete)")
     fgrp.add_argument("--ple-dir", default=None, metavar="DIR",
-                      help="Optional directory supplying replacement PLE shards (official FP8 or NF4)")
-    fgrp.add_argument("--ple-quant", choices=["none", "nf4_gs64"], default="none",
-                      help="Optional additive group-64 NF4 PLE quantization")
+                      help="Optional directory supplying replacement PLE shards (official FP8, NF4, or INT8)")
+    fgrp.add_argument("--ple-quant", choices=["none", "nf4_gs64", "int8_gs64"], default="none",
+                      help="Optional additive group-64 NF4 or signed INT8 PLE quantization")
     fgrp.add_argument("--passthrough-quant", choices=["none", "int8_gs64"], default="none",
                       help="Optional additive group-64 INT8 passthrough projection quantization")
     fgrp.add_argument("--mtp-quant", choices=["none", "nf4_gs64"], default="none",

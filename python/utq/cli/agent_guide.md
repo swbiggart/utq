@@ -30,7 +30,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID utq convert ./model-bf16 -o ./model-utq-16g --devic
 utq convert ./model-bf16 -o ./model-utq -b 4 --eval --eval-wikitext ./wiki.txt --eval-max-docs 32 --eval-output-json ./eval.json
 ```
 
-`--device auto` picks CUDA or Apple Silicon Metal/MPS. Add `--ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64` for additive aux quantization, or `--pv-tune --pv-corpus FILE` for gated PV-Tuning in `-o` (keeps `<output>.pre-pv`).
+`--device auto` picks CUDA or Apple Silicon Metal/MPS. Use `--ple-quant int8_gs64` for signed group-64 N-gram embeddings. Add `--ple-quant nf4_gs64 --passthrough-quant int8_gs64 --mtp-quant nf4_gs64` for additive aux quantization, or `--pv-tune --pv-corpus FILE` for gated PV-Tuning in `-o` (keeps `<output>.pre-pv`).
 Budget 105% of output size plus Hessians and teacher states.
 Pass `--eval` with `--eval-panel FILE`, `--eval-wikitext FILE` or `--eval-teacher-cache DIR` after optional PV-Tuning. Separate cache and report.
 For fused dense weights, use `--mode standard` without PV-Tuning. Exclude whole matrices with `--exclude-proj self_attn.qkv_proj,mlp.gate_up_proj`. Omit `--antithetic-mlp` for fused gate/up. With `--scope all`, use `--exclude-proj mlp.shared_experts.gate_proj` to keep the shared gate in BF16.
@@ -94,7 +94,7 @@ utq compare ./eval_a.json ./eval_b.json --json
 utq index build --source ./low --source ./high -o ./utq_index.json --expert-hashes-out ./utq_expert_hashes.bin
 utq index plan --index ./utq_index.json --target-gib 16 --tie-mode gud --max-k 3 -o ./recipe.json
 utq index tune --index ./utq_index.json --dense-carrier low --dense-carrier high --include-decoupled-lm-head \
-  --ple-mode nf4_gs64 --base-dir ./base --xval valid.jsonl --target-gib 20 --hard-vram-cap-gib 16 \
+  --ple-mode int8_gs64 --base-dir ./base --xval valid.jsonl --target-gib 20 --hard-vram-cap-gib 16 \
   --template-dir ./templates --teacher-cache ./teacher -o ./winner --report scores.json --verify-winner --dry-run --json
 utq mix --recipe ./recipe.json -o ./mixed --dry-run
 utq mix --local-checkpoint ./ckpt-19g --index ./utq_index.json --target-gib 16 --minimize-diff -o ./ckpt-16g --dry-run
@@ -116,5 +116,5 @@ utq mix --index ./utq_index.json --target-gib 12 --joint-dense --dense-donor ./d
 - All presets (`fast`, `balanced`, `quality`, `max`) default to `--mode standard`; explicit opt-in `--mode sequential` uses safe damped defaults (`alpha=0.25`, `alpha_gdn=0.15`, `lambda_rel=0.05`, `K`-scaled hit gate, per-expert `max_step_rel=0.15`, `pool_moe_c=False`, `1.5×` MSE guard, populated `LayerDiagnostics`), supports `--aux-sim {auto,int8,none}` (`auto` matches `--passthrough-quant int8_gs64`), and in `utq convert --mode sequential` supports `--embed-bpw`, `--lm-head-bpw`, `--capture-lm-head-fisher`, and `--dense-bpw` with budget planning (conflicts with a pre-computed `--plan`; `utq calibrate --mode sequential` still rejects `--embed-bpw`, `--lm-head-bpw`, and `--capture-lm-head-fisher`); `--shard-pool` and `--save-hessians-dir` stay fail-closed in sequential mode.
 - `--preset max` selects `--mode standard`, `block_ldl=8`, `warm_steps=128`, default `--max-docs 1568`, and default `--pv-preset thorough`.
 - `--pv-tune` uses decoupled `--pv-docs` (default `256`), `--pv-discrete-scope {dense_shared,top_experts,all}`, `--pv-top-experts K` (default `16`), `--keep-pre-pv`, and `--pv-skip-gate`, checking Stage-1/Stage-2 summary metrics, promoting atomically into `-o`, retaining `<output>.pre-pv` on promotion, and preserving a rejected candidate in `<output>.pv-rejected` (exit `0`). Use `utq tune gate` for held-out 3-way comparison (exit `1` on `REJECT`).
-- `utq finalize DIR --repackage-ple -o OUT (--ple-quant nf4_gs64 | --ple-dir DIR) [--base-dir DIR] [--check-sha256]` hardlink-repackages only PLE shards of a complete verified checkpoint.
+- `utq finalize DIR --repackage-ple -o OUT (--ple-quant {nf4_gs64,int8_gs64} | --ple-dir DIR) [--base-dir DIR] [--check-sha256]` hardlink-repackages only PLE shards of a complete verified checkpoint.
 - `utq convert` writes `utq_plan.json` in `-o`. Use `--plan` to restore `convert_params`, including `exclude_proj`; conflicting overrides are rejected, while `utq.plan.v1` plans without `convert_params` accept a matching `--exclude-proj`.

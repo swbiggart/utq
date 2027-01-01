@@ -89,6 +89,7 @@ from .moe_ops import (
 from .ops import dequantize_utq_mlx, utq_mlx_linear
 from .per_expert import _get_utq_mlx_per_expert_switch_glu_cls
 from .ple_fp8 import _get_offloaded_fp8_ngram_embedding_cls
+from .ple_int8 import _get_offloaded_int8_ngram_embedding_cls, _get_resident_int8_ngram_embedding_cls
 from .server import (
     _cmd_mlx_serve as _cmd_mlx_serve,
     _resolve_cors_origins as _resolve_cors_origins,
@@ -138,6 +139,8 @@ _HAS_NAX_METAL4: bool | None = None
 
 # Lazily materialized via __getattr__ (annotated without runtime binding so `import utq` stays stdlib-only).
 OffloadedFP8NGramEmbedding: Any
+OffloadedInt8NGramEmbedding: Any
+ResidentInt8NGramEmbedding: Any
 OffloadedNF4NGramEmbedding: Any
 ResidentNF4NGramEmbedding: Any
 UTQMLXInt8Linear: Any
@@ -151,6 +154,10 @@ UTQMLXPerExpertSwitchGLU: Any
 def __getattr__(name: str) -> Any:
     if name == "OffloadedFP8NGramEmbedding":
         return _get_offloaded_fp8_ngram_embedding_cls()
+    if name == "OffloadedInt8NGramEmbedding":
+        return _get_offloaded_int8_ngram_embedding_cls()
+    if name == "ResidentInt8NGramEmbedding":
+        return _get_resident_int8_ngram_embedding_cls()
     if name == "OffloadedNF4NGramEmbedding":
         return _get_offloaded_nf4_ngram_embedding_cls()
     if name == "ResidentNF4NGramEmbedding":
@@ -181,6 +188,8 @@ _COMPAT_EXPORTS = (
 __all__ = [
     "MLX_VLM_PREFERRED_MODEL_TYPES",
     "OffloadedFP8NGramEmbedding",
+    "OffloadedInt8NGramEmbedding",
+    "ResidentInt8NGramEmbedding",
     "OffloadedNF4NGramEmbedding",
     "ResidentNF4NGramEmbedding",
     "UTQMLXEmbedding",

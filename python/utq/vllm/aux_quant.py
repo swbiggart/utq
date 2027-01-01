@@ -11,7 +11,7 @@ from .._core.env import env_bool
 from .._core.model_specs import is_mtp_key
 from .._native import locate_vllm_aux_library
 from ..pack.aux_quant import aux_scale_key_for_weight
-from ..pack.constants import NF4_LUT_F32
+from ..pack.constants import NF4_LUT_F32, UTQ_PLE_FEATURES
 from .resolve import _canonical_weight_variants, _prefix_candidates
 
 _LOCK = threading.Lock()
@@ -346,8 +346,11 @@ def configure_aux(config, raw):
     config.ple_embedding_dtype = quant.get("ple_embedding_dtype") or (raw.get("text_config") or {}).get(
         "ple_embedding_dtype"
     )
-    if not config.ple_embedding_dtype and "nf4_ple_gs64" in config.required_features:
-        config.ple_embedding_dtype = "nf4_gs64"
+    for dtype, feature in UTQ_PLE_FEATURES.items():
+        if feature in config.required_features:
+            if config.ple_embedding_dtype and config.ple_embedding_dtype != dtype:
+                raise ValueError(f"Conflicting PLE dtype {config.ple_embedding_dtype!r} and feature {feature}")
+            config.ple_embedding_dtype = dtype
 
 
 def matches_int8(config, prefix):

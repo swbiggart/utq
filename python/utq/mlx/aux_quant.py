@@ -37,6 +37,7 @@ def _get_aux_kernels() -> dict[str, Any]:
         ("i8_gemv", ["x", "w", "scales", "params"], ["y"], "_UTQ_MLX_AUX_I8_GEMV_SRC"),
         ("i8_dequant", ["w", "scales", "params"], ["out"], "_UTQ_MLX_AUX_I8_DEQUANT_SRC"),
         ("nf4_dequant", ["packed", "scales", "lut", "params"], ["out"], "_UTQ_MLX_AUX_NF4_DEQUANT_SRC"),
+        ("i8_gather", ["w", "scales", "idx", "params"], ["out"], "_UTQ_MLX_AUX_I8_GATHER_SRC"),
         ("nf4_gather", ["packed", "scales", "idx", "lut", "params"], ["out"], "_UTQ_MLX_AUX_NF4_GATHER_SRC"),
     )
     for key, inputs, outputs, section in specs:
@@ -227,11 +228,16 @@ def _get_utq_mlx_int8_linear_cls() -> type:
     return UTQMLXInt8Linear
 
 
-def _nf4_gather(mx: Any, packed: Any, scales: Any, flat_idx: Any, dims: int, out_dtype: Any) -> Any:
+def _ple_gather(mx: Any, packed: Any, scales: Any, flat_idx: Any, dims: int, out_dtype: Any) -> Any:
     n_idx = int(flat_idx.shape[0])
     rows = int(packed.shape[0])
-    return _get_aux_kernels()["nf4_gather"](
-        inputs=[packed, scales, flat_idx, _nf4_lut(mx), mx.array([rows, dims, n_idx], dtype=mx.uint32)],
+    int8 = packed.dtype == mx.int8
+    inputs = [packed, scales, flat_idx]
+    if not int8:
+        inputs.append(_nf4_lut(mx))
+    inputs.append(mx.array([rows, dims, n_idx], dtype=mx.uint32))
+    return _get_aux_kernels()["i8_gather" if int8 else "nf4_gather"](
+        inputs=inputs,
         template=[("OutT", out_dtype)],
         grid=(dims // 8, n_idx, 1),
         threadgroup=(min(256, dims // 8), 1, 1),
@@ -243,22 +249,28 @@ def _nf4_gather(mx: Any, packed: Any, scales: Any, flat_idx: Any, dims: int, out
 def _get_resident_nf4_ngram_embedding_cls() -> type:
     """Lazily construct and cache `ResidentNF4NGramEmbedding(mlx.nn.Module)`."""
     global _RESIDENT_NF4_CLS
-    if _RESIDENT_NF4_CLS is not None:
-        return _RESIDENT_NF4_CLS
+    if _RESIDENT_NF4_CLS is None:
+        _RESIDENT_NF4_CLS = _make_resident_ple_cls(int8=False)
+    return _RESIDENT_NF4_CLS
+
+
+def _make_resident_ple_cls(*, int8: bool) -> type:
+    name = "ResidentInt8NGramEmbedding" if int8 else "ResidentNF4NGramEmbedding"
+    encoding = "int8_gs64" if int8 else "nf4_gs64"
     mx, nn = _pkg()._require_mlx()
 
-    class ResidentNF4NGramEmbedding(nn.Module):
-        """Unified-memory resident NF4 PLE table (`U8 [rows, D // 2]` + `F16 [rows, D // 64]`)."""
+    class ResidentPLE(nn.Module):
+        """Unified-memory PLE table with F16 group scales."""
 
         def __init__(self, packed: Any, scales: Any, *, out_dtype: Any = None) -> None:
             super().__init__()
-            if packed.ndim != 2 or packed.dtype != mx.uint8:
-                raise ValueError(f"Expected 2D uint8 NF4 PLE rows, got {packed.dtype} {tuple(packed.shape)}")
+            if packed.ndim != 2 or packed.dtype != (mx.int8 if int8 else mx.uint8):
+                raise ValueError(f"Expected 2D {encoding} PLE rows, got {packed.dtype} {tuple(packed.shape)}")
             if scales.dtype != mx.float16:
-                raise ValueError(f"Expected float16 NF4 PLE scales, got {scales.dtype}")
-            rows, half_d = (int(d) for d in packed.shape)
-            dims = 2 * half_d
-            _check_group_shapes((rows, dims), tuple(int(d) for d in scales.shape), dims, "nf4_ple_gs64")
+                raise ValueError(f"Expected float16 {encoding} PLE scales, got {scales.dtype}")
+            rows, cols = (int(d) for d in packed.shape)
+            dims = cols if int8 else 2 * cols
+            _check_group_shapes((rows, dims), tuple(int(d) for d in scales.shape), dims, encoding)
             mx.eval(packed, scales)
             # Hidden from `parameters()` so passthrough completeness checks and `mx.eval(model.parameters())`
             # never treat the table as a dense checkpoint parameter.
@@ -281,7 +293,7 @@ def _get_resident_nf4_ngram_embedding_cls() -> type:
             return int(self._packed.nbytes) + int(self._scales.nbytes)
 
         def _extra_repr(self) -> str:
-            return f"{self._num_rows}, {self._dims}, dtype=nf4_gs64, mode=resident"
+            return f"{self._num_rows}, {self._dims}, dtype={encoding}, mode=resident"
 
         def __call__(self, indices: Any) -> Any:
             idx = indices if isinstance(indices, mx.array) else mx.array(indices)
@@ -293,7 +305,7 @@ def _get_resident_nf4_ngram_embedding_cls() -> type:
                 ) if dt is not None
             )
             if idx.dtype not in int_dtypes:
-                raise TypeError(f"ResidentNF4NGramEmbedding expects integer indices, got dtype={idx.dtype}")
+                raise TypeError(f"{name} expects integer indices, got dtype={idx.dtype}")
             shape = tuple(int(d) for d in idx.shape)
             flat = idx.reshape(-1)
             if int(flat.shape[0]) == 0:
@@ -304,15 +316,14 @@ def _get_resident_nf4_ngram_embedding_cls() -> type:
             else:
                 oob = mx.any((flat < 0) | (flat >= self._num_rows))
             if bool(oob.item()):
-                raise IndexError(f"ResidentNF4NGramEmbedding index out of range [0, {self._num_rows})")
+                raise IndexError(f"{name} index out of range [0, {self._num_rows})")
             flat_i32 = flat if flat.dtype == mx.int32 else flat.astype(mx.int32)
-            out = _nf4_gather(mx, self._packed, self._scales, flat_i32, self._dims, self._out_dtype)
+            out = _ple_gather(mx, self._packed, self._scales, flat_i32, self._dims, self._out_dtype)
             return out.reshape(*shape, self._dims)
 
-    ResidentNF4NGramEmbedding.__module__ = "utq.mlx"
-    ResidentNF4NGramEmbedding.__qualname__ = "ResidentNF4NGramEmbedding"
-    _RESIDENT_NF4_CLS = ResidentNF4NGramEmbedding
-    return ResidentNF4NGramEmbedding
+    ResidentPLE.__module__ = "utq.mlx"
+    ResidentPLE.__name__ = ResidentPLE.__qualname__ = name
+    return ResidentPLE
 
 
 def _tensor_span(
@@ -335,13 +346,19 @@ def _tensor_span(
 def _get_offloaded_nf4_ngram_embedding_cls() -> type:
     """Lazily construct and cache `OffloadedNF4NGramEmbedding(mlx.nn.Module)`."""
     global _OFFLOADED_NF4_CLS
-    if _OFFLOADED_NF4_CLS is not None:
-        return _OFFLOADED_NF4_CLS
+    if _OFFLOADED_NF4_CLS is None:
+        _OFFLOADED_NF4_CLS = _make_offloaded_ple_cls(int8=False)
+    return _OFFLOADED_NF4_CLS
+
+
+def _make_offloaded_ple_cls(*, int8: bool) -> type:
+    name = "OffloadedInt8NGramEmbedding" if int8 else "OffloadedNF4NGramEmbedding"
+    encoding = "int8_gs64" if int8 else "nf4_gs64"
     mx, nn = _pkg()._require_mlx()
     import numpy as np
 
-    class OffloadedNF4NGramEmbedding(nn.Module):
-        """Demand-paged `np.memmap` SSD view over NF4 PLE rows with exact on-the-fly Metal dequant."""
+    class OffloadedPLE(nn.Module):
+        """Demand-paged `np.memmap` SSD view over grouped PLE rows with exact on-the-fly Metal dequant."""
 
         def __init__(
             self,
@@ -358,18 +375,18 @@ def _get_offloaded_nf4_ngram_embedding_cls() -> type:
         ) -> None:
             super().__init__()
             wf_p, sf_p = pathlib.Path(weight_file), pathlib.Path(scale_file)
-            total_rows, half_d, w_start = _tensor_span(
-                weight_tensor, "U8", 1, "NF4 PLE weight",
+            total_rows, cols, w_start = _tensor_span(
+                weight_tensor, "I8" if int8 else "U8", 1, f"{encoding} PLE weight",
                 payload_offset=int(weight_payload_offset), file_size=wf_p.stat().st_size,
             )
             s_rows, n_groups, s_start = _tensor_span(
-                scale_tensor, "F16", 2, "NF4 PLE weight_scale",
+                scale_tensor, "F16", 2, f"{encoding} PLE weight_scale",
                 payload_offset=int(scale_payload_offset), file_size=sf_p.stat().st_size,
             )
-            dims = 2 * half_d
+            dims = cols if int8 else 2 * cols
             if dims % UTQ_AUX_GROUP_SIZE != 0 or s_rows != total_rows or n_groups != dims // UTQ_AUX_GROUP_SIZE:
                 raise ValueError(
-                    f"NF4 PLE scale shape {[s_rows, n_groups]} incompatible with rows={total_rows}, D={dims}"
+                    f"{encoding} PLE scale shape {[s_rows, n_groups]} incompatible with rows={total_rows}, D={dims}"
                 )
             r_off = int(row_offset)
             n_rows = (total_rows - r_off) if num_rows is None else int(num_rows)
@@ -380,8 +397,8 @@ def _get_offloaded_nf4_ngram_embedding_cls() -> type:
             object.__setattr__(self, "_dims", dims)
             object.__setattr__(self, "_out_dtype", out_dtype if out_dtype is not None else mx.bfloat16)
             object.__setattr__(self, "_rows", np.memmap(
-                pathlib.Path(weight_file), mode="r", dtype=np.uint8,
-                offset=int(weight_payload_offset) + w_start + r_off * half_d, shape=(n_rows, half_d),
+                pathlib.Path(weight_file), mode="r", dtype=np.int8 if int8 else np.uint8,
+                offset=int(weight_payload_offset) + w_start + r_off * cols, shape=(n_rows, cols),
             ))
             object.__setattr__(self, "_row_scales", np.memmap(
                 pathlib.Path(scale_file), mode="r", dtype="<f2",
@@ -397,10 +414,10 @@ def _get_offloaded_nf4_ngram_embedding_cls() -> type:
             return int(self._dims)
 
         def _extra_repr(self) -> str:
-            return f"{self._num_rows}, {self._dims}, dtype=nf4_gs64, mode=mmap"
+            return f"{self._num_rows}, {self._dims}, dtype={encoding}, mode=mmap"
 
         def read_rows(self, row0: int, count: int) -> tuple[Any, Any]:
-            """Return contiguous `(packed U8, scales F16)` numpy copies of rows `[row0, row0 + count)`."""
+            """Return contiguous `(weight bytes, scales F16)` numpy copies of rows `[row0, row0 + count)`."""
             r0, cnt = int(row0), int(count)
             if r0 < 0 or cnt < 0 or r0 + cnt > self._num_rows:
                 raise IndexError(f"read_rows([{r0}:{r0 + cnt}]) out of range [0, {self._num_rows}]")
@@ -410,21 +427,21 @@ def _get_offloaded_nf4_ngram_embedding_cls() -> type:
         def __call__(self, indices: Any) -> Any:
             idx_np = np.asarray(indices)
             if not np.issubdtype(idx_np.dtype, np.integer):
-                raise TypeError(f"OffloadedNF4NGramEmbedding expects integer indices, got dtype={idx_np.dtype}")
+                raise TypeError(f"{name} expects integer indices, got dtype={idx_np.dtype}")
             if idx_np.size == 0:
                 return mx.zeros((*idx_np.shape, self._dims), dtype=self._out_dtype)
             if int(idx_np.min()) < 0 or int(idx_np.max()) >= self._num_rows:
-                raise IndexError(f"OffloadedNF4NGramEmbedding index out of range [0, {self._num_rows})")
+                raise IndexError(f"{name} index out of range [0, {self._num_rows})")
             flat = idx_np.reshape(-1)
-            raw = mx.array(np.ascontiguousarray(self._rows[flat]), dtype=mx.uint8)
+            raw = mx.array(np.ascontiguousarray(self._rows[flat]), dtype=mx.int8 if int8 else mx.uint8)
             sc = mx.array(np.ascontiguousarray(self._row_scales[flat]).view(np.float16), dtype=mx.float16)
-            out = dequantize_nf4_gs64_mlx(raw, sc, self._out_dtype)
+            dequant = dequantize_int8_gs64_mlx if int8 else dequantize_nf4_gs64_mlx
+            out = dequant(raw, sc, self._out_dtype)
             return out.reshape(*idx_np.shape, self._dims)
 
-    OffloadedNF4NGramEmbedding.__module__ = "utq.mlx"
-    OffloadedNF4NGramEmbedding.__qualname__ = "OffloadedNF4NGramEmbedding"
-    _OFFLOADED_NF4_CLS = OffloadedNF4NGramEmbedding
-    return OffloadedNF4NGramEmbedding
+    OffloadedPLE.__module__ = "utq.mlx"
+    OffloadedPLE.__name__ = OffloadedPLE.__qualname__ = name
+    return OffloadedPLE
 
 
 __all__ = [

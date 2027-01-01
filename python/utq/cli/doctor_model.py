@@ -212,6 +212,11 @@ def inspect_model_target(model_spec: str) -> dict[str, Any]:
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise CliUsageError(f"Cannot inspect metadata for {model_spec!r}: {exc}") from exc
     local_name = str(path) if model_spec.startswith("~") else model_spec
+    profile["ple_embedding_dtype"] = (
+        utq.get("ple_embedding_dtype")
+        or (config.get("text_config") or {}).get("ple_embedding_dtype")
+        or quant.get("ple_embedding_dtype")
+    )
     profile["vision_quantization"] = detect_vision_quantization(utq)
     profile.update(model=local_name, local=root is not None, is_utq=is_utq,
                    size_source=measured["size_source"], file_bytes=measured["file_bytes"])
@@ -297,7 +302,11 @@ def recommend_model(hw: dict, profile: dict, lm_only: bool, overhead: float) -> 
     if profile["has_ple"]:
         rec["ple_host_ram"] = f"PLE table {_size(profile['ple_gib'])}. Allow additional RAM for the runtime."
         if cuda:
-            mmap, _ = resolve_vllm_ple_mmap(total_gib=hw.get("host_ram_gib"), avail_gib=hw.get("host_ram_avail_gib"))
+            mmap, _ = resolve_vllm_ple_mmap(
+                total_gib=hw.get("host_ram_gib"),
+                avail_gib=hw.get("host_ram_avail_gib"),
+                ple_dtype=profile.get("ple_embedding_dtype"),
+            )
             rec["use_ple_mmap"] = mmap
             serve.extend(["--ple-mmap", "on" if mmap else "off"])
             raw.insert(0, f"UTQ_VLLM_PLE_MMAP={int(mmap)}")

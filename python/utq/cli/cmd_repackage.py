@@ -45,7 +45,7 @@ def run_repackage_ple_cli(args: argparse.Namespace, src_dir: pathlib.Path) -> in
                 cp = plan_obj.get("convert_params")
                 eff_dtype = str(res.get("ple_embedding_dtype") or ple_quant)
                 if isinstance(cp, dict):
-                    cp["ple_quant"] = "nf4_gs64" if eff_dtype == "nf4_gs64" else "none"
+                    cp["ple_quant"] = eff_dtype if eff_dtype in ("nf4_gs64", "int8_gs64") else "none"
                 prov = plan_obj.get("provenance")
                 if isinstance(prov, dict):
                     prov["repackaged_ple_dtype"] = eff_dtype

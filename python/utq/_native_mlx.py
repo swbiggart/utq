@@ -67,6 +67,7 @@ _FILE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("aux_quant.metal", (
         "_UTQ_MLX_AUX_HEADER", "_UTQ_MLX_AUX_I8_GEMV_SRC", "_UTQ_MLX_AUX_I8_DEQUANT_SRC",
+        "_UTQ_MLX_AUX_I8_GATHER_SRC",
         "_UTQ_MLX_AUX_NF4_DEQUANT_SRC", "_UTQ_MLX_AUX_NF4_GATHER_SRC",
     )),
 )

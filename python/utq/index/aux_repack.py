@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Vectorized additive passthrough repackers (`int8_gs64`, `nf4_ple_gs64`, `nf4_mtp_gs64`)."""
+"""Vectorized additive passthrough repackers for PLE, HC, GDN, and MTP tensors."""
 from __future__ import annotations
 
 import json
@@ -25,7 +25,7 @@ from ..pack.constants import (
     NF4_LUT_F32,
     UTQ_ALIGN,
     UTQ_AUX_GROUP_SIZE,
-    UTQ_FEATURE_NF4_PLE_GS64,
+    UTQ_PLE_FEATURES,
     UTQ_MAX_PASSTHROUGH_SHARD_BYTES,
     UTQ_MIN_READER_VERSION,
 )
@@ -113,7 +113,7 @@ def dequantize_nf4_gs64_np(packed_u8: Any, scales_f16: Any) -> Any:
     return (unpacked.reshape(*p.shape[:-1], s.shape[-1], UTQ_AUX_GROUP_SIZE) * s[..., None]).reshape(unpacked.shape)
 
 
-def _stream_nf4_tensor_to_files(
+def _stream_grouped_tensor_to_files(
     src_path: pathlib.Path,
     abs_start: int,
     nbytes: int,
@@ -122,47 +122,39 @@ def _stream_nf4_tensor_to_files(
     p_path: pathlib.Path,
     s_path: pathlib.Path,
     scalar_scale: float = 1.0,
+    quantize: Callable = quantize_nf4_gs64_np,
 ) -> None:
-    """Stream-quantize a tensor to packed NF4 + F16 scale files with bounded chunk memory."""
+    """Stream-quantize a tensor to grouped weights and F16 scale files with bounded chunk memory."""
     import numpy as np
 
     k = int(shape[-1])
     elem_b = {"F32": 4, "F16": 2, "BF16": 2, "F8_E4M3": 1}.get(src_dtype)
     if elem_b is None:
-        raise ValueError(f"Unsupported source dtype for NF4 streaming: {src_dtype!r}")
+        raise ValueError(f"Unsupported source dtype for grouped streaming: {src_dtype!r}")
     expected_nbytes = elem_b
     for d in shape:
         if int(d) <= 0:
-            raise ValueError(f"Invalid NF4 source tensor shape {shape!r}")
+            raise ValueError(f"Invalid grouped source tensor shape {shape!r}")
         expected_nbytes *= int(d)
     if nbytes != expected_nbytes or abs_start < 0 or abs_start + nbytes > src_path.stat().st_size:
         raise ValueError(
-            f"NF4 source span mismatch in {src_path.name}: start={abs_start}, nbytes={nbytes}, expected={expected_nbytes}"
+            f"grouped source span mismatch in {src_path.name}: start={abs_start}, "
+            f"nbytes={nbytes}, expected={expected_nbytes}"
         )
-    if len(shape) == 2 and shape[0] > 65536:
-        rows = int(shape[0])
-        row_b = k * elem_b
-        chunk_rows = 65536
-        with open(src_path, "rb") as fh, open(p_path, "wb") as pf, open(s_path, "wb") as sf:
-            for r0 in range(0, rows, chunk_rows):
-                rc = min(chunk_rows, rows - r0)
-                fh.seek(abs_start + r0 * row_b)
-                w = _raw_bytes_to_f32(fh.read(rc * row_b), src_dtype, [rc, k])
-                if scalar_scale != 1.0:
-                    w = w * np.float32(scalar_scale)
-                pb, sb, _, _ = quantize_nf4_gs64_np(w)
-                pf.write(pb)
-                sf.write(sb)
-        return
-    with open(src_path, "rb") as fh:
+    # Both formats quantize rows independently, including flattened MTP batches.
+    row_bytes = k * elem_b
+    rows = nbytes // row_bytes
+    chunk_rows = max(1, min(65536, (4 << 20) // k))
+    with src_path.open("rb") as fh, p_path.open("wb") as pf, s_path.open("wb") as sf:
         fh.seek(abs_start)
-        raw = fh.read(nbytes)
-    w = _raw_bytes_to_f32(raw, src_dtype, shape)
-    if scalar_scale != 1.0:
-        w = w * np.float32(scalar_scale)
-    pb, sb, _, _ = quantize_nf4_gs64_np(w)
-    p_path.write_bytes(pb)
-    s_path.write_bytes(sb)
+        for r0 in range(0, rows, chunk_rows):
+            count = min(chunk_rows, rows - r0)
+            w = _raw_bytes_to_f32(fh.read(count * row_bytes), src_dtype, [count, k])
+            if scalar_scale != 1.0:
+                w = w * np.float32(scalar_scale)
+            pb, sb, _, _ = quantize(w)
+            pf.write(pb)
+            sf.write(sb)
 
 
 def _file_streamer(path: pathlib.Path, *, unlink_after: bool = False) -> Callable[[Any], int]:
@@ -184,23 +176,26 @@ def _file_streamer(path: pathlib.Path, *, unlink_after: bool = False) -> Callabl
     return _write
 
 
-def _lazy_nf4_streamers(
+def _lazy_grouped_streamers(
     src_path: pathlib.Path,
     abs_start: int,
     nbytes: int,
     src_dtype: str,
     shape: list[int],
     scalar_scale: float = 1.0,
+    quantize: Callable = quantize_nf4_gs64_np,
 ) -> tuple[Callable[[Any], int], Callable[[Any], int]]:
-    """Compute NF4 payload lazily when first written, keeping peak memory bounded to one tensor."""
+    """Stream quantized rows into a pair of temporary files on first use."""
     state: dict[str, Any] = {"tmp": None, "p": None, "s": None}
 
     def _ensure() -> tuple[pathlib.Path, pathlib.Path]:
         if state["p"] is None:
-            td = tempfile.TemporaryDirectory(prefix="utq_nf4_")
+            td = tempfile.TemporaryDirectory(prefix="utq_grouped_")
             root = pathlib.Path(td.name)
             p_p, s_p = root / "w.bin", root / "s.bin"
-            _stream_nf4_tensor_to_files(src_path, abs_start, nbytes, src_dtype, shape, p_p, s_p, scalar_scale)
+            _stream_grouped_tensor_to_files(
+                src_path, abs_start, nbytes, src_dtype, shape, p_p, s_p, scalar_scale, quantize,
+            )
             state["tmp"], state["p"], state["s"] = td, p_p, s_p
         return state["p"], state["s"]
 
@@ -273,16 +268,19 @@ def _read_scalar_f32(src_path: pathlib.Path, abs_start: int, dtype: str) -> floa
         return float(np.frombuffer(raw, dtype="<f2")[0])
 
 
-def stage_nf4_ple_shards(
+def _stage_ple_shards(
     *,
+    encoding: str,
     src_dir: pathlib.Path,
     out_dir: pathlib.Path,
     quantized_prefixes: set[str],
     base_dir: pathlib.Path | None = None,
     max_shard_bytes: int = UTQ_MAX_PASSTHROUGH_SHARD_BYTES,
 ) -> dict[str, Any]:
-    """Validate and stream-quantize BF16/FP8 PLE N-gram shards from `src_dir` into 16 KiB-aligned `nf4_ple_gs64`."""
-    shard_to_keys = _scan_dir_shard_keys(src_dir, "ple_nf4_src")
+    """Validate PLE sources and keep each encoded weight with its group scales."""
+    fmt = encoding.split("_", 1)[0]
+    wire, divisor, quantize = ("I8", 1, quantize_int8_gs64_np) if fmt == "int8" else ("U8", 2, quantize_nf4_gs64_np)
+    shard_to_keys = _scan_dir_shard_keys(src_dir, "ple_src")
     scalar_scales: dict[str, float] = {}
     ple_headers: dict[str, dict[str, Any]] = {}
     weight_items: list[tuple[str, pathlib.Path, int, int, str, list[int], str]] = []
@@ -290,7 +288,7 @@ def stage_nf4_ple_shards(
     _dt_sz = {"F32": 4, "F16": 2, "BF16": 2, "F8_E4M3": 1, "U8": 1, "I8": 1}
     for sname in sorted(shard_to_keys):
         v_errs: list[str] = []
-        sp = validate_safe_rel_path(src_dir, sname, "ple_nf4_src", v_errs)
+        sp = validate_safe_rel_path(src_dir, sname, "ple_src", v_errs)
         if sp is None or not sp.is_file():
             raise ValueError("; ".join(v_errs) or f"Missing PLE source shard {sname}")
         hdr, data_start, fsize = read_safetensors_header(sp)
@@ -330,16 +328,16 @@ def stage_nf4_ple_shards(
                 weight_items.append((tk, sp, data_start + a0, a1 - a0, dt, sh, pfx))
 
     if not weight_items:
-        raise ValueError(f"No PLE N-gram embedding weights found in {src_dir} for --ple-quant nf4_gs64")
+        raise ValueError(f"No PLE N-gram embedding weights found in {src_dir} for --ple-quant {encoding}")
 
-    src_cfg_p = assert_contained_file(src_dir, "config.json", "ple_nf4_src")
+    src_cfg_p = assert_contained_file(src_dir, "config.json", "ple_src")
     src_cfg = json.loads(src_cfg_p.read_text(encoding="utf-8")) if src_cfg_p is not None else {}
     decl_dt = extract_ple_embedding_dtype_from_config(src_cfg if isinstance(src_cfg, dict) else {})
     if decl_dt is None and any(w[4] == "F8_E4M3" for w in weight_items):
         decl_dt = "float8_e4m3fn"
     expected_split: int | None = None
     ref_base = base_dir if base_dir is not None else src_dir
-    base_cfg_p = assert_contained_file(ref_base, "config.json", "ple_nf4_base")
+    base_cfg_p = assert_contained_file(ref_base, "config.json", "ple_base")
     if base_cfg_p is not None:
         bcfg = json.loads(base_cfg_p.read_text(encoding="utf-8"))
         if isinstance(bcfg, dict):
@@ -352,7 +350,7 @@ def stage_nf4_ple_shards(
         ple_headers, expected_split_parts=expected_split, declared_ple_dtype=decl_dt, errors=ple_errs
     )
     if ple_errs:
-        raise ValueError(f"Invalid PLE source {src_dir} for --ple-quant nf4_gs64:\n  - " + "\n  - ".join(ple_errs))
+        raise ValueError(f"Invalid PLE source {src_dir} for --ple-quant {encoding}:\n  - " + "\n  - ".join(ple_errs))
     if base_dir is not None:
         for bk, bshape in sorted(_collect_base_ple_shapes(base_dir).items()):
             pinfo = ple_headers.get(bk)
@@ -367,14 +365,16 @@ def stage_nf4_ple_shards(
     cur_bytes = 0
     for tk, sp, abs_off, nbytes, dt, sh, pfx in weight_items:
         if len(sh) != 2 or sh[1] < UTQ_AUX_GROUP_SIZE or (sh[1] % UTQ_AUX_GROUP_SIZE) != 0:
-            raise ValueError(f"PLE tensor {tk!r} shape {sh} incompatible with nf4_gs64 (D % 64 == 0)")
+            raise ValueError(f"PLE tensor {tk!r} shape {sh} incompatible with {encoding} (D % 64 == 0)")
+        if dt in ("I8", "U8"):
+            raise ValueError(f"Cannot requantize packed PLE tensor {tk!r}, supply floating-point weights")
         if dt == "F8_E4M3":
             if pfx not in scalar_scales:
                 raise ValueError(f"FP8 PLE tensor {tk!r} missing mandatory scalar scale '{pfx}.weight_scale'")
             sc = scalar_scales[pfx]
         else:
             sc = 1.0
-        pb = sh[0] * (sh[1] // 2) + sh[0] * (sh[1] // UTQ_AUX_GROUP_SIZE) * 2
+        pb = sh[0] * (sh[1] // divisor) + sh[0] * (sh[1] // UTQ_AUX_GROUP_SIZE) * 2
         if cur_items and cur_bytes + pb > max_shard_bytes:
             pair_bins.append(cur_items)
             cur_items, cur_bytes = [], 0
@@ -387,22 +387,22 @@ def stage_nf4_ple_shards(
         "schema_version": "utq.v1",
         "min_reader_version": str(UTQ_MIN_READER_VERSION),
         "utq_role": "passthrough",
-        "required_features_json": f'["{UTQ_FEATURE_NF4_PLE_GS64}"]',
+        "required_features_json": f'["{UTQ_PLE_FEATURES[encoding]}"]',
     }
     emitted: list[tuple[pathlib.Path, list[str], bool]] = []
     emitted_names: set[str] = set()
     n_bins = len(pair_bins)
     for idx, items in enumerate(pair_bins, start=1):
         fname = (
-            "model-utq-ple-nf4.safetensors"
+            f"model-utq-ple-{fmt}.safetensors"
             if n_bins == 1
-            else f"model-utq-ple-nf4-{idx:05d}-of-{n_bins:05d}.safetensors"
+            else f"model-utq-ple-{fmt}-{idx:05d}-of-{n_bins:05d}.safetensors"
         )
         out_p = out_dir / fname
         bspecs: list[TensorWriteSpec] = []
         for tk, sp, abs_off, nbytes, dt, sh, sc in items:
-            p_src, s_src = _lazy_nf4_streamers(sp, abs_off, nbytes, dt, sh, sc)
-            bspecs.append(TensorWriteSpec(name=tk, dtype="U8", shape=[sh[0], sh[1] // 2], source=p_src))
+            p_src, s_src = _lazy_grouped_streamers(sp, abs_off, nbytes, dt, sh, sc, quantize)
+            bspecs.append(TensorWriteSpec(name=tk, dtype=wire, shape=[sh[0], sh[1] // divisor], source=p_src))
             bspecs.append(
                 TensorWriteSpec(
                     name=aux_scale_key_for_weight(tk),
@@ -419,10 +419,35 @@ def stage_nf4_ple_shards(
         if old.name not in emitted_names:
             old.unlink(missing_ok=True)
     return {
-        "ple_embedding_dtype": "nf4_gs64",
+        "ple_embedding_dtype": encoding,
         "verbatim_passthrough_shards": [],
         "emitted_records": emitted,
     }
+
+
+def stage_nf4_ple_shards(
+    *, src_dir: pathlib.Path, out_dir: pathlib.Path, quantized_prefixes: set[str],
+    base_dir: pathlib.Path | None = None, max_shard_bytes: int = UTQ_MAX_PASSTHROUGH_SHARD_BYTES,
+) -> dict[str, Any]:
+    """Stage low-nibble-first NF4 PLE weights with group-64 scales."""
+    return _stage_ple_shards(
+        encoding="nf4_gs64", src_dir=src_dir, out_dir=out_dir, quantized_prefixes=quantized_prefixes,
+        base_dir=base_dir, max_shard_bytes=max_shard_bytes,
+    )
+
+
+def stage_int8_ple_shards(
+    *, src_dir: pathlib.Path, out_dir: pathlib.Path, quantized_prefixes: set[str],
+    base_dir: pathlib.Path | None = None, max_shard_bytes: int = UTQ_MAX_PASSTHROUGH_SHARD_BYTES,
+) -> dict[str, Any]:
+    """Stage signed INT8 PLE weights with group-64 scales."""
+    return _stage_ple_shards(
+        encoding="int8_gs64", src_dir=src_dir, out_dir=out_dir, quantized_prefixes=quantized_prefixes,
+        base_dir=base_dir, max_shard_bytes=max_shard_bytes,
+    )
+
+
+PLE_STAGERS = {"nf4_gs64": stage_nf4_ple_shards, "int8_gs64": stage_int8_ple_shards}
 
 
 def build_aux_passthrough_transformer(
@@ -453,7 +478,7 @@ def build_aux_passthrough_transformer(
                 ),
             ]
         if mtp_quant == "nf4_gs64" and is_nf4_mtp_candidate(tname, shape, dtype):
-            p_src, s_src = _lazy_nf4_streamers(src_path, abs_start, nbytes, dtype, shape)
+            p_src, s_src = _lazy_grouped_streamers(src_path, abs_start, nbytes, dtype, shape)
             recorded["nf4_mtp_gs64"].append(tname)
             return [
                 TensorWriteSpec(name=tname, dtype="U8", shape=[*shape[:-1], shape[-1] // 2], source=p_src),

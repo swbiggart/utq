@@ -17,7 +17,7 @@ from ._carrier import _MIX_STATE_FILE
 from ._local_finalize import link_or_copy_file_atomic
 from ._sanitize import _sanitize_recipe_for_hf
 from ._tune_inputs import TuneConfig, require_bf16_head
-from .aux_repack import build_aux_passthrough_transformer, stage_nf4_ple_shards
+from .aux_repack import PLE_STAGERS, build_aux_passthrough_transformer
 from .mix import mix_from_recipe
 
 INDEX = "model.safetensors.index.json"
@@ -87,7 +87,7 @@ def measure_payload_breakdown(
             total += size
             if key.rsplit(".", 1)[0] not in routed:
                 fixed += size
-    expected = {"fp8": "F8_E4M3", "bf16": "BF16", "nf4_gs64": "U8"}
+    expected = {"fp8": "F8_E4M3", "bf16": "BF16", "nf4_gs64": "U8", "int8_gs64": "I8"}
     if ple_mode != "auto" and ple_types != {expected[ple_mode]}:
         raise ValueError(f"--ple-mode {ple_mode} requires {expected[ple_mode]} PLE weights, found {sorted(ple_types)}")
     return fixed, total, ple_bytes
@@ -194,7 +194,7 @@ def canonical_mix(root: Path, cfg: TuneConfig, recipe: dict, carrier: dict) -> d
     finalize_utq_dir(
         root, complete_from=cfg.base_dir if complete else None, model_dir=None if complete else cfg.base_dir,
         expected_layers=_layers(recipe), require_license=True, ple_dir=cfg.ple_dir,
-        aux_ple_stage_fn=stage_nf4_ple_shards if cfg.ple_mode == "nf4_gs64" else None,
+        aux_ple_stage_fn=PLE_STAGERS.get(cfg.ple_mode),
         aux_transform_fn=transform, aux_recorded_out=recorded,
     )
     manifest = read_json(root, CONFIG)

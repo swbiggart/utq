@@ -9,7 +9,7 @@ from typing import Any
 from .._core.cuda_binders import bind_tied_lm_head, swap_hf_moe_modules
 from .._core.model_specs import is_visual_key
 from .._core.paths import require_safe_rel_path
-from ..pack import UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_NF4_MTP_GS64, UTQ_FEATURE_NF4_PLE_GS64
+from ..pack import UTQ_FEATURE_INT8_GS64, UTQ_FEATURE_INT8_PLE_GS64, UTQ_FEATURE_NF4_MTP_GS64, UTQ_FEATURE_NF4_PLE_GS64
 from .config import _make_config_class, _resolve_transformers_bases
 from .helpers import (
     _UTQ_PACKED_SUFFIXES,
@@ -37,6 +37,7 @@ from .model_paths import (
 
 _QUANTIZER_UNSUPPORTED_AUX_FEATURES: frozenset[str] = frozenset({
     UTQ_FEATURE_INT8_GS64,
+    UTQ_FEATURE_INT8_PLE_GS64,
     UTQ_FEATURE_NF4_PLE_GS64,
     UTQ_FEATURE_NF4_MTP_GS64,
 })

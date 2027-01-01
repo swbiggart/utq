@@ -342,7 +342,7 @@ def _ensure_utq_runtime_hooks(utq_config_cls: type, config: Any = None) -> None:
         qwen4_patches: list[tuple[type, str, Any, Any]] = []
         if config is not None and (
             (getattr(config, "use_int8_hc", False) and any(map(is_hc_key, config.int8_gs64_tensors)))
-            or config.ple_embedding_dtype == "nf4_gs64"
+            or config.ple_embedding_dtype in ("nf4_gs64", "int8_gs64")
         ):
             from .qwen4_aux import prepare_qwen4_hooks
 

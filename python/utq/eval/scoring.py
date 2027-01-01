@@ -413,6 +413,7 @@ _PLE_DTYPE_ALIASES = {
     "bf16": "bfloat16", "bfloat16": "bfloat16", "f16": "float16", "fp16": "float16", "half": "float16",
     "float16": "float16", "f32": "float32", "fp32": "float32", "float32": "float32", "f64": "float64",
     "fp64": "float64", "float64": "float64", "f8_e4m3": "float8_e4m3fn", "fp8_e4m3": "float8_e4m3fn",
+    "int8_ple_gs64": "int8_gs64", "int8_gs64": "int8_gs64",
     "float8_e4m3fn": "float8_e4m3fn", "nf4_gs64": "nf4_gs64", "nf4_ple_gs64": "nf4_gs64",
 }
 
@@ -424,12 +425,14 @@ def _norm_dtype_str(raw: Any) -> str:
     return _PLE_DTYPE_ALIASES.get(s.lower(), s)
 
 
-def _declared_source_ple_encoding(
-    utq_cfg: dict[str, Any] | None,
-    model_dir: pathlib.Path | None,
+def detect_source_ple_encoding(
+    utq_cfg: dict[str, Any] | None = None,
+    model_dir: pathlib.Path | None = None,
 ) -> str | None:
     if isinstance(utq_cfg, dict):
         feats = utq_cfg.get("required_features")
+        if isinstance(feats, list) and "int8_ple_gs64" in feats:
+            return "int8_gs64"
         if isinstance(feats, list) and "nf4_ple_gs64" in feats:
             return "nf4_gs64"
         if utq_cfg.get("ple_embedding_dtype"):
@@ -442,6 +445,8 @@ def _declared_source_ple_encoding(
                 qcfg = cfg.get("quantization_config")
                 if isinstance(qcfg, dict):
                     qfeats = qcfg.get("required_features")
+                    if isinstance(qfeats, list) and "int8_ple_gs64" in qfeats:
+                        return "int8_gs64"
                     if isinstance(qfeats, list) and "nf4_ple_gs64" in qfeats:
                         return "nf4_gs64"
                     if qcfg.get("ple_embedding_dtype"):
@@ -502,7 +507,7 @@ def detect_ple_precision(
     else:
         runtime_ple = "none"
 
-    declared = _declared_source_ple_encoding(utq_cfg, model_dir)
+    declared = detect_source_ple_encoding(utq_cfg, model_dir)
     source_ple = declared if declared is not None else runtime_ple
     return source_ple, runtime_ple
 

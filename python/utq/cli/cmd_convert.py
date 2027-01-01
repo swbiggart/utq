@@ -491,10 +491,10 @@ def _run_conversion(args, ctx, resources):
             aux_xform, aux_rec = build_aux_passthrough_transformer(
                 passthrough_quant=ctx["pt_quant"], mtp_quant=ctx["mtp_quant"]
             )
-        if ctx["ple_quant"] == "nf4_gs64":
-            from ..index.aux_repack import stage_nf4_ple_shards
+        if ctx["ple_quant"] != "none":
+            from ..index.aux_repack import PLE_STAGERS
 
-            aux_ple_fn = stage_nf4_ple_shards
+            aux_ple_fn = PLE_STAGERS[ctx["ple_quant"]]
 
         is_complete = ctx["pkg_mode"] == "complete"
         fin_stages = [StageSpec("finalize", "Finalize"), StageSpec("verify", "Verify")]
